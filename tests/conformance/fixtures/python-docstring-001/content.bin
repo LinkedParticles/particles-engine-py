@@ -1,0 +1,76 @@
+"""Shared-expense ledger for a small team.
+
+The ledger records who paid for what and settles the balances with the
+fewest transfers it can find. Amounts are integer cents throughout, so
+no rounding ever enters the arithmetic.
+"""
+
+from __future__ import annotations
+
+CENTS_PER_DOLLAR = 100
+
+
+def split_evenly(total_cents: int, people: list[str]) -> list[int]:
+    """Split a total into near-equal shares, one per person.
+
+    Args:
+        total_cents: the amount to split, in integer cents.
+        people (list[str]): who shares the amount, in the order the
+            shares are handed back.
+
+    Returns:
+        A list of shares in cents, one per person, summing exactly to
+        total_cents; earlier shares absorb the remainder one cent each.
+
+    Raises:
+        ValueError: if people is empty, because there is nobody to
+            hand a share to.
+    """
+    if not people:
+        raise ValueError("people must not be empty")
+    base, remainder = divmod(total_cents, len(people))
+    return [base + (1 if i < remainder else 0) for i in range(len(people))]
+
+
+class Ledger:
+    """An append-only record of shared expenses.
+
+    Attributes:
+        entries: the recorded expenses, oldest first, each a
+            (payer, amount_cents, note) triple.
+    """
+
+    def __init__(self) -> None:
+        self.entries: list[tuple[str, int, str]] = []
+
+    def record(self, payer: str, amount_cents: int, note: str = "") -> None:
+        """Record one expense paid by one person.
+
+        Args:
+            payer: who paid.
+            amount_cents: how much they paid, in integer cents.
+            note: an optional free-text note on the expense.
+        """
+        self.entries.append((payer, amount_cents, note))
+
+    def total_cents(self) -> int:
+        return sum(amount for _payer, amount, _note in self.entries)
+
+    class Snapshot:
+        """A frozen view of the ledger at one moment.
+
+        A snapshot never changes after it is taken, even as the
+        ledger it came from keeps growing.
+        """
+
+
+async def load_remote(url: str) -> bytes:
+    """Fetch a ledger export from a remote store.
+
+    Args:
+        url: where the export lives.
+
+    Returns:
+        The raw export bytes, unparsed.
+    """
+    raise NotImplementedError

@@ -1,0 +1,14 @@
+{
+  "snapshot_id": "1b1fcf94-51b2-48c0-88a7-ec224ff1b6fd",
+  "captured_at": "2026-12-20T00:00:00+00:00",
+  "content_hash": "1ad9cf7d1134b6920a4174b4e6c142bb786a14a6f9fc3cd92d37be3e4aa6b13e",
+  "etag": "\"python-docstring-001-fixture\"",
+  "last_modified": null,
+  "warc_record_type": "RESPONSE",
+  "archive_path": null,
+  "refers_to": null,
+  "extraction_status": "PENDING",
+  "author_id": null,
+  "author_role": null,
+  "content_published_at": "2026-12-20T00:00:00+00:00"
+}

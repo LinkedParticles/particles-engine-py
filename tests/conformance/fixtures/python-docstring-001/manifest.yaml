@@ -1,0 +1,31 @@
+# Conformance fixture for the docstring extractor.
+#
+# Source: synthesised for this fixture — a small shared-expense ledger
+# module written to exercise the extractor's documented code paths, in
+# the shape a `particles import project` deposit of a Python file
+# produces (raw source bytes, source_type PYTHON_SOURCE).
+fixture_id: python-docstring-001
+source_type: PYTHON_SOURCE
+expected_acceptors:
+  - docstring-extractor
+notes: |
+  Exercises the symbol-aware AST walk and the Google-style section
+  grammar together: a module docstring (summary plus extended
+  description); a documented function whose docstring carries Args
+  (one plain entry, one typed entry), Returns, and Raises with a
+  multi-line continuation; a documented class with an Attributes
+  section; a documented method with Args; a nested documented class;
+  and an async documented function. Two symbols are deliberately left
+  undocumented (Ledger.total_cents and Ledger.__init__) and must emit
+  nothing, exercising the skip rule. Yield, verified against
+  extractor 0.1.0: six particles — module, split_evenly, Ledger,
+  Ledger.record, Ledger.Snapshot, load_remote — each a FALSIFIABLE
+  CLAIM at the extractor's fixed 0.95 confidence, docstring:kind on
+  every particle, and docstring:args / returns / raises folded in
+  where those sections appear. Two report shapes to expect, both by
+  design: the module particle is subjectless in a fixture run (a
+  fixture carries no entry URI for the module path to resolve from;
+  a production deposit resolves it), so subject_ids reads 5 of 6;
+  and the Attributes section is read by the section grammar but, in
+  0.1.0, is not folded into properties — only args, returns, and
+  raises are.
