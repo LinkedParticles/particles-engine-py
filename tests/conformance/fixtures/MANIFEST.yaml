@@ -68,3 +68,6 @@ fixtures:
   - id: trust-lens-001
     source_type: TRUST_LENS_DEFINITION
     expected_acceptors: [trust-lens-extractor]
+- id: python-docstring-001
+  source_type: PYTHON_SOURCE
+  expected_acceptors: [docstring-extractor]
