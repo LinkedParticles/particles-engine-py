@@ -105,7 +105,10 @@ class TestJsonSchemaValidation:
         schema_file = Path(__file__).parents[1] / "artifacts" / "schemas" / "particle.schema.json"
         props = json.loads(schema_file.read_text())["properties"]
         assert set(props["status"]["enum"]) == {s.value for s in Status}
-        assert set(props["status_reason"]["enum"]) == {r.value for r in StatusReason} | {None}
+        # status_reason is an open enum: its known members are the
+        # x-open-enum annotation, not an enum constraint.
+        assert "enum" not in props["status_reason"]
+        assert set(props["status_reason"]["x-open-enum"]) == {r.value for r in StatusReason}
 
     def test_particle_type_enum_matches_code(self) -> None:
         """The schema's particle_type enum mirrors ParticleType exactly —
@@ -118,7 +121,8 @@ class TestJsonSchemaValidation:
 
         schema_file = Path(__file__).parents[1] / "artifacts" / "schemas" / "particle.schema.json"
         props = json.loads(schema_file.read_text())["properties"]
-        assert set(props["particle_type"]["enum"]) == {t.value for t in ParticleType}
+        assert "enum" not in props["particle_type"]  # open enum
+        assert set(props["particle_type"]["x-open-enum"]) == {t.value for t in ParticleType}
 
     def test_every_particle_field_has_a_schema_property(self) -> None:
         """Drift guard (F2.2/F2.3): every field on the Particle model has a
@@ -239,10 +243,13 @@ class TestShaclValidation:
     @pytest.mark.parametrize(
         ("key", "bad_value", "fragment"),
         [
-            ("particles:particleType", "NOPE", "particle_type"),
-            ("particles:assertionModality", "NOPE", "assertion_modality"),
+            # The three open enums take any upper-case token, so
+            # only a malformed value draws a violation; the closed one keeps
+            # its member list.
+            ("particles:particleType", "nope", "particle_type"),
+            ("particles:assertionModality", "nope", "assertion_modality"),
             ("particles:canonicalForm", "NOPE", "canonical_form"),
-            ("particles:statusReason", "NOPE", "status_reason"),
+            ("particles:statusReason", "nope", "status_reason"),
             ("particles:extractionProviderModel", "", "extraction_provider_model"),
         ],
     )
@@ -290,7 +297,25 @@ class TestParticleShaclEnums:
     artifact sync). These use hand-built docs — a bad enum value cannot be
     reached through the Particle model, which rejects it first."""
 
-    def test_bad_status_reason_is_caught(self) -> None:
+    def test_malformed_status_reason_is_caught(self) -> None:
+        from particles.conformance.shacl import _load_context, validate_particle
+
+        doc = {
+            "@context": _load_context(),
+            "@type": "particles:Particle",
+            "particles:statusReason": "not a reason",
+        }
+        result = validate_particle(doc)
+        try:
+            import pyshacl  # noqa: F401
+        except ImportError:
+            return  # validation skipped without pyshacl
+        assert not result.conforms
+        assert any("status_reason" in v for v in result.violations), result.violations
+
+    def test_unknown_status_reason_is_a_note_not_a_violation(self) -> None:
+        """status_reason is an open enum: a newer writer's token
+        is a SHACL warning, reported as a note, never a violation."""
         from particles.conformance.shacl import _load_context, validate_particle
 
         doc = {
@@ -302,9 +327,9 @@ class TestParticleShaclEnums:
         try:
             import pyshacl  # noqa: F401
         except ImportError:
-            return  # validation skipped without pyshacl
-        assert not result.conforms
-        assert any("status_reason" in v for v in result.violations), result.violations
+            return
+        assert not any("status_reason" in v for v in result.violations), result.violations
+        assert any("status_reason" in n for n in result.notes), result.notes
 
     def test_valid_status_reason_not_flagged(self) -> None:
         from particles.conformance.shacl import _load_context, validate_particle

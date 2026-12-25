@@ -4,10 +4,12 @@
 
 """`links suggest` — co-evidential candidate proposal and resolution.
 
-Within each Subject, compute pairwise cosine similarity between ACTIVE
-particle embeddings and propose pairs at or above
-``links_suggest.candidate_threshold`` as candidate co-evidential links. Pairs
-already linked CO_EVIDENTIAL (transitively) are skipped.
+Compute pairwise cosine similarity between ACTIVE particle embeddings and
+propose pairs at or above ``links_suggest.candidate_threshold`` as candidate
+co-evidential links, whatever Subjects extraction filed the two claims under;
+each pair says whether its sides share a Subject. Pairs already
+linked CO_EVIDENTIAL (transitively) are skipped. ``links_suggest.cross_subject:
+false`` restores the per-Subject scan.
 
 This is the curation workflow that used to live as the L-IDX-01 lint check
 (``CO_EVIDENTIAL_CANDIDATE`` findings). Lint is a pure diagnostic again;
@@ -41,7 +43,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -60,6 +62,7 @@ from particles.core.schema import (
     Particle,
     RelationCreatedBy,
     RelationType,
+    Subject,
     SuggestMode,
     SuggestReport,
     UnmergeGroup,
@@ -87,13 +90,33 @@ from particles.ingest.duplicate_judge import (
 from particles.ingest.ladder_shell import report as report_rung
 from particles.operations._scope import pair_scope_tier
 from particles.operations.candidate_pairs import enumerate_candidate_pairs, is_pair_eligible
-from particles.operations.version_guard import active_stamps, written_by_newer_minor
-from particles.store.particle_store import get_particles_by_ids
+from particles.operations.version_guard import active_stamps, beyond_this_sdk
+from particles.store.particle_store import (
+    get_active_particles_with_unrecognised_members,
+    get_particles_by_ids,
+)
 
 if TYPE_CHECKING:
     from particles.store.event_store import OperatorEvent
 
 log = logging.getLogger(__name__)
+
+
+class ThresholdOutOfRange(ValueError):
+    """Raised when a caller's similarity threshold is below the request floor.
+
+    The store-wide scan returns every pair at or above the threshold, so a low
+    one would materialise most pairs in the store. Carries ``threshold`` and
+    the configured ``floor``.
+    """
+
+    def __init__(self, threshold: float, floor: float) -> None:
+        self.threshold = threshold
+        self.floor = floor
+        super().__init__(
+            f"threshold {threshold} is outside [{floor}, 1.0] "
+            "(links_suggest.min_threshold is the floor)."
+        )
 
 
 class ApplyConfirmationRequired(Exception):
@@ -141,7 +164,9 @@ async def suggest_co_evidential(
 
     Args:
         session: async DB session.
-        subject_id: restrict to one Subject; ``None`` scans every Subject.
+        subject_id: restrict to the pairs with at least one side linked to
+            this Subject (with ``links_suggest.cross_subject: false``, both
+            sides); ``None`` scans the whole store.
         threshold: cosine-similarity floor; falls back to
             ``links_suggest.candidate_threshold`` when ``None``.
         mode: ``REPORT`` / ``LLM_JUDGE`` / ``APPLY`` (see module docstring).
@@ -170,7 +195,10 @@ async def suggest_co_evidential(
 
     Returns:
         A ``SuggestReport`` with one ``CandidateCluster`` per Subject that has
-        candidates, plus summary counts and any fan-out / parse warnings.
+        candidates, each pair under the first Subject its sides share, and one
+        cluster with no Subject for the pairs that share none, plus
+        summary counts and any fan-out / parse warnings. ``APPLY`` links no
+        pair that shares no Subject.
 
     Raises:
         ApplyConfirmationRequired: ``APPLY`` mode, PARAPHRASE count exceeds the
@@ -178,17 +206,14 @@ async def suggest_co_evidential(
             written in that case.
     """
     from particles.config import get_config
-    from particles.store.candidate_cache import load_active_candidates
     from particles.store.relation_store import get_all_relations
-    from particles.store.subject_store import (
-        get_subject,
-        list_all_subjects,
-        list_particle_subject_pairs,
-    )
+    from particles.store.subject_store import get_subject, list_all_subjects
 
     cfg = get_config().links_suggest
     if threshold is None:
         threshold = cfg.candidate_threshold
+    if not cfg.min_threshold <= threshold <= 1.0:
+        raise ThresholdOutOfRange(threshold, cfg.min_threshold)
 
     warnings: list[str] = []
 
@@ -207,91 +232,33 @@ async def suggest_co_evidential(
         await get_all_relations(session, RelationType.CO_EVIDENTIAL), 0.0
     )
 
-    # fetch the embedding set **once**, store-wide, and group it by
-    # Subject in process. This loop used to issue one
-    # ``get_active_particles_with_embeddings(subject_id=…)`` per Subject — an
-    # N+1 that dominated every curation-queue build: on the 2026-08-02 dogfood
-    # store (27,008 ACTIVE particles / 4,009 subjects) those 4,009 queries cost
-    # 301.9 s of a 324 s call, while the same rows fetched once cost 3.3 s.
-    # Output is unchanged (byte-identical candidate set, measured); only the
-    # number of round-trips is. Grouping keys off the ``particle_subjects`` join
-    # rows, which is exactly the predicate the per-subject query joined on.
-    #
-    # co-evidence asserts shared *truth* between two sources, so only
-    # truth-apt (FALSIFIABLE) particles are candidates. Opinions / feelings /
-    # constitutive rules are never co-evidentially clustered:
-    # non-asserted (rejected / deferred / counterfactual) prose is likewise
-    # excluded — it is off the factual surface. Both filters are applied once
-    # here rather than once per Subject.
-    # A single-Subject scan keeps the one targeted join — it is already one
-    # query, and a store-wide fetch would make `links suggest --subject X`
-    # strictly slower. The batch path is for the store-wide scan, where the
-    # per-Subject query is issued once per Subject.
-    by_subject: dict[str, list[tuple[Particle, Any]]] = {}
-
-    if subject_id is not None:
-        for subject in subjects:
-            by_subject[subject.id] = [
-                (p, e)
-                for p, e in await load_active_candidates(session, subject_id=subject.id)
-                if is_pair_eligible(p)
-            ]
-    else:
-        eligible = {
-            p.id: (p, e) for p, e in await load_active_candidates(session) if is_pair_eligible(p)
-        }
-        wanted = {s.id for s in subjects}
-        for pid, sid in await list_particle_subject_pairs(session):
-            if sid in wanted and (entry := eligible.get(pid)) is not None:
-                by_subject.setdefault(sid, []).append(entry)
-
-    clusters: list[CandidateCluster] = []
-    seen_pairs: set[frozenset[str]] = set()
     if withhold is not None and (withhold.decide is None or withhold.cost > CostClass.LOCAL):
         raise ValueError(f"withhold takes a pure or local rung; {withhold.stamp} is neither")
     decide = withhold.decide if withhold is not None else None
-    withheld = abstained = 0
 
-    for subject in subjects:
-        particles_with_embs = by_subject.get(subject.id, [])
-        if len(particles_with_embs) < 2:
-            continue
-
-        # The shared candidacy rules (similarity, already linked, same stance
-        # holder) decided over plain values. Enumeration is
-        # store-wide here, so there is no scope. The report lists a Subject's
-        # pairs in candidate order, so restore it from the probe order.
-        position = {p.id: k for k, (p, _) in enumerate(particles_with_embs)}
-        pairs = sorted(
-            enumerate_candidate_pairs(particles_with_embs, threshold=threshold, linked=linked),
-            key=lambda c: (position[c.a.id], position[c.b.id]),
+    if not subjects and subject_id is not None:
+        clusters: list[CandidateCluster] = []
+        withheld = abstained = 0
+    elif cfg.cross_subject:
+        clusters, withheld, abstained = await _store_wide_clusters(
+            session,
+            subjects,
+            subject_id=subject_id,
+            threshold=threshold,
+            linked=linked,
+            decide=decide,
+            max_pairs=cfg.max_pairs,
+            warnings=warnings,
         )
-        candidates: list[CoEvidentialCandidate] = []
-        for pair in pairs:
-            # A pair shared by two Subjects is proposed once, under the first.
-            pair_key = frozenset({pair.a.id, pair.b.id})
-            if pair_key in seen_pairs:
-                continue
-            seen_pairs.add(pair_key)
-            if decide is not None:
-                if decide((pair.a.content, pair.b.content)) is DuplicateVerdict.DIFFERENT:
-                    withheld += 1
-                    continue
-                abstained += 1
-            candidates.append(
-                CoEvidentialCandidate(
-                    particle_a=pair.a.id, particle_b=pair.b.id, similarity=pair.similarity
-                )
-            )
-
-        if candidates:
-            clusters.append(
-                CandidateCluster(
-                    subject_id=subject.id,
-                    subject_name=subject.canonical_name,
-                    candidates=candidates,
-                )
-            )
+    else:
+        clusters, withheld, abstained = await _per_subject_clusters(
+            session,
+            subjects,
+            subject_id=subject_id,
+            threshold=threshold,
+            linked=linked,
+            decide=decide,
+        )
 
     report = SuggestReport(
         mode=mode,
@@ -349,23 +316,47 @@ async def suggest_co_evidential(
         judge_clusters = tiered[0] + tiered[1]
     else:
         judge_clusters = clusters
+    # APPLY links no pair whose sides share no Subject, so it does
+    # not pay the judge for one; it says how many it left to the curator.
+    held = 0
+    if mode is SuggestMode.APPLY:
+        kept_clusters: list[CandidateCluster] = []
+        for cl in judge_clusters:
+            shared = [c for c in cl.candidates if not c.cross_subject]
+            held += len(cl.candidates) - len(shared)
+            if shared:
+                kept_clusters.append(
+                    CandidateCluster(
+                        subject_id=cl.subject_id, subject_name=cl.subject_name, candidates=shared
+                    )
+                )
+        judge_clusters = kept_clusters
+    judge_clusters = _within_judge_budget(judge_clusters, cfg.max_judged_pairs, report.warnings)
 
     content_for = await _content_lookup(session, judge_clusters)
 
     judged = 0
     for cluster in judge_clusters:
-        judged += await _judge_cluster(cluster, content_for, cfg.max_cluster_size, warnings)
+        judged += await _judge_cluster(cluster, content_for, cfg.max_cluster_size, report.warnings)
     report.judged_pairs = judged
 
     if mode is SuggestMode.LLM_JUDGE:
         return report
 
     # --- APPLY: link the PARAPHRASE pairs ---
+    # a pair whose sides share no Subject reaches the curator
+    # through a card only, until owner labels of that population admit a band
+    # for a judged link; it was left out of the judge pass above.
+    if held:
+        report.warnings.append(
+            f"{held} pair(s) share no Subject and were neither judged nor linked; they "
+            "reach the curator as duplicate cards."
+        )
     paraphrases = [
         c
         for cluster in clusters
         for c in cluster.candidates
-        if c.verdict is JudgeVerdictKind.PARAPHRASE
+        if c.verdict is JudgeVerdictKind.PARAPHRASE and not c.cross_subject
     ]
     if len(paraphrases) > cfg.apply_confirm_threshold and not confirmed:
         raise ApplyConfirmationRequired(len(paraphrases), cfg.apply_confirm_threshold)
@@ -396,6 +387,197 @@ async def suggest_co_evidential(
         await session.commit()
     report.applied_pairs = applied
     return report
+
+
+async def _per_subject_clusters(
+    session: AsyncSession,
+    subjects: Sequence[Subject],
+    *,
+    subject_id: str | None,
+    threshold: float,
+    linked: Mapping[str, frozenset[str]],
+    decide: Callable[[TextPair], DuplicateVerdict] | None,
+) -> tuple[list[CandidateCluster], int, int]:
+    """The per-Subject scan: pairs whose two sides share a Subject.
+
+    What ``links_suggest.cross_subject: false`` restores.
+    Returns the clusters, then the pairs ``decide`` withheld and abstained on.
+    """
+    from particles.store.candidate_cache import load_active_candidates
+    from particles.store.subject_store import list_particle_subject_pairs
+
+    # fetch the embedding set **once**, store-wide, and group it by
+    # Subject in process. This loop used to issue one
+    # ``get_active_particles_with_embeddings(subject_id=…)`` per Subject — an
+    # N+1 that dominated every curation-queue build: on the 2026-08-02 dogfood
+    # store (27,008 ACTIVE particles / 4,009 subjects) those 4,009 queries cost
+    # 301.9 s of a 324 s call, while the same rows fetched once cost 3.3 s.
+    # Output is unchanged (byte-identical candidate set, measured); only the
+    # number of round-trips is. Grouping keys off the ``particle_subjects`` join
+    # rows, which is exactly the predicate the per-subject query joined on.
+    #
+    # co-evidence asserts shared *truth* between two sources, so only
+    # truth-apt (FALSIFIABLE) particles are candidates. Opinions / feelings /
+    # constitutive rules are never co-evidentially clustered:
+    # non-asserted (rejected / deferred / counterfactual) prose is likewise
+    # excluded — it is off the factual surface. Both filters are applied once
+    # here rather than once per Subject.
+    # A single-Subject scan keeps the one targeted join — it is already one
+    # query, and a store-wide fetch would make `links suggest --subject X`
+    # strictly slower. The batch path is for the store-wide scan, where the
+    # per-Subject query is issued once per Subject.
+    by_subject: dict[str, list[tuple[Particle, Any]]] = {}
+
+    if subject_id is not None:
+        for subject in subjects:
+            by_subject[subject.id] = [
+                (p, e)
+                for p, e in await load_active_candidates(session, subject_id=subject.id)
+                if is_pair_eligible(p)
+            ]
+    else:
+        eligible = {
+            p.id: (p, e) for p, e in await load_active_candidates(session) if is_pair_eligible(p)
+        }
+        wanted = {s.id for s in subjects}
+        for pid, sid in await list_particle_subject_pairs(session):
+            if sid in wanted and (entry := eligible.get(pid)) is not None:
+                by_subject.setdefault(sid, []).append(entry)
+
+    clusters: list[CandidateCluster] = []
+    seen_pairs: set[frozenset[str]] = set()
+    withheld = abstained = 0
+
+    for subject in subjects:
+        particles_with_embs = by_subject.get(subject.id, [])
+        if len(particles_with_embs) < 2:
+            continue
+
+        # The shared candidacy rules (similarity, already linked, same stance
+        # holder) decided over plain values. Enumeration is
+        # store-wide here, so there is no scope. The report lists a Subject's
+        # pairs in candidate order, so restore it from the probe order.
+        position = {p.id: k for k, (p, _) in enumerate(particles_with_embs)}
+        pairs = sorted(
+            enumerate_candidate_pairs(particles_with_embs, threshold=threshold, linked=linked),
+            key=lambda c: (position[c.a.id], position[c.b.id]),
+        )
+        candidates: list[CoEvidentialCandidate] = []
+        for pair in pairs:
+            # A pair shared by two Subjects is proposed once, under the first.
+            pair_key = frozenset({pair.a.id, pair.b.id})
+            if pair_key in seen_pairs:
+                continue
+            seen_pairs.add(pair_key)
+            if decide is not None:
+                if decide((pair.a.content, pair.b.content)) is DuplicateVerdict.DIFFERENT:
+                    withheld += 1
+                    continue
+                abstained += 1
+            candidates.append(
+                CoEvidentialCandidate(
+                    particle_a=pair.a.id, particle_b=pair.b.id, similarity=pair.similarity
+                )
+            )
+
+        if candidates:
+            clusters.append(
+                CandidateCluster(
+                    subject_id=subject.id,
+                    subject_name=subject.canonical_name,
+                    candidates=candidates,
+                )
+            )
+    return clusters, withheld, abstained
+
+
+async def _store_wide_clusters(
+    session: AsyncSession,
+    subjects: Sequence[Subject],
+    *,
+    subject_id: str | None,
+    threshold: float,
+    linked: Mapping[str, frozenset[str]],
+    decide: Callable[[TextPair], DuplicateVerdict] | None,
+    max_pairs: int,
+    warnings: list[str],
+) -> tuple[list[CandidateCluster], int, int]:
+    """One enumeration over every eligible claim, whatever its Subjects.
+
+    The candidacy rules are :func:`enumerate_candidate_pairs`' alone; the
+    Subject is not one of them. Each pair is reported once, under the first
+    Subject (in ``subjects`` order) its two sides share, or in a final cluster
+    with no Subject when they share none, and carries ``cross_subject`` (§2).
+    With ``subject_id`` the scan keeps the pairs with at least one side linked
+    to that Subject, and reports a pair under it when both sides are. The
+    scan stops at ``max_pairs`` similar pairs and says so in ``warnings``.
+    Returns the clusters, then the pairs ``decide`` withheld and abstained on.
+    """
+    from particles.store.candidate_cache import load_active_candidates
+    from particles.store.subject_store import list_all_subjects, list_particle_subject_pairs
+
+    # A pair is reported under the first Subject its sides share in the
+    # store's order, the order the per-Subject scan walks, also when the scan
+    # is for one Subject.
+    every = list(subjects) if subject_id is None else await list_all_subjects(session)
+    order = {s.id: k for k, s in enumerate(every)}
+    names = {s.id: s.canonical_name for s in every}
+    subjects_of: dict[str, list[str]] = {}
+    for pid, sid in await list_particle_subject_pairs(session):
+        if sid in order:
+            subjects_of.setdefault(pid, []).append(sid)
+    eligible = [(p, e) for p, e in await load_active_candidates(session) if is_pair_eligible(p)]
+    scope: frozenset[str] | None = None
+    if subject_id is not None:
+        # The Subject's own claims first, so the scan stops after their rows.
+        scope = frozenset(p.id for p, _ in eligible if subject_id in subjects_of.get(p.id, ()))
+        eligible.sort(key=lambda pe: pe[0].id not in scope)
+    position = {p.id: k for k, (p, _) in enumerate(eligible)}
+
+    by_cluster: dict[str | None, list[CoEvidentialCandidate]] = {}
+    withheld = abstained = 0
+    found = enumerate_candidate_pairs(
+        eligible, threshold=threshold, linked=linked, scope=scope, max_hits=max_pairs
+    )
+    if found.truncated:
+        warnings.append(
+            f"The scan stopped at {max_pairs} similar pairs (links_suggest.max_pairs); "
+            "raise the threshold or the cap to see the rest."
+        )
+    for pair in found:
+        b_subjects = set(subjects_of.get(pair.b.id, ()))
+        shared = [sid for sid in subjects_of.get(pair.a.id, ()) if sid in b_subjects]
+        if subject_id is not None and subject_id in shared:
+            home: str | None = subject_id
+        else:
+            home = min(shared, key=order.__getitem__) if shared else None
+        if decide is not None:
+            if decide((pair.a.content, pair.b.content)) is DuplicateVerdict.DIFFERENT:
+                withheld += 1
+                continue
+            abstained += 1
+        by_cluster.setdefault(home, []).append(
+            CoEvidentialCandidate(
+                particle_a=pair.a.id,
+                particle_b=pair.b.id,
+                similarity=pair.similarity,
+                cross_subject=not shared,
+            )
+        )
+
+    clusters: list[CandidateCluster] = []
+    for home in sorted(by_cluster, key=lambda h: (h is None, order[h] if h is not None else 0)):
+        candidates = sorted(
+            by_cluster[home], key=lambda c: (position[c.particle_a], position[c.particle_b])
+        )
+        clusters.append(
+            CandidateCluster(
+                subject_id=home,
+                subject_name=names.get(home) if home is not None else None,
+                candidates=candidates,
+            )
+        )
+    return clusters, withheld, abstained
 
 
 async def _content_lookup(
@@ -482,7 +664,7 @@ async def _judge_cluster(
     batches = _batch_components(components, max_cluster_size)
     if len(batches) > 1 or any(len(b) > max_cluster_size for b in batches):
         warnings.append(
-            f"Subject '{cluster.subject_name or cluster.subject_id}': candidate "
+            f"{_cluster_label(cluster)}: candidate "
             f"graph fanned out across {len(batches)} LLM call(s) "
             f"(max_cluster_size={max_cluster_size})."
         )
@@ -504,6 +686,48 @@ async def _judge_cluster(
                 c.verdict = JudgeVerdictKind.UNSURE
             judged += 1
     return judged
+
+
+def _within_judge_budget(
+    clusters: list[CandidateCluster], budget: int, warnings: list[str]
+) -> list[CandidateCluster]:
+    """The clusters the judge pass may read: at most ``budget`` pairs.
+
+    One request's model calls are bounded by its judged pairs, so this caps
+    them whatever the scan found. The pairs that share a Subject are judged
+    first, in the order given, and the pairs that share none last. A pair past
+    the budget keeps no verdict, and ``warnings`` says how many there were.
+    """
+    ordered = sorted(clusters, key=lambda cl: cl.subject_id is None)
+    kept: list[CandidateCluster] = []
+    left = budget
+    skipped = 0
+    for cl in ordered:
+        take = cl.candidates[: max(left, 0)]
+        skipped += len(cl.candidates) - len(take)
+        left -= len(take)
+        if not take:
+            continue
+        kept.append(
+            cl
+            if len(take) == len(cl.candidates)
+            else CandidateCluster(
+                subject_id=cl.subject_id, subject_name=cl.subject_name, candidates=take
+            )
+        )
+    if skipped:
+        warnings.append(
+            f"{skipped} pair(s) were not judged: the judge reads at most {budget} per "
+            "request (links_suggest.max_judged_pairs), pairs that share no Subject last."
+        )
+    return kept
+
+
+def _cluster_label(cluster: CandidateCluster) -> str:
+    """How a warning names a cluster: its Subject, or the pairs that share none."""
+    if cluster.subject_id is None:
+        return "Pairs sharing no Subject"
+    return f"Subject '{cluster.subject_name or cluster.subject_id}'"
 
 
 async def _judge_batch(
@@ -777,7 +1001,9 @@ async def _groups_held_for_newer_schema(
     row carries a newer stamp, and one ``GROUP BY`` answers that before any
     member is loaded.
     """
-    if not await active_stamps(session, SchemaCompatibility.NEWER_MINOR):
+    if not await active_stamps(
+        session, SchemaCompatibility.NEWER_MINOR
+    ) and not await get_active_particles_with_unrecognised_members(session):
         return {}
     members = await get_particles_by_ids(
         session, [pid for g in groups for pid in (g.survivor_id, *g.redundant_ids)]
@@ -786,7 +1012,7 @@ async def _groups_held_for_newer_schema(
         g.survivor_id: g
         for g in groups
         if any(
-            (p := members.get(pid)) is not None and written_by_newer_minor(p.schema_version)
+            (p := members.get(pid)) is not None and beyond_this_sdk(p)
             for pid in (g.survivor_id, *g.redundant_ids)
         )
     }

@@ -128,6 +128,47 @@ def _calls(n: int, *, chars: int = 6_000, density: float = 1.0) -> list[Extracti
     return [ExtractionCall(chars=chars, density=density) for _ in range(n)]
 
 
+def test_subject_resolution_is_priced_unbatched(sonnet_extraction: None) -> None:
+    """the judge calls extraction makes ride beside it, never in its batch."""
+    calls = _calls(10)
+    audit = get_config().audit
+    with_resolution = planned_extraction_estimate(calls, entries=10, batched=True)
+    audit.estimate_resolution_calls_per_1k_output_tokens = 0
+    without = planned_extraction_estimate(calls, entries=10, batched=True)
+    assert with_resolution.usd is not None and without.usd is not None
+    estimate_calls = [c for c in calls]
+    from particles.operations.audit import estimate_extraction_calls
+
+    audit.estimate_resolution_calls_per_1k_output_tokens = 2.0
+    est = estimate_extraction_calls(
+        estimate_calls,
+        entries=10,
+        chars_per_token=chars_per_token(get_config().llm.for_purpose("extraction")),
+    )
+    price = get_config().llm.price_for(get_config().llm.for_purpose("subject_resolution"))
+    assert price is not None and est.resolution_calls > 0
+    resolution = (
+        est.resolution_input_tokens * price.input + est.resolution_output_tokens * price.output
+    ) / 1e6
+    assert with_resolution.usd - without.usd == pytest.approx(resolution)
+    assert "audit.estimate_resolution_calls_per_1k_output_tokens" in with_resolution.basis
+    assert "audit.estimate_resolution_calls_per_1k_output_tokens" not in without.basis
+
+
+def test_a_transcript_call_prices_no_subject_resolution(sonnet_extraction: None) -> None:
+    """A source that skips Wikidata never reaches the judge, so the budget leaves it out."""
+    note = [ExtractionCall(chars=6_000)]
+    transcript = [ExtractionCall(chars=6_000, resolves_subjects=False)]
+    note_price = planned_extraction_estimate(note, entries=1, batched=False)
+    transcript_price = planned_extraction_estimate(transcript, entries=1, batched=False)
+    assert note_price.usd is not None and transcript_price.usd is not None
+    assert transcript_price.usd < note_price.usd
+    get_config().audit.estimate_resolution_calls_per_1k_output_tokens = 0
+    assert planned_extraction_estimate(note, entries=1, batched=False).usd == pytest.approx(
+        transcript_price.usd
+    )
+
+
 def test_a_batched_extraction_is_priced_at_the_batch_discount(sonnet_extraction: None) -> None:
     calls = _calls(10)
     batched = planned_extraction_estimate(calls, entries=10, batched=True)
@@ -258,6 +299,31 @@ class TestExtractionRange:
         assert 0 < without.output_tokens_low <= without.output_tokens_high
         assert "audit.estimate_output_tokens_per_call_base" in without.output_basis
 
+    def test_the_benchmark_band_leaves_subject_resolution_out(self) -> None:
+        """An extraction outside the pipeline resolves no subjects."""
+        from particles.operations.audit import ExtractionCall
+        from particles.operations.spend_estimate import extraction_range
+
+        calls = [ExtractionCall(chars=3000)] * 4
+        with_resolution = extraction_range(calls, entries=4)
+        get_config().audit.estimate_resolution_calls_per_1k_output_tokens = 0
+        probes_only = extraction_range(calls, entries=4)
+        assert with_resolution.high_usd is not None and probes_only.high_usd is not None
+        assert with_resolution.high_usd > probes_only.high_usd
+        assert with_resolution.low_usd == probes_only.low_usd
+        assert with_resolution.wall_seconds > probes_only.wall_seconds
+
+    def test_an_unpriced_resolution_model_does_not_unprice_a_pipeline_free_band(self) -> None:
+        from particles.operations.audit import ExtractionCall
+        from particles.operations.spend_estimate import extraction_range
+
+        get_config().llm.subject_resolution = ProviderSelection(
+            provider="anthropic", model="unpriced-x"
+        )
+        calls = [ExtractionCall(chars=3000)]
+        assert extraction_range(calls, entries=1).high_usd is None
+        assert extraction_range(calls, entries=1, reconcile_probes=False).high_usd is not None
+
     def test_an_unpriced_probe_model_does_not_unprice_a_probe_free_band(self) -> None:
         from particles.config import ProviderSelection, get_config
         from particles.operations.audit import ExtractionCall
@@ -267,3 +333,18 @@ class TestExtractionRange:
         calls = [ExtractionCall(chars=3000)]
         assert extraction_range(calls, entries=1).high_usd is None
         assert extraction_range(calls, entries=1, reconcile_probes=False).high_usd is not None
+
+
+def test_batched_second_readings_are_priced_at_the_batch_rate(haiku_everywhere: None) -> None:
+    """a consolidation run's readings ride a batch, and cost what one costs."""
+    llm = get_config().llm
+    calls = max(llm.batch.min_requests, 4)
+    full = context_call_estimate("verification", calls)
+    batched = context_call_estimate("verification", calls, batched=True)
+    assert full.usd is not None and batched.usd is not None
+    assert batched.usd == pytest.approx(full.usd * (1 - llm.batch_discount))
+    assert "llm.batch_discount" in batched.basis
+    # Under the batch floor the set goes sequentially, at full price.
+    assert context_call_estimate("verification", 1, batched=True).usd == pytest.approx(
+        context_call_estimate("verification", 1).usd or 0
+    )

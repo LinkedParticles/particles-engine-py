@@ -22,6 +22,7 @@ Public surface:
     BeliefRevision         — the operator's replacement belief for the supersede gesture
     rebuild_curation_snapshot — force a store-wide rebuild of the collection
     CurationQueueResult    — the queue plus its staleness stamp
+    QueueReach             — how the reach rule divided the open cards
     QueueSource            — snapshot (default) vs live collection
     CurationCard, CardKind — the normalized card shape
     DuplicateVerdict       — the advisory LLM same-claim verdict on a duplicate card
@@ -37,12 +38,14 @@ from __future__ import annotations
 from .cards import CardKind, CurationCard, DuplicateVerdict
 from .leverage import register_projection_hook
 from .precision import curation_precision, render_precision_lines, summarise_precision
+from .reach import QueueReach
 from .rulings import DemotionRuling, load_rulings, record_demotion_ruling, rulings_path
 from .session import (
     BeliefRevision,
     apply_gesture,
     build_curation_queue,
     dismiss_source_card,
+    gather_abstraction_accept,
     get_curation_card,
     rebuild_curation_snapshot,
 )
@@ -51,6 +54,7 @@ from .snapshot import CurationQueueResult, QueueSource
 __all__ = [
     "build_curation_queue",
     "dismiss_source_card",
+    "gather_abstraction_accept",
     "get_curation_card",
     "rebuild_curation_snapshot",
     "apply_gesture",
@@ -60,6 +64,7 @@ __all__ = [
     "CurationQueueResult",
     "DemotionRuling",
     "DuplicateVerdict",
+    "QueueReach",
     "QueueSource",
     "load_rulings",
     "record_demotion_ruling",

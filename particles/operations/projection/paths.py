@@ -17,6 +17,9 @@ the operator says otherwise on the command line:
   a root, so a dotfiles repository at ``~`` does not widen it to all of home,
   and a manifest kept directly in one of them has no root at all: every path
   it names is refused (security review 2026-10-25-1, Q52);
+* it must not reach the repository's git directory, by any name: a clone can
+  ship a manifest but never those files, so the config a block would copy and
+  the hook an output would replace are the operator's own (RC5);
 * a block is read through :func:`particles.corpus.local_read.read_local_file`:
   one descriptor, no symlinked final component, a regular file, the
   ``local_files.max_bytes`` cap, and the containment check on the file actually
@@ -31,7 +34,7 @@ the operator says otherwise on the command line:
   manifest's own text, which a reader (often an agent) would take as output,
   and never names the flag that lifts the check (Q51).
 
-``allow_outside`` (the CLI's ``--allow-outside-paths``) lifts the first three
+``allow_outside`` (the CLI's ``--allow-outside-paths``) lifts the first four
 for a manifest the operator wrote. It never lifts the symlink refusal on write.
 """
 
@@ -76,6 +79,53 @@ def containment_root(base_dir: Path) -> Path | None:
     return start
 
 
+def _git_dir_ids(real_root: Path) -> set[tuple[int, int]]:
+    """``(device, inode)`` of ``real_root``'s ``.git``, and of the directory a file there names."""
+    entry = real_root / ".git"
+    ids: set[tuple[int, int]] = set()
+    try:
+        st = os.stat(entry)
+        ids.add((st.st_dev, st.st_ino))
+        if stat.S_ISREG(st.st_mode):
+            text = read_local_file(entry, follow_symlinks=True, max_bytes=64 * 1024).content
+            if text.startswith(b"gitdir:"):
+                named = os.fsdecode(text.removeprefix(b"gitdir:").strip())
+                st = os.stat(real_root / named)
+                ids.add((st.st_dev, st.st_ino))
+    except (OSError, ValueError):
+        pass
+    return ids
+
+
+def reaches_git_dir(real: Path, real_root: Path) -> bool:
+    """Whether ``real``, a resolved path inside ``real_root``, is or lies in a git directory.
+
+    Judged by name, ignoring case, for any ``.git`` below the root (a nested
+    checkout's too), and by identity for the root's own, which a filesystem may
+    open under another spelling and a ``.git`` link or file may keep elsewhere
+    in the tree (RC5).
+    """
+    parts = real.relative_to(real_root).parts
+    if any(part.casefold() == ".git" for part in parts):
+        return True
+    ids = _git_dir_ids(real_root)
+    current = real_root
+    for part in parts if ids else ():
+        current = current / part
+        try:
+            st = os.stat(current)
+        except OSError:
+            return False
+        if (st.st_dev, st.st_ino) in ids:
+            return True
+    return False
+
+
+def inside_tree(real: Path, real_root: Path) -> bool:
+    """Whether a manifest may reach ``real``: inside ``real_root``, outside its git directory."""
+    return real.is_relative_to(real_root) and not reaches_git_dir(real, real_root)
+
+
 def _lexical_refusal(raw: str) -> str | None:
     if raw.startswith("~"):
         return "starts with '~'"
@@ -99,7 +149,8 @@ def resolve_manifest_path(
 
     Raises:
         ManifestPathError: the path is absolute, starts with ``~``, contains
-            ``..``, or resolves (symlinks followed) outside ``root``.
+            ``..``, or resolves (symlinks followed) outside ``root`` or into
+            its git directory.
     """
     if allow_outside:
         path = Path(raw).expanduser()
@@ -116,8 +167,11 @@ def resolve_manifest_path(
         )
     path = against / raw
     real = Path(os.path.realpath(path))
-    if not real.is_relative_to(Path(os.path.realpath(root))):
+    real_root = Path(os.path.realpath(root))
+    if not real.is_relative_to(real_root):
         raise ManifestPathError(f"the manifest's {what} path resolves outside the manifest's tree")
+    if reaches_git_dir(real, real_root):
+        raise ManifestPathError(f"the manifest's {what} path is inside a git directory")
     return path
 
 
@@ -139,7 +193,7 @@ def read_block_text(raw: str, *, base_dir: Path, allow_outside: bool) -> str:
         path,
         follow_symlinks=allow_outside,
         max_bytes=get_config().local_files.max_bytes,
-        allowed=None if allow_outside else (lambda real: real.is_relative_to(real_root)),
+        allowed=None if allow_outside else (lambda real: inside_tree(real, real_root)),
     )
     return read.content.decode("utf-8")
 
@@ -180,6 +234,10 @@ def _symlink_refusal(path: Path, exc: OSError | None = None) -> LocalReadRefused
     if exc is not None:
         refused.__cause__ = exc
     return refused
+
+
+def _git_dir_refusal(path: Path) -> LocalReadRefused:
+    return LocalReadRefused(errno.EACCES, "refusing to write into a git directory", str(path))
 
 
 def _descriptor_path(fd: int) -> Path | None:
@@ -271,6 +329,8 @@ def _open_contained_parent(path: Path, root: Path) -> int:
         relative = Path(os.path.realpath(path.parent)).relative_to(real_root)
     except ValueError:
         raise _symlink_refusal(path) from None
+    if reaches_git_dir(real_root / relative / path.name, real_root):
+        raise _git_dir_refusal(path)
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
     fd = _open_root_no_follow(real_root, path, flags)
     try:
@@ -286,8 +346,12 @@ def _open_contained_parent(path: Path, root: Path) -> int:
             os.close(fd)
             fd = child
         opened = _descriptor_path(fd)
-        if opened is not None and not Path(os.path.realpath(opened)).is_relative_to(real_root):
-            raise _symlink_refusal(path)
+        if opened is not None:
+            real = Path(os.path.realpath(opened))
+            if not real.is_relative_to(real_root):
+                raise _symlink_refusal(path)
+            if reaches_git_dir(real, real_root):
+                raise _git_dir_refusal(path)
     except BaseException:
         os.close(fd)
         raise
@@ -311,8 +375,9 @@ def write_text_no_follow(path: Path, text: str, *, root: Path | None = None) -> 
 
     Raises:
         LocalReadRefused: ``path`` is a symlink or a hard link to another
-            name, or with ``root`` a directory on the way to it is one or has
-            left ``root`` (an ``OSError``, as the open's own failures are).
+            name, or with ``root`` a directory on the way to it is one, has
+            left ``root`` or is in its git directory (an ``OSError``, as the
+            open's own failures are).
     """
     # Non-blocking, so a FIFO at the output name is refused at once (ENXIO
     # with no reader) instead of holding the run until one appears; any other

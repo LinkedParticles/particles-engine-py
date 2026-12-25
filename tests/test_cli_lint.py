@@ -146,6 +146,8 @@ class TestOutputFormat:
             "fixed_counts",
             "error_count",
             "warning_count",
+            "contradiction_check",
+            "retracted_restatement_check",
         }
         assert payload["error_count"] == 1
         assert payload["warning_count"] == 1
@@ -221,3 +223,102 @@ def test_semantic_and_threshold_flags_reach_the_backend(backend: MagicMock) -> N
     assert result.exit_code == 0
     assert backend.lint.await_args.kwargs["semantic"] is True
     assert backend.lint.await_args.kwargs["low_coverage_threshold"] == 7
+
+
+# ---------------------------------------------------------------------------
+# --verify / --no-verify and the contradiction check line
+# ---------------------------------------------------------------------------
+
+
+def test_verify_is_on_by_default_and_no_verify_reaches_the_backend(backend: MagicMock) -> None:
+    runner.invoke(app, ["lint", "--semantic"], catch_exceptions=False)
+    assert backend.lint.await_args.kwargs["verify"] is True
+    runner.invoke(app, ["lint", "--semantic", "--no-verify"], catch_exceptions=False)
+    assert backend.lint.await_args.kwargs["verify"] is False
+
+
+def test_the_check_line_counts_each_outcome(backend: MagicMock) -> None:
+    from particles.core.schema import ContradictionCheck
+
+    report = _report([_finding("CONTRADICTION_UNCONFIRMED")])
+    report.contradiction_check = ContradictionCheck(
+        probed=2217,
+        flagged=16,
+        verify_model="anthropic/claude-sonnet-5",
+        confirmed=4,
+        rejected=11,
+        rejected_earlier=6,
+        unread=1,
+        unread_reason="llm_unavailable",
+        planned_readings=16,
+        readings_estimate_usd=0.07,
+    )
+    backend.lint.return_value = report
+    result = runner.invoke(app, ["lint", "--semantic"], catch_exceptions=False)
+    assert result.exit_code == 0
+    assert (
+        "contradiction check: the first pass flagged 16 of 2,217 probed pairs; a second "
+        "reading (claude-sonnet-5) confirmed 4, rejected 11, could not read 1 (a call "
+        "failed or the LLM is unavailable); 6 more pairs an earlier second reading "
+        "rejected are shown without a new call"
+    ) in result.output
+    # A remote engine could not say it before sending: the plan comes with the result.
+    assert "second reading: read 16 flagged pairs on" in result.output
+    assert "about US$0.07" in result.output
+
+
+def test_the_plan_line_is_printed_before_the_readings_in_process(backend: MagicMock) -> None:
+    from particles.core.schema import ContradictionCheck
+
+    async def lint(**kwargs: object) -> LintReport:
+        kwargs["on_verify_plan"](3, 0.01)  # type: ignore[operator]
+        report = _report()
+        report.contradiction_check = ContradictionCheck(
+            probed=10, flagged=3, planned_readings=3, readings_estimate_usd=0.01
+        )
+        return report
+
+    backend.lint = AsyncMock(side_effect=lint)
+    result = runner.invoke(app, ["lint", "--semantic"], catch_exceptions=False)
+    assert "second reading: 3 flagged pairs to read on" in result.output
+    assert "(--no-verify skips it)" in result.output
+    assert "second reading: read 3" not in result.output
+
+
+def test_the_check_line_under_no_verify(backend: MagicMock) -> None:
+    from particles.core.schema import ContradictionCheck
+
+    report = _report()
+    report.contradiction_check = ContradictionCheck(probed=50, flagged=4, verify=False)
+    backend.lint.return_value = report
+    result = runner.invoke(app, ["lint", "--semantic", "--no-verify"], catch_exceptions=False)
+    assert (
+        "contradiction check: the first pass flagged 4 of 50 probed pairs; no second "
+        "reading (--no-verify)"
+    ) in result.output
+
+
+def test_the_check_line_names_each_unread_cause_and_unprobed_rung_flags(
+    backend: MagicMock,
+) -> None:
+    from particles.core.schema import ContradictionCheck
+
+    report = _report()
+    report.contradiction_check = ContradictionCheck(
+        probed=10,
+        flagged=5,
+        rung_flagged=2,
+        verify_model="anthropic/m",
+        confirmed=1,
+        unread=4,
+        unread_reason="cap",
+        unread_reasons={"cap": 3, "llm_unavailable": 1},
+    )
+    backend.lint.return_value = report
+    result = runner.invoke(app, ["lint", "--semantic"], catch_exceptions=False)
+    assert "flagged 3 of 10 probed pairs (and a deterministic rung 2 more, unprobed)" in (
+        result.output
+    )
+    assert "could not read 4 (3 past the cap; 1 a call failed or the LLM is unavailable)" in (
+        result.output
+    )

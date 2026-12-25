@@ -23,12 +23,18 @@ Two revision rules protect what a published document already said
 prefix, and keeps every minted term with its form and class. A term gains
 aliases, alignments and profiles; it is never renamed or dropped, so an IRI
 another store or document cites keeps resolving to the same relation.
+
+A third protects an adoption (:func:`_adoption_refusal`): while a name is
+adopted, only the operator's own rulings add a version to it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import uuid
+from collections.abc import Iterator
+from contextvars import ContextVar
 from datetime import UTC, datetime
 
 from sqlalchemy import DateTime, Integer, String, Text, UniqueConstraint, func, select
@@ -124,7 +130,55 @@ def _revision_refusal(previous: VocabularyDocument, doc: VocabularyDocument) -> 
 async def revision_refusal(session: AsyncSession, doc: VocabularyDocument) -> str | None:
     """Why the store would refuse ``doc`` as the next version of its name, or ``None``."""
     latest = await _latest_row(session, doc.name)
-    return _revision_refusal(_row_to_document(latest), doc) if latest is not None else None
+    if latest is None:
+        return None
+    return _revision_refusal(_row_to_document(latest), doc) or await _adoption_refusal(session, doc)
+
+
+#: Set while a ``particles vocab`` verb publishes the store's own next version.
+_own_revision: ContextVar[bool] = ContextVar("particles_vocabulary_own_revision", default=False)
+
+
+@contextlib.contextmanager
+def own_revision() -> Iterator[None]:
+    """The operator's own ruling is publishing a version of a document they hold.
+
+    A document carries no address of its own (each version is a new deposit),
+    so this is what tells the store's own revision from a file that claims the
+    name.
+    """
+    token = _own_revision.set(True)
+    try:
+        yield
+    finally:
+        _own_revision.reset(token)
+
+
+async def _adoption_refusal(session: AsyncSession, doc: VocabularyDocument) -> str | None:
+    """Why an adopted name does not take ``doc``, or ``None``.
+
+    The current version of an adopted name is in force, and a file declares its
+    own type and name, so one deposited or imported under an adopted name would
+    change what is in force without an adoption (security review 2026-12-24-1,
+    RE6).
+    """
+    if _own_revision.get():
+        return None
+    adopted = (
+        await session.execute(
+            select(VocabularyAdoptionRow.vocabulary_name)
+            .where(VocabularyAdoptionRow.vocabulary_name == doc.name)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if adopted is None:
+        return None
+    return (
+        f"vocabulary {doc.name!r} v{doc.version} (publisher: {doc.publisher or 'none'}) not "
+        "materialised: this store adopts that name, and an adopted vocabulary changes only by "
+        "your own rulings. To take it, run `particles vocab unadopt`, import it, then review "
+        "and adopt it."
+    )
 
 
 async def materialise_document(
@@ -133,7 +187,9 @@ async def materialise_document(
     """Append one version; returns a human-readable rejection, or ``None`` on success."""
     latest = await _latest_row(session, doc.name)
     if latest is not None:
-        refusal = _revision_refusal(_row_to_document(latest), doc)
+        refusal = _revision_refusal(_row_to_document(latest), doc) or await _adoption_refusal(
+            session, doc
+        )
         if refusal is not None:
             return refusal
     session.add(
@@ -161,6 +217,7 @@ async def materialise_document(
             "previous_version": latest.version if latest is not None else None,
             "terms": len(doc.terms),
             "corpus_entry_id": corpus_entry_id,
+            "publisher": doc.publisher,
         },
     )
     return None
@@ -257,7 +314,14 @@ async def adopt_document(
         session,
         actor=actor,
         event_type=OperatorEventType.VOCABULARY_CHANGED,
-        payload={"kind": "adopt", "name": name, "version": latest.version, "lens": lens},
+        payload={
+            "kind": "adopt",
+            "name": name,
+            "version": latest.version,
+            "lens": lens,
+            "publisher": latest.publisher,
+            "corpus_entry_id": latest.corpus_entry_id,
+        },
     )
 
 

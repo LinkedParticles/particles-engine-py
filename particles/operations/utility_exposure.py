@@ -67,10 +67,10 @@ from particles.operations.query.as_of import (
     load_retirement_index,
 )
 from particles.store.event_store import (
+    EXPLICIT_RETRACTION_EVENTS,
     EventRefKind,
     OperatorEventRefRow,
     OperatorEventRow,
-    OperatorEventType,
 )
 from particles.store.particle_store import ParticleRow, ProvenanceEdgeRow
 from particles.store.session_exposure_store import session_exposures_for
@@ -314,7 +314,10 @@ class ExposureReader:
 
 
 async def load_explicit_retractions(session: AsyncSession) -> dict[str, datetime]:
-    """Normalized-content key → the earliest ``PARTICLE_RETRACTED`` event naming that claim.
+    """Normalized-content key → the earliest explicit-retraction event naming that claim.
+
+    The events are ``PARTICLE_RETRACTED`` and ``UNEXAMINED_BELIEFS_RETIRED``,
+    both an owner's ruling on the claim.
 
     An explicit retraction is a judgment about the claim, so it reaches every
     copy with the same normalized content (condition 5). Cascade
@@ -326,7 +329,7 @@ async def load_explicit_retractions(session: AsyncSession) -> dict[str, datetime
         .join(OperatorEventRefRow, OperatorEventRefRow.event_id == OperatorEventRow.event_id)
         .join(ParticleRow, ParticleRow.id == OperatorEventRefRow.ref_id)
         .where(
-            OperatorEventRow.event_type == OperatorEventType.PARTICLE_RETRACTED.value,
+            OperatorEventRow.event_type.in_(EXPLICIT_RETRACTION_EVENTS),
             OperatorEventRefRow.ref_kind == EventRefKind.PARTICLE.value,
         )
     )

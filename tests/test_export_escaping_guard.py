@@ -69,6 +69,7 @@ ESCAPES = set(escape.__all__) | {
     # ``render/markdown.py``'s one-line digest form, and the sentinel escape
     # that keeps a MEMORY.md bullet inside its region.
     "_inert_line",
+    "quoted_claim",
     "_inert_bullet",
     "neutralize_comment_delimiters",
     # A projected section's listing line (security review 2026-10-30-1, AB22).
@@ -79,6 +80,30 @@ ESCAPES = set(escape.__all__) | {
 #: whose stored parts were escaped where it was built. Each entry is the
 #: expression's source as ``ast.unparse`` writes it.
 ENGINE_MADE: dict[str, set[str]] = {
+    "operations/loaded_status.py": {
+        # Ids the store or the loaded line's own id pattern made.
+        "_short(entry.replacement_id)",
+        "entry.id[:8]",
+        "entry.particle_id[:8]",
+        "label",
+        # Clauses built here from those ids, dates and quoted claims.
+        "replacement",
+        "favour",
+        "against",
+        "what_happened(entry)",
+        "when",
+        "rendered_at.astimezone(UTC)",
+        "rest",  # a count
+        # Closed vocabularies: the reason wordings and the status enums.
+        "_RETRACTED[reason]",
+        "reason or entry.status",
+    },
+    "git_remote/replay.py": {
+        "short_id(pid)",  # "p-" and alphanumerics of a checked id
+        "_subject_short(subject_id)",  # alphanumerics of a checked id
+        "title",  # "Unlinked" or heading(), which escapes the Subject name
+        "lines",  # line() outputs, each escaping its claim text
+    },
     "exporters/anki.py": {
         # A card's front, composed from the subject name and a fixed label; the
         # whole front is written through ``anki_field`` on its card line.
@@ -212,6 +237,8 @@ GUARDED = [
     "render/article_synthesis/render.py",
     "render/markdown.py",
     "operations/projection/project.py",
+    "git_remote/replay.py",
+    "operations/loaded_status.py",
 ]
 
 #: In ``render/markdown.py`` only the particle and lint renderers and the
@@ -234,6 +261,12 @@ _MARKDOWN_RENDERERS = {
 _SCOPED_RENDERERS = {
     "render/markdown.py": _MARKDOWN_RENDERERS,
     "operations/projection/project.py": {"_deterministic_section_body"},
+    # The git remote helper's pages: a Subject heading and one line per belief.
+    # Commit messages are plain text, not Markdown.
+    "git_remote/replay.py": {"heading", "line", "render"},
+    # The session-start section on loaded lines the store retired quotes stored
+    # claims into the context an agent reads (security review RC14).
+    "operations/loaded_status.py": {"_replacement", "what_happened", "render_loaded_retired"},
 }
 
 

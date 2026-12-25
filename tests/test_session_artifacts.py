@@ -20,6 +20,7 @@ import pytest
 from particles.config import get_config
 from particles.core.schema import ClaimTerm, StructuredClaim, TermKind, UncertaintyNature
 from particles.extraction import general
+from particles.extraction.components import assemble_prompt
 from particles.extraction.general import CandidateParticle, GeneralExtractor
 from particles.extraction.session_artifacts import (
     is_description_subject,
@@ -229,7 +230,9 @@ class TestPromptComponent:
         assert general.PROMPT_REFERENCE_DATE in names
 
     def test_every_other_prompt_is_unchanged(self) -> None:
-        prompt = general._build_extract_prompt(scope_enabled=True, modality_enabled=True)
+        prompt = assemble_prompt(
+            general.extract_prompt_components(scope_enabled=True, modality_enabled=True)
+        )
         assert "SESSION ARTIFACTS" not in prompt
         assert "SESSION DAYS" not in prompt
 

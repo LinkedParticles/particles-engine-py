@@ -309,6 +309,7 @@ class TestExposure:
     ) -> None:
         """Unit test 2: a token hit on a belief the session was not shown nominates nothing."""
         import particles.operations.utility_mining as um
+        from particles.store.particle_store import get_particles_by_status
 
         s = file_db_session
         await _rule_file(s, "agents", f"{ROOT}/AGENTS.md")
@@ -327,9 +328,19 @@ class TestExposure:
 
         monkeypatch.setattr(um, "complete", lambda _p, prompt, **k: judge(prompt, **k))
         get_config().utility.mining.behavioural_matching = True
-        result = await um.mine_session_from_transcript(
-            "default", "[tool: Bash — git commit -s -m x]\n", "now"
+        harvested = um.HarvestedSession(
+            session_id="now",
+            transcript="[tool: Bash — git commit -s -m x]\n",
+            entry_tags=["claude-code", "session:now", f"project:{KEY}"],
+            first_captured_at=START + timedelta(hours=1),
+            latest_captured_at=START + timedelta(hours=1),
         )
+        actives = await get_particles_by_status(s, Status.ACTIVE)
+        reader = await ExposureReader.load(s)
+        mine = await um.plan_harvested_session(s, reader, harvested, actives)
+        (replies,) = await um.judge_sessions([mine])
+        result = await um.record_session_mine(s, mine, replies)
+        await s.commit()
 
         assert result.literal_nominated == 1
         assert result.candidates == 1  # only the rule file's belief was shown

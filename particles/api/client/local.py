@@ -39,10 +39,14 @@ from particles.api.client.base import (
     TextDepositOutcome,
 )
 from particles.config import get_config
+from particles.core.open_enum import decode_known
 from particles.core.schema import (
     ContestedBadge,
     CorpusEntry,
     GraphData,
+    GraphMembersChoice,
+    GraphPartKind,
+    GraphViewChoice,
     LintReport,
     Particle,
     ParticleRelation,
@@ -67,11 +71,13 @@ if TYPE_CHECKING:
     from particles.operations.curation import CardKind, CurationCard, CurationQueueResult
     from particles.operations.deposit_suggest import DepositSuggestReport
     from particles.operations.digest import RenderedDigest
+    from particles.operations.loaded_status import LoadedStatus
     from particles.operations.projection import DocManifest
     from particles.operations.projection.memory_region import MemoryRegion
     from particles.operations.source_passage import SourcePassage
     from particles.store.event_store import OperatorEvent
-    from particles.store.session_exposure_store import SessionExposure
+    from particles.store.session_exposure_store import ServedResult, SessionExposure
+    from particles.store.told_store import ContextManifest
 
 
 def _document_tags(tags: list[str] | None, *, standing: bool) -> list[str]:
@@ -255,6 +261,11 @@ class LocalBackend:
         max_nodes: int | None = None,
         store: str = "default",
         observer_project: str | None = None,
+        view: GraphViewChoice = "subjects",
+        part: str | None = None,
+        part_kind: GraphPartKind | None = None,
+        members: GraphMembersChoice = "listed",
+        depth: int = 1,
     ) -> GraphData:
         from particles.operations.graph_view import build_graph_data
 
@@ -285,9 +296,22 @@ class LocalBackend:
                 max_nodes=max_nodes,
                 observer_project=observer_project,
                 manifest_root=manifest_root,
+                view=view,
+                part=part,
+                part_kind=part_kind,
+                members=members,
+                depth=depth,
             )
 
-    async def lint(self, *, fix: bool, semantic: bool, low_coverage_threshold: int) -> LintReport:
+    async def lint(
+        self,
+        *,
+        fix: bool,
+        semantic: bool,
+        low_coverage_threshold: int,
+        verify: bool = True,
+        on_verify_plan: Callable[[int, float | None], None] | None = None,
+    ) -> LintReport:
         from particles.operations.lint import run_lint
 
         async with session_scope() as session:
@@ -296,6 +320,8 @@ class LocalBackend:
                 fix=fix,
                 semantic=semantic,
                 low_coverage_threshold=low_coverage_threshold,
+                verify=verify,
+                on_verify_plan=on_verify_plan,
             )
 
     async def review_list(self) -> list[Particle]:
@@ -312,10 +338,15 @@ class LocalBackend:
         domain: str,
         note: str | None,
     ) -> ReviewParticle:
-        from particles.operations.review import resolve
+        from particles.operations.review import probe_promotions, resolve
 
+        # The probe is asked before the writer lock, never under it.
         async with session_scope() as session:
-            return await resolve(session, particle_id, action, reviewer_id, domain, note)
+            probed = await probe_promotions(session, particle_id, action)
+        async with session_scope(write=True) as session:
+            return await resolve(
+                session, particle_id, action, reviewer_id, domain, note, probed=probed
+            )
 
     async def quality(self) -> QualityReport:
         from particles.operations.quality import get_quality_report
@@ -330,6 +361,8 @@ class LocalBackend:
         kind: CardKind | None,
         semantic: bool,
         no_snapshot: bool,
+        dormant: bool = False,
+        session_bound: bool = False,
     ) -> CurationQueueResult:
         from particles.operations.curation import QueueSource, build_curation_queue
 
@@ -340,6 +373,8 @@ class LocalBackend:
                 kind=kind,
                 semantic=semantic,
                 source=QueueSource.LIVE if no_snapshot else QueueSource.SNAPSHOT,
+                dormant=dormant,
+                session_bound=session_bound,
             )
 
     async def curation_card(self, key: str) -> CurationCard | None:
@@ -674,6 +709,11 @@ class LocalBackend:
 
         return await build_retirement_notice(store, project, since)
 
+    async def loaded_statuses(self, store: str, ids: list[str]) -> list[LoadedStatus]:
+        from particles.operations.loaded_status import build_loaded_statuses
+
+        return await build_loaded_statuses(store, ids)
+
     async def digest_located(
         self,
         store: str,
@@ -715,6 +755,22 @@ class LocalBackend:
 
         async with session_scope(store, write=True) as session:  # writer lock
             await record_session_exposure(session, exposure)
+            await session.commit()
+
+    async def record_context_manifest(self, store: str, manifest: ContextManifest) -> None:
+        from particles.store.told_store import record_context_manifest
+
+        async with session_scope(store, write=True) as session:  # writer lock
+            await record_context_manifest(session, manifest)
+            await session.commit()
+
+    async def record_served_result(self, store: str, served: ServedResult) -> None:
+        from particles.operations.served_results import record_served
+
+        if not get_config().served_results.enabled:
+            return  # nothing to write, so no writer lock is taken
+        async with session_scope(store, write=True) as session:  # writer lock
+            await record_served(session, served)
             await session.commit()
 
     async def events_list(
@@ -912,7 +968,7 @@ class LocalBackend:
 
         async with session_scope(write=True) as session:  # writer lock
             removed = await delete_relation(
-                session, particle_a, particle_b, RelationType(relation_type)
+                session, particle_a, particle_b, decode_known(RelationType, relation_type)
             )
             await session.commit()
             return removed

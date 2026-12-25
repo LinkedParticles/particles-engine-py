@@ -1,0 +1,277 @@
+{
+ "about": "The pinned format fixture: replayed under format, this log makes head.",
+ "format": 3,
+ "rows": [
+  {
+   "seq": 1,
+   "recorded_at": "2026-12-01T12:00:01Z",
+   "kind": "subject_created",
+   "subject_id": "subject-one",
+   "value": {
+    "name": "<b>Alpha</b> # ![x](https://t.example/x.png)"
+   }
+  },
+  {
+   "seq": 2,
+   "recorded_at": "2026-12-01T12:00:02Z",
+   "kind": "subject_created",
+   "subject_id": "subject-two",
+   "value": {
+    "name": "Café — Beta"
+   }
+  },
+  {
+   "seq": 3,
+   "recorded_at": "2026-12-01T12:00:03Z",
+   "kind": "subject_created",
+   "subject_id": "subject-three",
+   "value": {
+    "name": null
+   }
+  },
+  {
+   "seq": 4,
+   "recorded_at": "2026-12-01T12:00:33Z",
+   "kind": "asserted",
+   "particle_id": "0a1b2c3d-0000-4000-8000-00000000000a",
+   "principal": "agent:extractor",
+   "value": {
+    "asserted_by": "agent:extractor",
+    "asserted_at": "2026-12-01T12:00:03Z",
+    "supersedes": null,
+    "born_retired": false,
+    "source_entry_id": "entry-one"
+   }
+  },
+  {
+   "seq": 5,
+   "recorded_at": "2026-12-01T12:00:33Z",
+   "kind": "linked",
+   "particle_id": "0a1b2c3d-0000-4000-8000-00000000000a",
+   "subject_id": "subject-one"
+  },
+  {
+   "seq": 6,
+   "recorded_at": "2026-12-01T12:00:33Z",
+   "kind": "linked",
+   "particle_id": "0a1b2c3d-0000-4000-8000-00000000000a",
+   "subject_id": "subject-two"
+  },
+  {
+   "seq": 7,
+   "recorded_at": "2026-12-01T12:00:34Z",
+   "kind": "asserted",
+   "particle_id": "1b2c3d4e-0000-4000-8000-00000000000b",
+   "principal": "agent:extractor",
+   "value": {
+    "asserted_by": "agent:extractor",
+    "asserted_at": "2026-12-01T12:00:33Z",
+    "supersedes": null,
+    "born_retired": false,
+    "source_entry_id": "entry-one"
+   }
+  },
+  {
+   "seq": 8,
+   "recorded_at": "2026-12-01T12:00:34Z",
+   "kind": "linked",
+   "particle_id": "1b2c3d4e-0000-4000-8000-00000000000b",
+   "subject_id": "subject-one"
+  },
+  {
+   "seq": 9,
+   "recorded_at": "2026-12-01T12:00:35Z",
+   "kind": "asserted",
+   "particle_id": "2c3d4e5f-0000-4000-8000-00000000000c",
+   "principal": "agent:extractor",
+   "value": {
+    "asserted_by": "agent:extractor",
+    "asserted_at": "2026-12-01T12:00:34Z",
+    "supersedes": null,
+    "born_retired": false,
+    "source_entry_id": "entry-gone"
+   }
+  },
+  {
+   "seq": 10,
+   "recorded_at": "2026-12-01T12:00:35Z",
+   "kind": "linked",
+   "particle_id": "2c3d4e5f-0000-4000-8000-00000000000c",
+   "subject_id": "subject-three"
+  },
+  {
+   "seq": 11,
+   "recorded_at": "2026-12-01T12:01:05Z",
+   "kind": "asserted",
+   "particle_id": "3d4e5f60-0000-4000-8000-00000000000d",
+   "principal": "agent:extractor",
+   "value": {
+    "asserted_by": "agent:extractor",
+    "asserted_at": "2026-12-01T12:00:35Z",
+    "supersedes": null,
+    "born_retired": false,
+    "source_entry_id": "entry-two"
+   }
+  },
+  {
+   "seq": 12,
+   "recorded_at": "2026-12-01T12:01:35Z",
+   "kind": "renamed",
+   "subject_id": "subject-two",
+   "value": {
+    "old": "Café — Beta",
+    "new": "Beta\nPrime"
+   }
+  },
+  {
+   "seq": 13,
+   "recorded_at": "2026-12-01T12:02:05Z",
+   "kind": "operator_event",
+   "event_id": "ev-merge",
+   "principal": "cli:links",
+   "value": {
+    "type": "DUPLICATES_MERGED",
+    "refs": [
+     {
+      "kind": "particle",
+      "id": "1b2c3d4e-0000-4000-8000-00000000000b"
+     },
+     {
+      "kind": "particle",
+      "id": "0a1b2c3d-0000-4000-8000-00000000000a"
+     }
+    ]
+   }
+  },
+  {
+   "seq": 14,
+   "recorded_at": "2026-12-01T12:02:05Z",
+   "kind": "status_changed",
+   "particle_id": "1b2c3d4e-0000-4000-8000-00000000000b",
+   "value": {
+    "status": "SUPERSEDED",
+    "reason": "DUPLICATE_MERGED",
+    "retired_at": "2026-12-01T12:02:01Z"
+   }
+  },
+  {
+   "seq": 15,
+   "recorded_at": "2026-12-01T12:02:35Z",
+   "kind": "status_changed",
+   "particle_id": "3d4e5f60-0000-4000-8000-00000000000d",
+   "value": {
+    "status": "SUPERSEDED",
+    "reason": "EXPLICIT_SUPERSESSION",
+    "retired_at": "2026-12-01T12:02:31Z"
+   }
+  },
+  {
+   "seq": 16,
+   "recorded_at": "2026-12-01T12:02:35Z",
+   "kind": "asserted",
+   "particle_id": "4e5f6071-0000-4000-8000-00000000000e",
+   "principal": "agent:extractor",
+   "value": {
+    "asserted_by": "agent:extractor",
+    "asserted_at": "2026-12-01T12:02:35Z",
+    "supersedes": "3d4e5f60-0000-4000-8000-00000000000d",
+    "born_retired": false,
+    "source_entry_id": null
+   }
+  },
+  {
+   "seq": 17,
+   "recorded_at": "2026-12-01T12:02:35Z",
+   "kind": "linked",
+   "particle_id": "4e5f6071-0000-4000-8000-00000000000e",
+   "subject_id": "subject-two"
+  },
+  {
+   "seq": 18,
+   "recorded_at": "2026-12-01T12:03:05Z",
+   "kind": "asserted",
+   "particle_id": "5f607182-0000-4000-8000-00000000000f",
+   "principal": "agent:extractor",
+   "value": {
+    "asserted_by": "agent:extractor",
+    "asserted_at": "2026-12-01T12:02:35Z",
+    "supersedes": null,
+    "born_retired": false,
+    "source_entry_id": "entry-two"
+   }
+  },
+  {
+   "seq": 19,
+   "recorded_at": "2026-12-01T12:03:05Z",
+   "kind": "linked",
+   "particle_id": "5f607182-0000-4000-8000-00000000000f",
+   "subject_id": "subject-one"
+  },
+  {
+   "seq": 20,
+   "recorded_at": "2026-12-01T12:03:35Z",
+   "kind": "deleted",
+   "particle_id": "2c3d4e5f-0000-4000-8000-00000000000c"
+  },
+  {
+   "seq": 21,
+   "recorded_at": "2026-12-01T12:03:35Z",
+   "kind": "unlinked",
+   "particle_id": "2c3d4e5f-0000-4000-8000-00000000000c",
+   "subject_id": "subject-three"
+  },
+  {
+   "seq": 22,
+   "recorded_at": "2026-12-01T12:03:35Z",
+   "kind": "subject_deleted",
+   "subject_id": "subject-three"
+  },
+  {
+   "seq": 23,
+   "recorded_at": "2026-12-01T12:03:35Z",
+   "kind": "operator_event",
+   "event_id": "ev-delete",
+   "principal": "cli:corpus",
+   "value": {
+    "type": "CORPUS_ENTRY_DELETED",
+    "refs": [
+     {
+      "kind": "corpus_entry",
+      "id": "entry-gone"
+     },
+     {
+      "kind": "particle",
+      "id": "2c3d4e5f-0000-4000-8000-00000000000c"
+     }
+    ]
+   }
+  }
+ ],
+ "texts": {
+  "0a1b2c3d-0000-4000-8000-00000000000a": "Alpha holds `code` and <script>alert(1)</script>\nand a second line",
+  "1b2c3d4e-0000-4000-8000-00000000000b": "Alpha, a copy: [link](https://t.example) | cell",
+  "3d4e5f60-0000-4000-8000-00000000000d": "> quoted\n# heading-looking",
+  "4e5f6071-0000-4000-8000-00000000000e": "Replacement text — with ünïcode and a trailing backslash \\",
+  "5f607182-0000-4000-8000-00000000000f": "Plain claim with a status:: field, a #tag and a lone ` mark."
+ },
+ "uris": {
+  "entry-one": "https://example.test/one",
+  "entry-two": "https://example.test/two\nsplit"
+ },
+ "events": {
+  "ev-merge": {
+   "event_type": "DUPLICATES_MERGED",
+   "lineage": {
+    "superseded": [
+     "1b2c3d4e-0000-4000-8000-00000000000b"
+    ],
+    "survivor": "0a1b2c3d-0000-4000-8000-00000000000a"
+   }
+  },
+  "ev-delete": {
+   "event_type": "CORPUS_ENTRY_DELETED",
+   "lineage": {}
+  }
+ },
+ "head": "cb03dccab7453663c4a226162b61ed0dbf487eda"
+}

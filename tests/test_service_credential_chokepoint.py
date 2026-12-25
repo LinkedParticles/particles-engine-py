@@ -40,6 +40,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import particles
+from particles.corpus.fetch import FetchedSource
 from particles.http import (
     service_credential,
     service_credentials_withheld,
@@ -393,9 +394,9 @@ class _RecordingImporter:
     def accepts_url(self, url: str) -> bool:
         return url.startswith("https://github.com/")
 
-    async def refetch(self, uri_r: str) -> bytes:
+    async def refetch(self, uri_r: str) -> FetchedSource:
         self.saw.append(service_credential("github"))
-        return b"refreshed"
+        return FetchedSource(b"refreshed", None, None)
 
 
 async def _github_entry(session: Any, *, agent: bool) -> str:

@@ -172,6 +172,23 @@ async def test_wrong_retracts_the_replacement(db_session: Any, runs_dir: Path) -
     assert json.loads(line)["ruling"] == "rejected"
 
 
+async def test_wrong_is_refused_when_the_records_name_two_replacements(
+    db_session: Any, runs_dir: Path
+) -> None:
+    """A wrong ruling retracts its replacement, so a disagreement refuses it."""
+    from particles.operations.retirement_restore import RestoreRefused, restore_retirement
+    from particles.store.particle_store import insert_particle
+
+    boston, denver = await _pair(db_session)
+    pointer = boston.model_copy(
+        update={"id": str(uuid.uuid4()), "content": "A third reading.", "supersedes": boston.id}
+    )
+    await insert_particle(db_session, pointer, embedding=[1.0, 0.0, 0.0])
+    with pytest.raises(RestoreRefused, match="more than one recorded replacement"):
+        await restore_retirement(db_session, boston.id, "wrong", actor="test", store="default")
+    assert await _status(db_session, denver.id) == (Status.ACTIVE, None)
+
+
 async def test_only_a_replacement_demotion_is_restored_and_only_once(db_session: Any) -> None:
     from particles.operations.retirement_restore import RestoreRefused, restore_retirement
 
@@ -184,6 +201,143 @@ async def test_only_a_replacement_demotion_is_restored_and_only_once(db_session:
         await restore_retirement(db_session, boston.id, "holds", actor="t", store="default")
     with pytest.raises(ValueError, match="--replacement"):
         await restore_retirement(db_session, boston.id, "maybe", actor="t", store="default")
+
+
+async def _demotion_cards(session: Any, **kwargs: Any) -> list[Any]:
+    from particles.operations.curation import CardKind, build_curation_queue
+
+    # The queue lists a retirement only when asked for by kind.
+    cards = (
+        await build_curation_queue(session, semantic=False, kind=CardKind.DEMOTION, **kwargs)
+    ).cards
+    return list(cards)
+
+
+async def test_the_demotion_card_carries_its_retirement_record(db_session: Any) -> None:
+    from particles.store.event_store import list_events
+
+    boston, denver = await _pair(db_session)
+    [card] = await _demotion_cards(db_session)
+    [event] = await list_events(db_session, event_type=OperatorEventType.UPDATE_SUPERSESSION)
+    record = card.demotion
+    assert record is not None
+    assert (record.retired_id, record.replacement_id) == (boston.id, denver.id)
+    assert (record.event_id, record.route) == (event.event_id, "ladder")
+    assert record.retired_at is not None and not record.born_retired
+    # The dates rung 2.5 compared: each claim's source, not its extraction.
+    assert record.retired_source_date is not None
+    assert record.replacement_source_date is not None
+    assert record.retired_source_date.replace(tzinfo=UTC) == T0 + timedelta(days=1)
+    assert record.replacement_source_date.replace(tzinfo=UTC) == T0 + timedelta(days=9)
+    assert record.same_source is False
+    notes = " ".join(record.notes)
+    assert boston.id in notes and denver.id in notes and event.event_id in notes
+    assert "2026-10-02 00:00:00 UTC" in notes and "2026-10-10 00:00:00 UTC" in notes
+    assert "different sources" in notes
+
+
+async def test_the_record_says_when_a_claim_was_never_active() -> None:
+    from particles.operations.curation.cards import DemotionBrief
+
+    born = DemotionBrief(retired_id="r", replacement_id="w", born_retired=True, same_source=True)
+    assert born.notes == [
+        "Retired claim r, replaced by w.",
+        "The retired claim was never active: it was retired as it was extracted.",
+    ]
+    undated = DemotionBrief(retired_id="r", replacement_id="w", retired_at=T0)
+    assert undated.notes[1] == "Retired on 2026-10-01 00:00 UTC. No event records the decision."
+
+
+async def test_the_card_restores_and_wrong_retracts_the_replacement(
+    db_session: Any, runs_dir: Path
+) -> None:
+    from particles.operations.curation import apply_gesture
+
+    boston, denver = await _pair(db_session)
+    [card] = await _demotion_cards(db_session)
+    assert "restore" in card.suggested_gestures
+    line = await apply_gesture(db_session, card, "restore", replacement="wrong", actor="test")
+    await db_session.commit()
+    assert line.startswith(f"Restored {boston.id[:8]} as ")
+    assert f"Retracted the replacement {denver.id[:8]}" in line
+    assert await _status(db_session, denver.id) == (
+        Status.RETRACTED,
+        StatusReason.EXPLICIT_RETRACTION,
+    )
+    assert await _demotion_cards(db_session) == []
+    [fixture] = (runs_dir / "demotion-rulings.jsonl").read_text().splitlines()
+    assert json.loads(fixture)["ruling"] == "rejected"
+
+
+async def test_a_restore_that_keeps_both_answers_the_card(db_session: Any, runs_dir: Path) -> None:
+    from particles.operations.curation import CurationCard, apply_gesture
+
+    boston, denver = await _pair(db_session)
+    [served] = await _demotion_cards(db_session)
+    # A key sorts its two ids, so the gesture finds the retired claim itself.
+    card = CurationCard.from_key(served.key)
+    line = await apply_gesture(db_session, card, "restore", replacement="holds", actor="test")
+    await db_session.commit()
+    assert "The replacement stays active." in line
+    assert await _status(db_session, denver.id) == (Status.ACTIVE, None)
+    # Live, and from a collection built before the restore, the card is gone.
+    assert await _demotion_cards(db_session) == []
+    assert await _demotion_cards(db_session, cards=[served]) == []
+
+
+async def test_a_card_stored_before_the_gesture_existed_offers_it(db_session: Any) -> None:
+    await _pair(db_session)
+    [served] = await _demotion_cards(db_session)
+    stored = served.model_copy(
+        update={"suggested_gestures": ["affirm", "dismiss", "snooze"], "demotion": None}
+    )
+    [again] = await _demotion_cards(db_session, cards=[stored])
+    assert again.suggested_gestures == ["affirm", "dismiss", "restore", "snooze"]
+    assert again.demotion is not None
+
+
+async def test_the_card_refuses_a_pair_whose_replacement_was_itself_retired(
+    db_session: Any,
+) -> None:
+    from particles.operations.curation import CurationCard, apply_gesture
+
+    boston, denver = await _pair(db_session)
+    [served] = await _demotion_cards(db_session)
+    austin = await _claim(db_session, "The user's home city is Austin.", day=20)
+    await _retire(db_session, denver, austin)
+    await db_session.commit()
+    # Both claims of the old key are now retired: the key cannot say which.
+    card = CurationCard.from_key(served.key)
+    with pytest.raises(ValueError, match="active replacement"):
+        await apply_gesture(db_session, card, "restore", replacement="wrong", actor="test")
+    assert await _status(db_session, austin.id) == (Status.ACTIVE, None)
+
+
+async def test_a_claim_restated_in_the_replacements_source_shares_it(db_session: Any) -> None:
+    from particles.operations.curation.demotion import build_demotion_brief
+    from particles.store.particle_store import get_particle
+
+    boston, denver = await _pair(db_session)
+    shared = boston.model_copy(update={"provenance": [*boston.provenance, *denver.provenance]})
+    record = await build_demotion_brief(db_session, shared, denver)
+    assert record.same_source is True
+    assert "different sources" not in " ".join(record.notes)
+    found = await get_particle(db_session, boston.id)
+    assert found is not None
+    alone = await build_demotion_brief(db_session, found, denver)
+    assert alone.same_source is False and alone.retired_at is not None
+    assert alone.retired_at.tzinfo is not None
+
+
+async def test_the_card_refuses_a_restore_with_no_ruling(db_session: Any) -> None:
+    from particles.operations.curation import apply_gesture
+
+    await _pair(db_session)
+    [card] = await _demotion_cards(db_session)
+    with pytest.raises(ValueError, match="--replacement wrong"):
+        await apply_gesture(db_session, card, "restore", actor="test")
+    with pytest.raises(ValueError, match="--replacement wrong"):
+        await apply_gesture(db_session, card, "restore", replacement="maybe", actor="test")
 
 
 async def test_from_entry_finds_what_one_source_retired_within_the_window(

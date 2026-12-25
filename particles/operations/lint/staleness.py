@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from particles.config import get_config
 from particles.core.schema import LintFinding, ProvenanceRefType
 from particles.core.status import Status, StatusReason
-from particles.corpus.store import CorpusEntryRow, get_snapshot
+from particles.corpus.store import CorpusEntryRow, get_ref_snapshot, get_snapshot
 from particles.operations.abstraction import is_derived
 from particles.operations.query.decay_policy import load_decay_policy
 from particles.store.event_store import record_claims_retired
@@ -252,7 +252,7 @@ async def _check_recency_staleness(session: AsyncSession) -> list[LintFinding]:
         for ref in p.provenance:
             if not ref.snapshot_id or not ref.corpus_entry_id:
                 continue
-            snapshot = await get_snapshot(session, ref.snapshot_id)
+            snapshot = await get_ref_snapshot(session, ref)
             if snapshot is None or snapshot.content_published_at is None:
                 continue
             entry = await session.get(CorpusEntryRow, ref.corpus_entry_id)

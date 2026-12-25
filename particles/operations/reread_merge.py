@@ -76,6 +76,7 @@ from particles.ingest.duplicate_judge import (
 )
 from particles.llm.breaker import PROBE_MAX_TOKENS, llm_circuit_open
 from particles.operations.probe_ledger import model_label, recall, remember
+from particles.render.escape import csv_row
 
 log = logging.getLogger(__name__)
 
@@ -367,7 +368,7 @@ def labels_needed(misses: int, cap: int = 100_000) -> int:
 class LabelScore:
     """One stratum's labels against the admission bar."""
 
-    stratum: Stratum
+    stratum: str
     labelled: int
     correct: int
     lower_bound: float
@@ -377,15 +378,21 @@ class LabelScore:
     rule_correct: int
 
 
-def score_labels(rows: Iterable[Mapping[str, str]]) -> list[LabelScore]:
+def score_labels(
+    rows: Iterable[Mapping[str, str]], strata: Sequence[str] = ("high", "low")
+) -> list[LabelScore]:
     """Score a labelled sheet per stratum; unlabelled rows are ignored.
+
+    ``strata`` names the sheet's strata, in the order scored: a re-read sheet
+    has ``high`` and ``low``, and a cross-source measurement sheet
+    adds ``mid``. A row in no named stratum is ignored.
 
     A label of ``same`` (or ``y`` / ``yes``) is a correct ``SAME`` verdict;
     ``different`` (or ``n`` / ``no``) is a false one. Every labelled row counts
     against the judge, including those a guard blocked, because the bar
     measures the judge; the write rule's own precision is reported beside it.
     """
-    tallies: dict[str, list[int]] = {"high": [0, 0, 0, 0], "low": [0, 0, 0, 0]}
+    tallies: dict[str, list[int]] = {name: [0, 0, 0, 0] for name in strata}
     for row in rows:
         label = (row.get("label") or "").strip().lower()
         if label in {"same", "y", "yes"}:
@@ -404,7 +411,7 @@ def score_labels(rows: Iterable[Mapping[str, str]]) -> list[LabelScore]:
             t[2] += 1
             t[3] += correct
     scores: list[LabelScore] = []
-    for name in ("high", "low"):
+    for name in strata:
         labelled, correct, rule_n, rule_c = tallies[name]
         bound = wilson_lower_bound(correct, labelled)
         scores.append(
@@ -523,6 +530,10 @@ async def _gather(session: AsyncSession) -> _Gathered:
     similarity: dict[frozenset[str], float] = {}
     for cluster in suggest.clusters:
         for c in cluster.candidates:
+            # a pair whose sides share no Subject reaches the
+            # curator through a card only; no admission here covers it.
+            if c.cross_subject:
+                continue
             key = frozenset((c.particle_a, c.particle_b))
             similarity[key] = max(similarity.get(key, 0.0), c.similarity)
 
@@ -1066,31 +1077,35 @@ def write_sheet(report: RereadReport, particles_text: Mapping[str, str], path: P
     with path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
         writer.writerow(
-            [
-                "stratum",
-                "survivor_id",
-                "copy_id",
-                "cosine",
-                "survivor_text",
-                "copy_text",
-                "update",
-                "guard",
-                "label",
-            ]
+            csv_row(
+                [
+                    "stratum",
+                    "survivor_id",
+                    "copy_id",
+                    "cosine",
+                    "survivor_text",
+                    "copy_text",
+                    "update",
+                    "guard",
+                    "label",
+                ]
+            )
         )
         for i in rows:
             writer.writerow(
-                [
-                    i.stratum,
-                    i.survivor_id,
-                    i.copy_id,
-                    "" if i.cosine is None else f"{i.cosine:.4f}",
-                    particles_text.get(i.survivor_id, ""),
-                    particles_text.get(i.copy_id, ""),
-                    i.update or "",
-                    i.block.value if i.block in GUARD_BLOCKS else "",
-                    "",
-                ]
+                csv_row(
+                    [
+                        i.stratum,
+                        i.survivor_id,
+                        i.copy_id,
+                        "" if i.cosine is None else f"{i.cosine:.4f}",
+                        particles_text.get(i.survivor_id, ""),
+                        particles_text.get(i.copy_id, ""),
+                        i.update or "",
+                        i.block.value if i.block in GUARD_BLOCKS else "",
+                        "",
+                    ]
+                )
             )
     return len(rows)
 

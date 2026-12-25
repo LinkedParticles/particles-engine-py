@@ -66,7 +66,9 @@ async def _validity(*, limit: int | None, dry_run: bool, verbose: bool) -> None:
     from particles.operations.validity import regenerate_validity
 
     progress = progress_line if verbose else None
-    async with session_scope(write=not dry_run) as session:
+    # No writer lock on the session: the operation takes it per chunk of
+    # writes, and the lock is not re-entrant.
+    async with session_scope() as session:
         summary = await regenerate_validity(
             session, limit=limit, dry_run=dry_run, progress=progress
         )

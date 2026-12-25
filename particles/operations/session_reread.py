@@ -36,9 +36,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from particles.config import get_config
 from particles.core.schema import ExtractionStatus, Particle, ProvenanceRefType
 from particles.corpus.deposit import load_blob
-from particles.corpus.store import list_extraction_bases
+from particles.corpus.store import get_entry, list_extraction_bases
 from particles.extraction.day_marks import first_mark_offset, reduce_marks
-from particles.operations.audit import ExtractionCall
+from particles.operations.audit import ExtractionCall, resolves_subjects
 from particles.operations.reindex import _entry_claims, _reindex_append_entry
 from particles.store.particle_store import get_active_particles_for_entry
 from particles.store.relation_store import get_relations_for_particle
@@ -94,7 +94,9 @@ async def plan_reread(
     plan, so the caller deposits it and plans again.
     """
     plan = RereadPlan(entry_id=entry_id)
-    stored = await list_extraction_bases(session, entry_id)
+    # A collapsed snapshot was never read and its blob is gone:
+    # it is no step of the replay and no base of one.
+    stored = [row for row in await list_extraction_bases(session, entry_id) if not row.collapsed]
     rows = [(row.snapshot_id, row.extraction_status) for row in stored]
     try:
         contents = [load_blob(row.content_hash) for row in stored]
@@ -147,7 +149,10 @@ async def plan_reread(
         if seen and min(seen) >= first:
             plan.retire.append(particle)
     plan.retire_with_state = await _with_operator_state(session, plan.retire)
-    plan.calls = _planned_calls(ends, first)
+    entry = await get_entry(session, entry_id)
+    plan.calls = _planned_calls(
+        ends, first, resolving=resolves_subjects(entry.source_type if entry else None)
+    )
     return plan
 
 
@@ -167,7 +172,7 @@ async def run_reread(session: AsyncSession, plan: RereadPlan) -> int:
     )
 
 
-def _planned_calls(ends: list[int], first: int) -> list[ExtractionCall]:
+def _planned_calls(ends: list[int], first: int, *, resolving: bool = True) -> list[ExtractionCall]:
     """The calls the replay makes, step by step, as the delta read cuts them.
 
     The first step reads whole when nothing precedes it, else as a delta;
@@ -185,7 +190,9 @@ def _planned_calls(ends: list[int], first: int) -> list[ExtractionCall]:
         for piece in range(pieces):
             chars = min(size, length - piece * size)
             context = 0 if whole else min(cfg.append_context_chars, start + piece * size)
-            calls.append(ExtractionCall(chars=chars, context_chars=context))
+            calls.append(
+                ExtractionCall(chars=chars, context_chars=context, resolves_subjects=resolving)
+            )
         start = ends[index]
     return calls
 

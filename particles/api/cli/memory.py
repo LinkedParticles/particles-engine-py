@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -79,6 +80,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from particles.operations.consolidation import PassEnded, ProjectionRunner
+    from particles.operations.utility_sweep import PressSimulation
 
 memory_app = typer.Typer(help="Agent-memory maintenance.", no_args_is_help=True)
 app.add_typer(memory_app, name="memory")
@@ -193,9 +195,9 @@ def useful_cmd(
 
     Use this for the beliefs the transcript miner cannot see: prohibitions
     ("never do X") and design stances, which you comply with by *not* acting and
-    which therefore leave no tool-call trace. One press is worth
-    `utility.explicit_weight` mined events, because the miner fires once per
-    session while you fire once. It is capped at one credit per belief per
+    which therefore leave no tool-call trace. One press lifts a belief with no
+    other use by `utility.explicit_target_lift` in the ranking, whatever the
+    rank-lift is set to. It is capped at one credit per belief per
     day, so pressing twice is recorded but not double-counted.
 
     This lifts the belief in the projection and digest **ranking only**. It never
@@ -1220,6 +1222,25 @@ def sweep_rank_lift_cmd(
             "project's own (gate B). `.` means the current directory's project."
         ),
     ),
+    press: list[str] = typer.Option(
+        [],
+        "--press",
+        help=(
+            "Particle id of a belief to press once in simulation; repeatable, resolved "
+            "as --target is. Reports the rank each would take after one fresh "
+            "`memory useful` press at every lambda on the grid, in the plain view and, "
+            "with an owner lens, the owner view, plus a probe at the highest effective "
+            "confidence. Nothing is written."
+        ),
+    ),
+    press_lift: float | None = typer.Option(
+        None,
+        "--press-lift",
+        help=(
+            "With --press: the lift to hold the simulated press at, instead of "
+            "utility.explicit_target_lift (or a pinned utility.explicit_weight)."
+        ),
+    ),
     off_head_cohort: bool = typer.Option(
         False,
         "--off-head-cohort",
@@ -1277,9 +1298,22 @@ def sweep_rank_lift_cmd(
     `--off-head-cohort` reads the configured value the way the nightly
     consolidation monitor does, so a verdict it recorded reproduces
     by hand.
+
+    `--press` simulates one `memory useful` press on each named belief and
+    reports where it would land at every grid value. Use it to
+    calibrate `utility.explicit_target_lift` against your own head.
     """
     refuse_remote_sync("memory sweep-rank-lift")
     configure_output(verbose, debug, quiet, progress)
+    if press_lift is not None and not press:
+        typer.echo("Error: --press-lift needs --press.", err=True)
+        raise typer.Exit(2)
+    if press_lift is not None and press_lift < 0.0:
+        typer.echo("Error: --press-lift must be at least 0.", err=True)
+        raise typer.Exit(2)
+    if press and off_head_cohort:
+        typer.echo("Error: --press does not combine with --off-head-cohort.", err=True)
+        raise typer.Exit(2)
     if not off_head_cohort and any(v is not None for v in (min_sessions, capture, entry_share)):
         typer.echo(
             "Error: --min-sessions, --capture and --entry-share need --off-head-cohort.",
@@ -1333,6 +1367,8 @@ def sweep_rank_lift_cmd(
             distinct_ratio=distinct_ratio,
             fmt=format_,
             project=_resolve_key_argument(project) if project else None,
+            presses=list(press),
+            press_lift=press_lift,
         )
     )
 
@@ -1347,13 +1383,18 @@ async def _sweep_rank_lift(
     distinct_ratio: float,
     fmt: str,
     project: str | None = None,
+    presses: list[str] | None = None,
+    press_lift: float | None = None,
 ) -> None:
     import json
 
     from particles.config import get_config
     from particles.operations.utility_sweep import (
         head_population,
+        load_sweep_rows,
+        render_press_simulation,
         render_rank_lift_sweep,
+        simulate_store_presses,
         sweep_store_rank_lift,
     )
 
@@ -1368,6 +1409,8 @@ async def _sweep_rank_lift(
         # loudly, not ride through the sweep as a rank-0 (see the helper).
         target_ids = await _resolve_target_ids(session, targets, store=store)
         population, scope_note = await head_population(session, project)
+        # Scored once, for the sweep and the press simulation both.
+        rows = await load_sweep_rows(session, population)
         sweep = await sweep_store_rank_lift(
             session,
             head_sizes=heads,
@@ -1376,7 +1419,21 @@ async def _sweep_rank_lift(
             grid_steps=grid_steps,
             distinct_ratio=distinct_ratio,
             particles=population,
+            rows=rows,
         )
+        simulation: PressSimulation | None = None
+        if presses:
+            press_ids = await _resolve_target_ids(session, presses, store=store, label="--press")
+            simulation = await simulate_store_presses(
+                session,
+                press_ids=press_ids,
+                head_sizes=heads,
+                press_lift=press_lift,
+                grid_max=grid_max,
+                grid_steps=grid_steps,
+                particles=population,
+                rows=rows,
+            )
 
     if fmt == "json":
         typer.echo(
@@ -1416,6 +1473,7 @@ async def _sweep_rank_lift(
                         }
                         for point in sweep.points
                     ],
+                    "press": _press_json(simulation) if simulation is not None else None,
                 },
                 indent=2,
             )
@@ -1423,6 +1481,33 @@ async def _sweep_rank_lift(
         return
     _echo_sweep_scope(scope_note)
     typer.echo(render_rank_lift_sweep(sweep))
+    if simulation is not None:
+        typer.echo(render_press_simulation(simulation))
+
+
+def _press_json(sim: PressSimulation) -> dict[str, object]:
+    """A press simulation as the ``--format json`` block."""
+    return {
+        "target_lift": sim.target_lift,
+        "pinned_weight": sim.pinned_weight,
+        "owner_lift": sim.owner_lift,
+        "probe_confidence": sim.probe_confidence,
+        "landings": [
+            {
+                "rank_lift": landing.rank_lift,
+                "weight": landing.weight,
+                "lift": landing.lift,
+                "ranks": {pid: rank for pid, rank, _owner in landing.ranks},
+                "owner_ranks": (
+                    {pid: owner for pid, _rank, owner in landing.ranks}
+                    if sim.owner_lift > 0
+                    else None
+                ),
+                "probe_rank": landing.probe_rank,
+            }
+            for landing in sim.landings
+        ],
+    }
 
 
 async def _monitor_rank_lift(
@@ -2395,3 +2480,65 @@ async def _sweep_owner_lift(
         return
     _echo_sweep_scope(scope_note)
     typer.echo(render_owner_rank_lift_sweep(sweep))
+
+
+@memory_app.command("purge-questions")
+def purge_questions_cmd(
+    before: str = typer.Option(
+        ...,
+        "--before",
+        metavar="DATE",
+        help=(
+            "Remove the question text of every result served before this ISO-8601 date "
+            "or datetime (a bare date means the start of that day, UTC)."
+        ),
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Report how many questions would go; remove nothing."
+    ),
+    yes: bool = typer.Option(False, "--yes", help="Remove without asking."),
+    store: str = typer.Option(DEFAULT_STORE, "--store", help="Store handle."),
+) -> None:
+    """Remove kept question text from the served-results record.
+
+    Under `served_results.questions: text` the store keeps the question behind
+    each recorded query result, with credentials masked. Names of people or
+    clients are not masked. This command deletes the question text of results
+    served before DATE and records one event with the date and the count. The
+    served rows stay whole: which beliefs were served, when, and to which
+    project is not removed. The deletion cannot be undone.
+    """
+    refuse_remote_sync("memory purge-questions")
+    try:
+        cutoff = datetime.fromisoformat(before)
+    except ValueError:
+        terminal_echo(
+            f"Invalid --before value {before!r}: expected an ISO-8601 date or datetime "
+            "(e.g. 2026-10-01).",
+            err=True,
+        )
+        raise typer.Exit(2) from None
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=UTC)
+    run(_purge_questions(cutoff, dry_run=dry_run, yes=yes, store=store))
+
+
+async def _purge_questions(cutoff: datetime, *, dry_run: bool, yes: bool, store: str) -> None:
+    from particles.operations.served_results import purge_questions
+    from particles.store.session_exposure_store import count_served_questions
+
+    async with session_scope(store) as session:
+        pending = await count_served_questions(session, cutoff)
+    day = cutoff.astimezone(UTC).date().isoformat()
+    if dry_run or not pending:
+        terminal_echo(f"{pending} kept question(s) were served before {day}. Nothing removed.")
+        return
+    if not yes and not confirm(
+        f"Remove the text of {pending} question(s) served before {day}? This cannot be undone."
+    ):
+        terminal_echo("Nothing removed.")
+        raise typer.Exit(1)
+    async with session_scope(store, write=True) as session:
+        removed = await purge_questions(session, before=cutoff, actor="cli:memory-purge-questions")
+        await session.commit()
+    terminal_echo(f"Removed the text of {removed} question(s) served before {day}.")

@@ -45,6 +45,7 @@ CLIENT_SUBSTRATE = [
     "particles.embeddings",
     "particles.http",
     "particles.url_safety",
+    "particles.git_remote",
     "particles.llm",
     "particles.interchange.codec",
     "particles.interchange.jsonl",
@@ -97,6 +98,7 @@ CLIENT_TIER = [
     "particles.http",
     "particles.url_safety",
     "particles.url_canonical",
+    "particles.git_remote",
     "particles.llm",
     "particles.conformance",
     "particles.extraction",
@@ -134,6 +136,8 @@ SANCTIONED_CYCLE_SEAMS = [
     ("particles.corpus.deposit", "particles.store.url_mention_store"),
     ("particles.corpus.deposit", "particles.store.event_store"),
     ("particles.ingest.pipeline", "particles.operations.version_guard"),
+    # link a snapshot's new claims after it commits.
+    ("particles.ingest.pipeline", "particles.operations.restated_links"),
     ("particles.corpus.deposit", "particles.ingest.importers.registry"),
 ]
 

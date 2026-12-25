@@ -257,23 +257,6 @@ class TestMergeSubjectsMany:
         with pytest.raises(ValueError, match="At least one source"):
             await _merge([], target)
 
-    @pytest.mark.asyncio
-    async def test_one_to_one_wrapper_keeps_its_return_shape(self, db_session: object) -> None:
-        from particles.db import session_scope
-        from particles.store.subject_store import merge_subjects
-
-        a = await _insert_subject("BTC")
-        target = await _insert_subject("Bitcoin")
-        await _insert_particle(content="BTC is scarce.", subject_ids=[a])
-
-        async with session_scope() as session:
-            subject, added, relinked = await merge_subjects(session, a, target)
-            await session.commit()
-
-        assert subject.id == target
-        assert added == ["BTC"]
-        assert relinked == 1
-
 
 # ---------------------------------------------------------------------------
 # CLI verb

@@ -7,6 +7,7 @@
  * exactly the same requests and reports failures the same way.
  */
 import type {
+  AbstractionGestureRequest,
   AgentWriteResult,
   CorpusLinksDismissRequest,
   CorpusLinksDismissResponse,
@@ -24,6 +25,9 @@ import type {
   SubjectSuggestionItem,
   DepositUrlRequest,
   DuplicateGroupGestureRequest,
+  StrandedRegionGestureRequest,
+  UnexaminedGestureRequest,
+  UnexaminedGestureResponse,
   HealthResponse,
   LinkRequest,
   OperatorRetractRequest,
@@ -33,10 +37,16 @@ import type {
   ParticleSubjectAssignRequest,
   ReindexRequest,
   ReindexResponse,
-  RelinkGatedRequest,
-  RelinkReport,
   ResolutionAction,
+  RetirementRestoreRequest,
+  RetirementRestoreResponse,
   ReviewRequest,
+  SubjectAcceptRequest,
+  SubjectAcceptResult,
+  SubjectChangeRequest,
+  SubjectChangeResult,
+  SubjectUndoRequest,
+  SuggestedSubject,
 } from "./schema.ts";
 import { ApiError, type ConnectionFacts, errorForStatus, networkError } from "./errors.ts";
 
@@ -65,6 +75,8 @@ export interface QueueOptions {
   limit?: number;
   kind?: string;
   semantic?: boolean;
+  /** List the dormant cards in place of the awake ones (the reach rule). */
+  dormant?: boolean;
 }
 
 export interface CurationClientOptions {
@@ -107,6 +119,8 @@ export class CurationClient {
     if (opts.limit !== undefined) params.set("limit", String(opts.limit));
     if (opts.kind) params.set("kind", opts.kind);
     if (opts.semantic !== undefined) params.set("semantic", String(opts.semantic));
+    // Sent only when asked for, so an engine without the parameter is unaffected.
+    if (opts.dormant) params.set("dormant", "true");
     const qs = params.toString();
     return this.request<CurationQueueResponse>("GET", `/curation${qs ? `?${qs}` : ""}`);
   }
@@ -177,11 +191,59 @@ export class CurationClient {
     );
   }
 
+  /** restore a claim retired as replaced: POST /particles/{id}/restore. */
+  restoreRetirement(
+    particleId: string,
+    replacement: RetirementRestoreRequest["replacement"],
+  ): Promise<RetirementRestoreResponse> {
+    const req: RetirementRestoreRequest = { replacement };
+    return this.request<RetirementRestoreResponse>(
+      "POST",
+      `/particles/${encodeURIComponent(particleId)}/restore`,
+      req,
+    );
+  }
+
   /** assign-subject: POST /particles/{id}/subjects. */
   assignSubject(particleId: string, req: ParticleSubjectAssignRequest): Promise<AgentWriteResult> {
     return this.request<AgentWriteResult>(
       "POST",
       `/particles/${encodeURIComponent(particleId)}/subjects`,
+      req,
+    );
+  }
+
+  /**
+   * accept-subject: POST /particles/{id}/subjects/accept. `shown`
+   * is every suggestion the belief's brief carried; the engine answers 409,
+   * with the current suggestion, when it would link anything else.
+   */
+  acceptSubject(particleId: string, shown: readonly SuggestedSubject[]): Promise<SubjectAcceptResult> {
+    const req: SubjectAcceptRequest = {
+      shown: shown.map((s) => ({ name: s.name, token_class: s.token_class, namespace_key: s.namespace_key ?? "" })),
+    };
+    return this.request<SubjectAcceptResult>(
+      "POST",
+      `/particles/${encodeURIComponent(particleId)}/subjects/accept`,
+      req,
+    );
+  }
+
+  /** change-subject: POST /particles/{id}/subjects/change. */
+  changeSubject(particleId: string, req: SubjectChangeRequest): Promise<SubjectChangeResult> {
+    return this.request<SubjectChangeResult>(
+      "POST",
+      `/particles/${encodeURIComponent(particleId)}/subjects/change`,
+      req,
+    );
+  }
+
+  /** undo-subject: POST /particles/{id}/subjects/undo. */
+  undoSubjectChange(particleId: string, eventId: string): Promise<SubjectChangeResult> {
+    const req: SubjectUndoRequest = { event_id: eventId };
+    return this.request<SubjectChangeResult>(
+      "POST",
+      `/particles/${encodeURIComponent(particleId)}/subjects/undo`,
       req,
     );
   }
@@ -193,10 +255,11 @@ export class CurationClient {
   }
 
   /** The subjects a belief is most likely about, best first: GET /particles/{id}/subject-suggestions, a read. */
-  subjectSuggestions(particleId: string): Promise<SubjectSuggestionItem[]> {
+  subjectSuggestions(particleId: string, limit?: number): Promise<SubjectSuggestionItem[]> {
+    const qs = limit === undefined ? "" : `?limit=${limit}`;
     return this.request<SubjectSuggestionItem[]>(
       "GET",
-      `/particles/${encodeURIComponent(particleId)}/subject-suggestions`,
+      `/particles/${encodeURIComponent(particleId)}/subject-suggestions${qs}`,
     );
   }
 
@@ -224,6 +287,21 @@ export class CurationClient {
     return this.request<CurationGestureResponse>("POST", "/curation/duplicate-group", req);
   }
 
+  /** merge, link or rule separate on a stitch card: POST /curation/stranded-region. */
+  strandedRegion(req: StrandedRegionGestureRequest): Promise<CurationGestureResponse> {
+    return this.request<CurationGestureResponse>("POST", "/curation/stranded-region", req);
+  }
+
+  /** affirm, retire or preview a retire of an unexamined card's members: POST /curation/unexamined. */
+  unexamined(req: UnexaminedGestureRequest): Promise<UnexaminedGestureResponse> {
+    return this.request<UnexaminedGestureResponse>("POST", "/curation/unexamined", req);
+  }
+
+  /** accept or reject a proposed generalization: POST /curation/abstraction. */
+  ruleOnAbstraction(req: AbstractionGestureRequest): Promise<CurationGestureResponse> {
+    return this.request<CurationGestureResponse>("POST", "/curation/abstraction", req);
+  }
+
   /** retract a whole source: POST /corpus/{entry_id}/retract, dry run first. */
   retractCorpusEntry(entryId: string, reason: string, dryRun = false): Promise<CorpusRetractResponse> {
     const req: CorpusRetractRequest = { reason, dry_run: dryRun };
@@ -232,12 +310,6 @@ export class CurationClient {
       `/corpus/${encodeURIComponent(entryId)}/retract`,
       req,
     );
-  }
-
-  /** relink: POST /subjects/relink-gated, dry run first. */
-  relinkGated(dryRun: boolean): Promise<RelinkReport> {
-    const req: RelinkGatedRequest = { dry_run: dryRun };
-    return this.request<RelinkReport>("POST", "/subjects/relink-gated", req);
   }
 
   /** reindex: POST /reindex over the FAILED snapshots. */

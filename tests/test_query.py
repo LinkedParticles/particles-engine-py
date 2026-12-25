@@ -168,7 +168,7 @@ async def test_query_include_ancestors_up_expansion(db_session: object) -> None:
     from particles.core.schema import TagNode, TaxonomyDefinition
     from particles.operations.query import query
     from particles.store.particle_store import insert_particle
-    from particles.store.taxonomy_store import insert_taxonomy, set_particle_tags
+    from particles.store.taxonomy_store import add_particle_tags, insert_taxonomy
 
     session = db_session  # type: ignore[assignment]
     await insert_taxonomy(  # type: ignore[arg-type]
@@ -189,8 +189,8 @@ async def test_query_include_ancestors_up_expansion(db_session: object) -> None:
     broad = _make_active_particle("A general fact about coins.")
     await insert_particle(session, leaf, emb)  # type: ignore[arg-type]
     await insert_particle(session, broad, emb)  # type: ignore[arg-type]
-    await set_particle_tags(session, leaf.id, ["coins/by-region/germany"])  # type: ignore[arg-type]
-    await set_particle_tags(session, broad.id, ["coins"])  # type: ignore[arg-type]
+    await add_particle_tags(session, leaf.id, ["coins/by-region/germany"])  # type: ignore[arg-type]
+    await add_particle_tags(session, broad.id, ["coins"])  # type: ignore[arg-type]
     await session.commit()  # type: ignore[union-attr]
 
     mock_model = MagicMock()

@@ -53,7 +53,7 @@ from particles.render.article_synthesis.cache import (
     REFERENCES_HEADING,
     demote_model_structure,
 )
-from particles.render.article_synthesis.layer_a import _short_id
+from particles.render.article_synthesis.layer_a import _short_id, is_citable_id
 from particles.render.article_synthesis.topic import SynthesisTopic
 from particles.render.escape import (
     identifier,
@@ -62,6 +62,7 @@ from particles.render.escape import (
     prose_code_span,
     prose_text,
     synthesized_prose,
+    without_format_chars,
 )
 
 # Frontmatter tag every generated article carries. Used by
@@ -704,7 +705,9 @@ def _build_synthesis_prompt(
         # the one call below serves every template.
         template = _SYNTHESIS_PROMPT_STRICT if strict else standard_synthesis_template()
     instructions = template.format(
-        allowed_ids=", ".join(_short_id(p.id) for p in particles),
+        # An imported particle's id is text its bundle chose, and this is the
+        # system turn. Only an id a citation can name is listed (B53).
+        allowed_ids=", ".join(sid for p in particles if is_citable_id(sid := _short_id(p.id))),
         framing=_framing_block(framing),
         direction=_direction_block(direction),
     )
@@ -735,9 +738,11 @@ def neutralize_model_body(body: str) -> str:
     a References heading, which an exporter that splits the article would
     otherwise take for the start of the engine's citations (security review
     2026-10-25-1, Q8), and a footnote definition for a cited id (security
-    review 2026-10-26-1, W42). Idempotent.
+    review 2026-10-26-1, W42). Invisible characters go first, so none can hide
+    a marker from the demotion and be dropped after it (2026-12-23-1, RD13).
+    Idempotent.
     """
-    return synthesized_prose(demote_model_structure(body))
+    return synthesized_prose(demote_model_structure(without_format_chars(body)))
 
 
 def render_synthesised_article(

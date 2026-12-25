@@ -130,13 +130,15 @@ async def _load_qualifying_subjects(
     ``populate_trust_cache``); when ``min_particle_confidence`` is 0.0
     the filter is a no-op and ``trust_map`` may be omitted.
     """
+    from particles.operations.subject_classes import with_effective_class
     from particles.store.particle_store import get_particles_by_status
     from particles.store.subject_store import (
         list_all_subjects,
         list_particle_subject_pairs,
     )
 
-    subjects = await list_all_subjects(session)
+    # articles carry the effective class, read from the cache only.
+    subjects = await with_effective_class(session, await list_all_subjects(session))
     if subject_filter is not None:
         subjects = [s for s in subjects if s.canonical_name in subject_filter]
 
@@ -332,9 +334,10 @@ class WikiExporter:
         # set (collisions must be detected before the min_particles
         # filter drops members) so filenames + index links key on the
         # disambiguated display-name slug.
+        from particles.operations.subject_classes import with_effective_class
         from particles.store.subject_store import list_all_subjects
 
-        all_subjects = await list_all_subjects(session)
+        all_subjects = await with_effective_class(session, await list_all_subjects(session))
         naming = build_subject_naming(all_subjects)
 
         def _slug_for(s: Subject) -> str:

@@ -473,11 +473,11 @@ class TestRevalidationLadder:
         # premises[1]'s chain also resolves to ``merged``.
         with patch.object(
             ab,
-            "get_superseding_particle",
+            "successor_particles",
             new=AsyncMock(
-                side_effect=lambda _s, pid: (
-                    merged if pid in {premises[0].id, premises[1].id} else None
-                )
+                side_effect=lambda _s, ids: {
+                    pid: merged for pid in ids if pid in {premises[0].id, premises[1].id}
+                }
             ),
         ):
             entailed = json.dumps({"entailed": True})
@@ -1233,7 +1233,10 @@ class TestAcceptRejectCandidate:
             await insert_particle(session, particle)
             return particle
 
-        with patch("particles.ingest.pipeline.reconcile_and_insert", new=fake_reconcile):
+        with (
+            patch("particles.ingest.pipeline.gather_reconcile", new=AsyncMock()),
+            patch("particles.ingest.pipeline.apply_reconcile", new=fake_reconcile),
+        ):
             particle = await ab.accept_candidate(db_session, event_id, actor="curate")
 
         assert ab.is_derived(particle)
@@ -1289,10 +1292,64 @@ class TestAcceptRejectCandidate:
             await insert_particle(session, particle)
             return particle
 
-        with patch("particles.ingest.pipeline.reconcile_and_insert", new=fake_reconcile):
+        with (
+            patch("particles.ingest.pipeline.gather_reconcile", new=AsyncMock()),
+            patch("particles.ingest.pipeline.apply_reconcile", new=fake_reconcile),
+        ):
             result = await apply_gesture(db_session, card, "accept")
         assert result.startswith("Accepted")
         assert len(await get_active_derived_particles(db_session)) >= 1
+
+
+class TestRuledCardLeavesTheServedQueue:
+    """A ruling names its candidate, never the card's premises."""
+
+    @pytest.mark.asyncio
+    async def test_a_reject_covers_the_card_by_its_key(self, db_session) -> None:
+        from datetime import timedelta
+
+        from particles.operations.curation.cards import CurationCard
+        from particles.operations.curation.session import _resolved_since
+
+        premises = [_specific(f"claim {i}") for i in range(3)]
+        for p in premises:
+            await insert_particle(db_session, p)
+        event_id = await _seed_candidate_event(db_session, premises)
+        other_id = await _seed_candidate_event(db_session, premises)
+        built_at = datetime.now(UTC) - timedelta(minutes=1)
+        card = CurationCard.from_key(f"proposed_abstraction:{event_id}")
+        card.particle_ids = [p.id for p in premises]
+        other = CurationCard.from_key(f"proposed_abstraction:{other_id}")
+        other.particle_ids = [p.id for p in premises]
+        assert not (await _resolved_since(db_session, built_at)).covers(card)
+
+        await ab.reject_candidate(db_session, event_id, reason="too vague")
+
+        resolved = await _resolved_since(db_session, built_at)
+        assert resolved.covers(card)
+        # The same premises under another candidate are still to be ruled on.
+        assert not resolved.covers(other)
+
+    @pytest.mark.asyncio
+    async def test_a_held_accept_says_so(self, db_session) -> None:
+        from particles.operations.curation.cards import CurationCard
+        from particles.operations.curation.session import apply_gesture
+
+        premises = [_specific(f"claim {i}") for i in range(3)]
+        for p in premises:
+            await insert_particle(db_session, p)
+        event_id = await _seed_candidate_event(db_session, premises)
+        card = CurationCard.from_key(f"proposed_abstraction:{event_id}")
+
+        async def held(session, particle, *args, **kwargs):
+            return particle.model_copy(update={"status": Status.PROVENANCE_STALE})
+
+        with (
+            patch("particles.ingest.pipeline.gather_reconcile", new=AsyncMock()),
+            patch("particles.ingest.pipeline.apply_reconcile", new=held),
+        ):
+            result = await apply_gesture(db_session, card, "accept")
+        assert "PROVENANCE_STALE, not ACTIVE" in result
 
 
 # Security review 2026-10-25-2, R29, adopted from the review's proofs: every

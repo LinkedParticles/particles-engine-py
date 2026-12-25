@@ -366,13 +366,20 @@ output target of at most 10% holds at n=5. Every store also held
 at least one INCONSISTENCY record with a matching claim awaiting review (two
 in runs 1 to 3, one in run 4, four in run 5).
 
-**Measured cost.** The `rot` verb does not meter usage, so each run was
+**Measured cost.** The `rot` verb did not meter usage then, so each run was
 wrapped in a usage scope. The five cost US$1.17, US$1.22, US$1.17, US$1.14
 and US$1.22 at list price, US$5.92 together, against a projection of US$4.27
-each. The projection assumes 1,500 output tokens per extraction call; the
-runs averaged about 390, and most of the input was read from the prompt
-cache. The "~US$12" projection for the 2026-09-19 live run rests on the same
+each. That projection assumed 1,500 output tokens per extraction call; the
+runs averaged 391, and most of the input was read from the prompt cache. The
+"~US$12" projection for the 2026-09-19 live run rests on the same
 assumptions.
+
+The verb now meters itself: it prints the usage line at the end of every run
+and records it on the report as `llm_usage`. The estimate's output assumption
+is the measured 390 a call, which projects seed 42 at about US$2.21. The rest
+of the gap to the measured US$1.18 is the prompt cache, which the estimate
+does not model and says so. At the measured rate the 16 runs an arm that a
+10-point difference needs cost about US$19 an arm.
 
 ## Real pairs: your own demotion rulings
 

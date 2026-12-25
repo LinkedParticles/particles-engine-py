@@ -4,27 +4,36 @@
 
 """particle sub-Typer — inspect individual extracted particles by ID.
 
-Read/tag-only except for three narrow *operator* mutations. ``retract``
+Read/tag-only except for five narrow *operator* mutations. ``retract``
 retires a single belief under operator authority, which is the
 escape hatch the cross-asserter guardrail deliberately withholds
 from agents. ``reclassify`` sets one claim's adjudicability default
 by operator verdict, with a reason, and pins it against regeneration.
 ``restore`` returns a claim an automatic rung retired as replaced,
 by minting a successor, under the operator's ruling on the replacement.
+``change-subject`` and ``undo-subject`` swap or remove one subject
+link of a belief in place, and undo such a write or an assign.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import typer
 
 from particles.api.cli import app, run
+from particles.api.cli._claude_code import harness_session_id, server_project_key
 from particles.api.cli._progress import confirm
 from particles.api.cli._terminal import indented, terminal_safe
+from particles.api.client.served import report
 from particles.core.episode import reading_of
+from particles.core.open_enum import decode_known, display
+from particles.core.status import Status
+from particles.core.told import TOLD_BY_KEY, TOLD_CLASS_KEY, TOLD_RULE_KEY, is_told
 from particles.db import DEFAULT_STORE, session_scope
 from particles.sql_safety import LIKE_ESCAPE, escape_like_pattern
+from particles.store.session_exposure_store import ServedBelief, ServedResult
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -82,6 +91,29 @@ async def _particle_show(id_prefix: str) -> None:
     if not backend.remote:
         async with session_scope() as session:
             await _render_particle_detail(session, particle)
+    await _record_opened(particle.id, particle.content)
+
+
+async def _record_opened(particle_id: str, content: str) -> None:
+    """Report the one belief this command printed, before it exits.
+
+    Bounded and fail-open. A read by id is addressing, so no observer scope
+    applied to it.
+    """
+
+    def _build() -> ServedResult:
+        return ServedResult(
+            surface="cli:particle-show",
+            session_id=harness_session_id(),
+            project_key=server_project_key(Path.cwd()) or "",
+            observer_scope_applied=False,
+            beliefs=[ServedBelief(particle_id=particle_id, shown_as="opened")],
+            retrieved=1,
+            # The printed size is not captured; the claim's text stands in.
+            result_chars=len(content),
+        )
+
+    await report(DEFAULT_STORE, _build)
 
 
 async def _resolve_show_prefix(session: AsyncSession, norm: str, original: str) -> str:
@@ -114,10 +146,10 @@ def _render_particle_header(particle: Particle) -> None:
     _echo(f"ID:           {particle.id}")
     _echo(f"Status:       {particle.status}")
     if particle.status_reason is not None:
-        _echo(f"Reason:       {particle.status_reason.value}")
-    _echo(f"Type:         {particle.particle_type}")
-    _echo(f"Modality:     {particle.assertion_modality}")
-    calib = particle.confidence.calibration_source.value
+        _echo(f"Reason:       {display(particle.status_reason)}")
+    _echo(f"Type:         {display(particle.particle_type)}")
+    _echo(f"Modality:     {display(particle.assertion_modality)}")
+    calib = display(particle.confidence.calibration_source)
     _echo(f"Confidence:   {particle.confidence.value:.2f} ({calib})")
     _echo(f"Uncertainty:  {particle.uncertainty_nature}")
     _echo(f"Asserted by:  {particle.asserted_by}")
@@ -134,6 +166,13 @@ def _render_particle_header(particle: Particle) -> None:
     episode = reading_of(particle.properties, particle.extraction_provider_model)
     if episode is not None:
         _echo(f"Episode:      {episode.verdict.value} ({episode.stamp})")
+    # a claim its session was only told names its teller.
+    props = particle.properties or {}
+    if is_told(props):
+        _echo(
+            f"Basis:        told by {props.get(TOLD_CLASS_KEY)} {props.get(TOLD_BY_KEY)}"
+            f" ({props.get(TOLD_RULE_KEY)})"
+        )
     if particle.extractor_ref:
         ext_name = particle.extractor_ref.name
         ext_version = particle.extractor_ref.version
@@ -159,6 +198,15 @@ def _render_particle_header(particle: Particle) -> None:
         snapshot = str(restated.get("snapshot_id") or "")[:8]
         _echo(f"Restated as (snapshot {snapshot}):")
         _echo(indented(str(restated["text"]), "  "))
+        _echo("")
+    # the latest reading of the source left this claim out, and a
+    # rule found the source's text still states it.
+    still = (particle.properties or {}).get("still_stated")
+    if particle.status is Status.ACTIVE and isinstance(still, dict) and still.get("snapshot_id"):
+        _echo(
+            f"Still stated: snapshot {str(still['snapshot_id'])[:8]} states this claim "
+            f"({still.get('decided_by') or 'rule unknown'}); its reading did not return it."
+        )
         _echo("")
 
 
@@ -570,6 +618,209 @@ async def _particle_retract(id_prefix: str, reason: str, *, dry_run: bool, yes: 
     _echo("Run `particles lint` to cascade PROVENANCE_STALE to dependents.")
 
 
+#: Event actors for the shell's subject writes, so ``particles events`` tells
+#: them from the HTTP routes.
+CHANGE_SUBJECT_ACTOR = "cli:particle-change-subject"
+_UUID_LENGTH = 36
+UNDO_SUBJECT_ACTOR = "cli:particle-undo-subject"
+
+
+@particle_app.command("change-subject")
+def particle_change_subject_cmd(
+    particle_id: str = typer.Argument(..., help="Particle ID (prefix OK, first 8 chars)"),
+    from_subject: str = typer.Option(
+        ...,
+        "--from",
+        help="The linked subject to change: its id, an id prefix or its name, "
+        "matched against this belief's own subjects only",
+    ),
+    to_subject: str | None = typer.Option(
+        None, "--to", help="The new subject: an existing subject id, or a name to resolve"
+    ),
+    remove: bool = typer.Option(False, "--remove", help="Remove the link instead of replacing it"),
+) -> None:
+    """Swap or remove one subject link of a belief, in place.
+
+    The belief keeps its id, confidence, provenance and utility evidence; only
+    the one link changes, and the change is recorded as a
+    ``PARTICLE_SUBJECT_CHANGED`` event with the subjects before and after. A
+    subject the removal leaves with no beliefs is kept. Removing the last
+    subject returns the belief to the subjectless queue. Undo the write with
+    ``particles particle undo-subject``.
+    """
+    if (to_subject is None) == (not remove):
+        _echo("Give exactly one of --to or --remove.", err=True)
+        raise typer.Exit(1)
+    run(_particle_change_subject(particle_id, from_subject, to_subject))
+
+
+@particle_app.command("undo-subject")
+def particle_undo_subject_cmd(
+    particle_id: str = typer.Argument(..., help="Particle ID (prefix OK, first 8 chars)"),
+    event_id: str = typer.Argument(
+        ..., help="The subject write to undo: a change-subject or assign-subject event id"
+    ),
+) -> None:
+    """Undo one subject write on a belief.
+
+    Applies the inverse of a change-subject or assign-subject event, only while
+    the belief's subjects are still what that write left, and only once. The
+    Undo is itself recorded as a ``PARTICLE_SUBJECT_CHANGED`` event.
+    """
+    run(_particle_undo_subject(particle_id, event_id))
+
+
+async def _subject_event_id(session: AsyncSession, particle_id: str, spelled: str) -> str:
+    """The full id of this belief's subject write that ``spelled`` names, or exit.
+
+    ``events list`` prints an event's first eight characters, so a unique prefix
+    among the belief's own change-subject and assign-subject events is accepted;
+    a full id passes through unchanged.
+    """
+    from particles.store.event_store import EventRefKind, OperatorEventType, list_events
+
+    if len(spelled) == _UUID_LENGTH:
+        return spelled
+    matches: list[str] = []
+    for kind in (OperatorEventType.PARTICLE_SUBJECT_CHANGED, OperatorEventType.SUBJECTS_RELINKED):
+        events = await list_events(
+            session, ref_kind=EventRefKind.PARTICLE, ref_id=particle_id, event_type=kind, limit=1000
+        )
+        matches += [e.event_id for e in events if e.event_id.startswith(spelled)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        _echo(f"No subject write on this belief matches {spelled!r}.", err=True)
+    else:
+        _echo(f"{spelled!r} matches {len(matches)} subject writes; pass more of the id.", err=True)
+    raise typer.Exit(1)
+
+
+async def _linked_subject(session: AsyncSession, particle_id: str, spelled: str) -> str:
+    """The one subject of this belief that ``spelled`` names, or exit.
+
+    Matched against the belief's own links only: a full id, an id prefix, or a
+    canonical name or alias, case-insensitively. A spelling that names two of
+    them is refused with both ids listed.
+    """
+    from particles.store.particle_store import get_particle
+    from particles.store.subject_store import get_subject
+
+    target = await get_particle(session, particle_id)
+    if target is None:
+        _echo(f"Particle {particle_id!r} not found.", err=True)
+        raise typer.Exit(1)
+    wanted = spelled.strip()
+    folded = wanted.casefold()
+    matches: list[str] = []
+    for sid in target.subject_ids:
+        subject = await get_subject(session, sid)
+        names = [] if subject is None else [subject.canonical_name, *subject.aliases]
+        by_id = sid == wanted or (len(wanted) >= 4 and sid.startswith(wanted))
+        if by_id or any(n.strip().casefold() == folded for n in names):
+            matches.append(sid)
+    if not matches:
+        _echo(f"The belief has no subject matching {spelled!r}.", err=True)
+        raise typer.Exit(1)
+    if len(matches) > 1:
+        _echo(f"{spelled!r} names {len(matches)} of the belief's subjects:", err=True)
+        for sid in matches:
+            _echo(f"  {sid}", err=True)
+        _echo("Pass the id instead.", err=True)
+        raise typer.Exit(1)
+    return matches[0]
+
+
+async def _print_change(session: AsyncSession, result: Any) -> None:
+    from particles.store.subject_store import get_subject
+
+    async def _label(sid: str) -> str:
+        subject = await get_subject(session, sid)
+        return f"{subject.canonical_name} ({sid[:8]}…)" if subject else f"{sid[:8]}…"
+
+    before = [await _label(sid) for sid in result.before]
+    after = [await _label(sid) for sid in result.after]
+    _echo(f"  before  {', '.join(before) or '(no subject)'}")
+    _echo(f"  after   {', '.join(after) or '(no subject)'}")
+    _echo(f"  event   {result.event_id}")
+    if result.subjectless:
+        _echo("The belief has no subject now; it returns to the subjectless queue.")
+
+
+async def _particle_change_subject(
+    id_prefix: str, from_subject: str, to_subject: str | None
+) -> None:
+    """Resolve the belief and its link, then change it.
+
+    Local store only, and not gated on ``mcp.write.enabled_stores``, as
+    ``particle retract`` is not: this is the operator's own hand on their own
+    store.
+    """
+    from particles.api.cli._remote import ensure_local
+    from particles.operations.subject_change import change_subject
+    from particles.store.subject_store import get_subject
+
+    ensure_local("particle change-subject")
+
+    async with session_scope() as session:
+        particle_id = await _resolve_particle_id(session, id_prefix)
+        from_id = await _linked_subject(session, particle_id, from_subject)
+        to_id: str | None = None
+        to_name: str | None = None
+        if to_subject is not None:
+            value = to_subject.strip()
+            # An id only when a full UUID names a subject: ``get_subject`` also
+            # matches a prefix, so a short name could otherwise be read as an
+            # unrelated subject's id, or raise on an ambiguous one.
+            if len(value) == _UUID_LENGTH and await get_subject(session, value) is not None:
+                to_id = value
+            else:
+                to_name = value
+        try:
+            result = await change_subject(
+                session,
+                store=DEFAULT_STORE,
+                particle_id=particle_id,
+                from_subject_id=from_id,
+                to_subject_id=to_id,
+                to_subject_name=to_name,
+                remove=to_subject is None,
+                actor=CHANGE_SUBJECT_ACTOR,
+                commit_under_lock=True,
+            )
+        except ValueError as exc:
+            _echo(f"Error: {exc}", err=True)
+            raise typer.Exit(1) from exc
+        _echo(f"Changed a subject of {particle_id[:8]}…")
+        await _print_change(session, result)
+
+
+async def _particle_undo_subject(id_prefix: str, event_id: str) -> None:
+    """Resolve the belief, then undo the named subject write."""
+    from particles.api.cli._remote import ensure_local
+    from particles.operations.subject_change import undo_subject_change
+
+    ensure_local("particle undo-subject")
+
+    async with session_scope() as session:
+        particle_id = await _resolve_particle_id(session, id_prefix)
+        full_event_id = await _subject_event_id(session, particle_id, event_id.strip())
+        try:
+            result = await undo_subject_change(
+                session,
+                store=DEFAULT_STORE,
+                particle_id=particle_id,
+                event_id=full_event_id,
+                actor=UNDO_SUBJECT_ACTOR,
+                commit_under_lock=True,
+            )
+        except ValueError as exc:
+            _echo(f"Error: {exc}", err=True)
+            raise typer.Exit(1) from exc
+        _echo(f"Undid event {full_event_id[:8]}… on {particle_id[:8]}…")
+        await _print_change(session, result)
+
+
 @particle_app.command("restore")
 def particle_restore_cmd(
     particle_id: str | None = typer.Argument(
@@ -742,7 +993,7 @@ def particle_reclassify_cmd(
     from particles.core.schema import AssertionModality
 
     try:
-        target = AssertionModality(modality.strip().upper())
+        target = decode_known(AssertionModality, modality.strip().upper())
     except ValueError:
         valid = ", ".join(m.value for m in AssertionModality)
         _echo(f"Unknown modality {modality!r}. Valid: {valid}.", err=True)

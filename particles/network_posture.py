@@ -25,7 +25,12 @@ from particles.egress import (
     entry_labels,
     host_port,
 )
-from particles.embeddings import EMBEDDING_MODEL_ID, EMBEDDING_MODEL_REVISION
+from particles.embeddings import (
+    EMBEDDING_MODEL_ID,
+    EMBEDDING_MODEL_REPO,
+    EMBEDDING_MODEL_REVISION,
+    encoder_cache_dir,
+)
 from particles.llm.registry import LLMPurpose, purpose_endpoint
 
 # ---------------------------------------------------------------------------
@@ -90,15 +95,19 @@ def encoder_cached() -> bool:
         from huggingface_hub import try_to_load_from_cache
     except ImportError:  # pragma: no cover - a base dependency
         return False
-    repo = (
-        EMBEDDING_MODEL_ID
-        if "/" in EMBEDDING_MODEL_ID
-        else f"sentence-transformers/{EMBEDDING_MODEL_ID}"
-    )
     # The pinned revision only, the one the offline load accepts (security
     # review Q58). A download by commit writes no `main` ref, so the
     # published image holds that snapshot and nothing else.
-    found = try_to_load_from_cache(repo, "config.json", revision=EMBEDDING_MODEL_REVISION)
+    try:
+        cache_dir = encoder_cache_dir()
+    except OSError:  # a relative cache, which the loader refuses
+        return False
+    found = try_to_load_from_cache(
+        EMBEDDING_MODEL_REPO,
+        "config.json",
+        cache_dir=cache_dir,
+        revision=EMBEDDING_MODEL_REVISION,
+    )
     return isinstance(found, str)
 
 
@@ -120,10 +129,7 @@ def posture() -> EgressPosture:
         ok = policy.allows(host, port)
         notes = "allowed" if ok else "refused; these purposes are unavailable"
         if not ok and "semantic_lint" in purposes:
-            notes += (
-                "; agent-side near pairs are held for review and background "
-                "contradiction detection is off"
-            )
+            notes += "; contradiction detection is off"
         items.append(
             PostureItem(
                 "llm",

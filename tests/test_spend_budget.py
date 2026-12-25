@@ -369,3 +369,78 @@ def test_no_calibrated_round_plans_more_than_twice_the_remainder(
         candidates, remaining_usd=remaining, limit_usd=4.0, rates=rates, slots=100
     )
     assert admission.worst_case_usd <= 2 * remaining + 1e-9
+
+
+# ---------------------------------------------------------------------------
+# A round reads one queue class and one rate class
+# ---------------------------------------------------------------------------
+
+
+def _q(
+    sid: str, queue_class: str, *, klass: str = "LOCAL_MARKDOWN", worst: float = 0.2
+) -> RoundCandidate:
+    return RoundCandidate(sid, klass, 0.05, worst, queue_class)
+
+
+class TestQueueClassGroups:
+    def test_a_stale_round_admits_no_backlog_candidate_of_the_same_rate_class(self) -> None:
+        candidates = [
+            _q("edit", "stale"),
+            _q("c", "transcripts", klass="CONVERSATION"),
+            _q("unread", "backlog"),
+        ]
+        admission = admit_round(candidates, remaining_usd=4.0, limit_usd=4.0, rates={}, slots=10)
+        assert admission.admitted == ("edit",)
+        assert admission.queue_class == "stale"
+
+    def test_the_factor_is_shared_by_rate_class_across_queue_classes(self) -> None:
+        rates = {"LOCAL_MARKDOWN": _measured(0.25, 1.0)}
+        admission = admit_round(
+            [_q("u", "backlog")], remaining_usd=4.0, limit_usd=4.0, rates=rates, slots=10
+        )
+        assert not admission.bounded
+        assert admission.factor == pytest.approx(0.25)
+
+    def test_a_hold_takes_dollars_off_the_held_class_only(self) -> None:
+        from particles.core.spend_budget import RoundHold
+
+        candidates = [_q(f"t{i}", "transcripts", klass="CONVERSATION") for i in range(10)]
+        candidates.append(_q("b", "backlog", klass="WEB_PAGE"))
+        holds = {"transcripts": RoundHold(usd=1.0)}
+        admission = admit_round(
+            candidates, remaining_usd=2.0, limit_usd=4.0, rates={}, slots=20, holds=holds
+        )
+        assert len(admission.admitted) == 5  # US$1.00 at a US$0.20 worst case each
+
+    def test_a_held_class_with_nothing_left_yields_to_the_next_group(self) -> None:
+        from particles.core.spend_budget import RoundHold
+
+        candidates = [
+            _q("t", "transcripts", klass="CONVERSATION"),
+            _q("b", "backlog", klass="WEB_PAGE"),
+        ]
+        for hold in (RoundHold(excluded=True), RoundHold(max_slots=0), RoundHold(usd=4.0)):
+            admission = admit_round(
+                candidates,
+                remaining_usd=4.0,
+                limit_usd=4.0,
+                rates={},
+                slots=20,
+                holds={"transcripts": hold},
+            )
+            assert admission.admitted == ("b",)
+            assert admission.queue_class == "backlog"
+
+    def test_max_slots_caps_the_held_class(self) -> None:
+        from particles.core.spend_budget import RoundHold
+
+        candidates = [_q(f"t{i}", "transcripts", klass="CONVERSATION") for i in range(10)]
+        admission = admit_round(
+            candidates,
+            remaining_usd=4.0,
+            limit_usd=4.0,
+            rates={},
+            slots=20,
+            holds={"transcripts": RoundHold(max_slots=3)},
+        )
+        assert len(admission.admitted) == 3

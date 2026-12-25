@@ -24,8 +24,9 @@ def episode_cmd(
     scope: str = typer.Option(
         "cards",
         help="Which claims to read: 'cards' (the sides of the newest curation "
-        "collection's pair cards, the claims a fold acts on) or 'all' (every "
-        "transcript-only active claim).",
+        "collection's pair cards, the claims a fold acts on), 'subjectless' (the "
+        "transcript-only claims with no subject and no stored reading) or 'all' "
+        "(every transcript-only active claim).",
     ),
     limit: int | None = typer.Option(
         None,
@@ -52,15 +53,23 @@ def episode_cmd(
     sheet: Path | None = typer.Option(
         None,
         "--sheet",
-        help="Write the labelling sheet (JSON Lines) to this path instead of reading: "
-        "per stratum and stamp combination, a sample of the pair cards it would "
-        "withhold. Calls no model and writes nothing to the store.",
+        help="Write the labelling sheet to this path instead of reading. Calls no "
+        "model and writes nothing to the store. With the 'cards' or 'all' scope it "
+        "is JSON Lines: per stratum and stamp combination, a sample of the pair "
+        "cards it would withhold. With the 'subjectless' scope it is a CSV for "
+        "`particles labels record --question episode`: per stamp, a sample of the "
+        "subjectless claims it reads as reporting only their session's moment.",
     ),
     sheet_size: int | None = typer.Option(
         None,
         "--sheet-size",
-        help="Cards per stratum and stamp combination on the sheet "
-        "(default: curation.episode.sheet_size).",
+        help="Cards per stratum and stamp combination on the sheet, or claims per "
+        "stamp on a subjectless sheet (default: curation.episode.sheet_size).",
+    ),
+    stamp: str | None = typer.Option(
+        None,
+        "--stamp",
+        help="On a subjectless sheet, sample the claims of this one stamp only.",
     ),
     seed: int = typer.Option(20261108, "--seed", help="The sheet's sampling seed."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Print per-call progress."),
@@ -80,6 +89,8 @@ def episode_cmd(
     No reading withholds a curation card yet: each curation build only counts,
     in shadow, the pair cards a reading would fold into one card per session.
     `--sheet` writes the sample the owner labels to admit a reading's stamp.
+    Each build also counts, per stamp, the claims on subjectless cards that a
+    reading says report only their session's moment. No claim leaves a card.
     """
     configure_logging(verbose, debug)
     run(
@@ -92,6 +103,7 @@ def episode_cmd(
             sheet=sheet,
             sheet_size=sheet_size,
             seed=seed,
+            stamp=stamp,
             verbose=verbose,
         )
     )
@@ -120,6 +132,7 @@ async def _episode(
     sheet: Path | None,
     sheet_size: int | None,
     seed: int,
+    stamp: str | None,
     verbose: bool,
 ) -> None:
     from particles.api.client import get_backend
@@ -131,14 +144,34 @@ async def _episode(
             err=True,
         )
         raise typer.Exit(2)
-    if scope not in {"cards", "all"}:
-        typer.echo("Error: --scope is 'cards' or 'all'.", err=True)
+    if stamp is not None and (sheet is None or scope != "subjectless"):
+        typer.echo("Error: --stamp needs --sheet and --scope subjectless.", err=True)
         raise typer.Exit(2)
 
     # Deferred import: the operation pulls the LLM + store stack, and tests
     # patch it at call time (tests/AGENTS.md § Mocking strategy).
-    from particles.operations.episode import regenerate_episode, write_sheet
+    from particles.operations.episode import (
+        SCOPES,
+        regenerate_episode,
+        write_sheet,
+        write_subjectless_sheet,
+    )
 
+    if scope not in SCOPES:
+        typer.echo(f"Error: --scope is one of {', '.join(SCOPES)}.", err=True)
+        raise typer.Exit(2)
+
+    if sheet is not None and scope == "subjectless":
+        async with session_scope() as session:
+            try:
+                drawn = await write_subjectless_sheet(
+                    session, sheet, size=sheet_size, seed=seed, stamp=stamp
+                )
+            except ValueError as exc:
+                typer.echo(f"Error: {exc}", err=True)
+                raise typer.Exit(1) from None
+        typer.echo(json.dumps(drawn.as_dict(), indent=2))
+        return
     if sheet is not None:
         async with session_scope() as session:
             written = await write_sheet(session, sheet, size=sheet_size, seed=seed)

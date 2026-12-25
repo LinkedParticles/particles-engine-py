@@ -168,3 +168,35 @@ class TestAuthority:
         # Goiás scores 0.00, under the abstention floor: bare local, as before.
         assert resolved.canonical_name == "Go"
         assert resolved.external_ids == []
+
+    @pytest.mark.asyncio
+    async def test_an_unlabelled_item_keeps_the_extracted_name(
+        self, db_session: object, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An item with no English or ``mul`` label never takes an alias as its name.
+
+        Wikidata gave Q1574163 one English alias, "2004 Mario vs. Donkey
+        Kong", and no English label, and the resolver named the Subject by
+        that alias (2026-12-14).
+        """
+        from particles.ingest.subject_resolver import resolve_subject
+
+        monkeypatch.setattr(get_config().subjects, "wikidata_candidate_selection", "top_hit")
+        hits = [{"id": "Q1574163", "label": "", "description": "2004 video game"}]
+        with (
+            patch(_CANDIDATES, new_callable=AsyncMock, return_value=hits),
+            patch(
+                "particles.ingest.authorities.wikidata._wikidata_names",
+                new_callable=AsyncMock,
+                return_value=(None, ["2004 Mario vs. Donkey Kong"]),
+            ),
+            patch(_SCORE, return_value=0.6),
+        ):
+            resolved = await resolve_subject(
+                db_session,  # type: ignore[arg-type]
+                "Mario vs. Donkey Kong",
+                particle_content="Mario vs. Donkey Kong was released for the Game Boy Advance.",
+            )
+        assert resolved.canonical_name == "Mario vs. Donkey Kong"
+        assert resolved.aliases == ["2004 Mario vs. Donkey Kong"]
+        assert [r.id for r in resolved.external_ids] == ["Q1574163"]

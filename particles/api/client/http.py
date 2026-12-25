@@ -10,7 +10,7 @@ models the local backend returns. It is **store-free**: it never opens a
 session or imports ``operations`` — the engine runs that code server-side.
 
 Connection settings come from ``config.engine`` (``base_url`` / ``timeout_seconds``);
-the bearer token is a secret read via ``particles.secrets.get_engine_token_optional``
+the bearer token is a secret read via ``particles.http.engine_token_for``
 (omitted when unset, for a loopback dev engine running the dev-key skip).
 
 Display-only extras the thin endpoints do not return (deposit follow-targets,
@@ -55,6 +55,9 @@ from particles.core.schema import (
     CorpusEntry,
     FetchPolicy,
     GraphData,
+    GraphMembersChoice,
+    GraphPartKind,
+    GraphViewChoice,
     LintReport,
     Particle,
     ParticleRelation,
@@ -69,21 +72,23 @@ from particles.core.schema import (
     SuggestReport,
     TaxonomyDefinition,
 )
-from particles.http import egress_client
-from particles.secrets import engine_token_file_path, get_engine_token_optional
+from particles.http import egress_client, engine_token_for
+from particles.secrets import engine_token_file_path
 from particles.store.subject_provisional import SubjectView
-from particles.url_safety import is_cleartext_remote, is_network_uri, url_without_userinfo
+from particles.url_safety import is_cleartext_remote, is_network_uri, shown_url
 
 if TYPE_CHECKING:
     from particles.operations.agent_write import AgentWriteResult
     from particles.operations.curation import CardKind, CurationCard, CurationQueueResult
     from particles.operations.deposit_suggest import DepositSuggestReport
     from particles.operations.digest import RenderedDigest
+    from particles.operations.loaded_status import LoadedStatus
     from particles.operations.projection import DocManifest
     from particles.operations.projection.memory_region import MemoryRegion
     from particles.operations.source_passage import SourcePassage
     from particles.store.event_store import OperatorEvent
-    from particles.store.session_exposure_store import SessionExposure
+    from particles.store.session_exposure_store import ServedResult, SessionExposure
+    from particles.store.told_store import ContextManifest
 
 log = logging.getLogger(__name__)
 
@@ -103,7 +108,7 @@ def _warn_plaintext_token_once(base_url: str) -> None:
         "The token is exposed to anyone on the network path. Use https://, or "
         "tunnel http:// over loopback (Tailscale / SSH) so the token only "
         "traverses an encrypted hop.",
-        url_without_userinfo(base_url),
+        shown_url(base_url),
     )
 
 
@@ -124,7 +129,7 @@ def _check_plaintext_token(base_url: str, *, has_token: bool, allow: bool) -> No
         _warn_plaintext_token_once(base_url)
         return
     raise PlaintextTokenRefused(
-        f"Refusing to send the engine token to {url_without_userinfo(base_url)} over "
+        f"Refusing to send the engine token to {shown_url(base_url)} over "
         "unencrypted http://. "
         "Use https://, or reach the engine through a loopback hop (an SSH or "
         "Tailscale forward to http://127.0.0.1). To send it anyway on a network "
@@ -276,7 +281,7 @@ class HttpBackend:
             # The factory only builds HttpBackend when base_url is set; this
             # guards a direct instantiation with a misconfigured environment.
             raise RuntimeError("HttpBackend requires engine.base_url to be configured.")
-        token = self._token if self._token is not None else get_engine_token_optional()
+        token = self._token if self._token is not None else engine_token_for(base_url)
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         _check_plaintext_token(base_url, has_token=bool(token), allow=engine.allow_plaintext_token)
         async with egress_client(
@@ -311,7 +316,7 @@ class HttpBackend:
             # tunnel), and others end in a period of their own.
             cause = str(exc).strip().rstrip(".") or type(exc).__name__
             raise EngineUnreachableError(
-                f"Could not reach the Particles engine at {url_without_userinfo(base_url or '')}: "
+                f"Could not reach the Particles engine at {shown_url(base_url or '')}: "
                 f"{cause}. "
                 f"Check that the engine is running and reachable — e.g. your SSH "
                 f"tunnel is open and the engine is serving — or unset "
@@ -487,6 +492,11 @@ class HttpBackend:
         max_nodes: int | None = None,
         store: str = "default",
         observer_project: str | None = None,
+        view: GraphViewChoice = "subjects",
+        part: str | None = None,
+        part_kind: GraphPartKind | None = None,
+        members: GraphMembersChoice = "listed",
+        depth: int = 1,
     ) -> GraphData:
         if subject_id is not None:
             scope = "subject"
@@ -518,13 +528,38 @@ class HttpBackend:
             params["max_nodes"] = max_nodes
         if observer_project is not None:
             params["observer_project"] = observer_project
+        if view != "subjects":
+            params["view"] = view
+        if part is not None:
+            params["part"] = part
+        if part_kind is not None:
+            params["part_kind"] = part_kind
+        if members != "listed":
+            params["members"] = members
+        if depth != 1:
+            params["depth"] = depth
         body = await self._get("/graph", params)
         return GraphData.model_validate(body)
 
-    async def lint(self, *, fix: bool, semantic: bool, low_coverage_threshold: int) -> LintReport:
+    async def lint(
+        self,
+        *,
+        fix: bool,
+        semantic: bool,
+        low_coverage_threshold: int,
+        verify: bool = True,
+        on_verify_plan: Callable[[int, float | None], None] | None = None,
+    ) -> LintReport:
+        # ``on_verify_plan`` cannot cross the wire: the engine reports the
+        # planned readings in ``contradiction_check`` with the result.
         body = await self._post(
             "/lint",
-            {"fix": fix, "semantic": semantic, "low_coverage_threshold": low_coverage_threshold},
+            {
+                "fix": fix,
+                "semantic": semantic,
+                "low_coverage_threshold": low_coverage_threshold,
+                "verify": verify,
+            },
         )
         return LintReport.model_validate(body)
 
@@ -562,6 +597,8 @@ class HttpBackend:
         kind: CardKind | None,
         semantic: bool,
         no_snapshot: bool,
+        dormant: bool = False,
+        session_bound: bool = False,
     ) -> CurationQueueResult:
         from particles.operations.curation import CurationQueueResult
 
@@ -572,7 +609,20 @@ class HttpBackend:
             params["limit"] = limit
         if kind is not None:
             params["kind"] = kind.value
+        if dormant:
+            # Sent only when asked for, so an engine older than the parameter
+            # still serves the default queue.
+            params["dormant"] = True
+        if session_bound:
+            params["session_bound"] = True
         body = dict(await self._get("/curation", params=params))
+        if session_bound and "session_bound" not in body:
+            # An engine older than the parameter ignores it and serves the
+            # default queue, which must not be shown as the session-bound list.
+            raise EngineHttpError(
+                "The engine does not list the claims left out of the subject cards; "
+                "upgrade the engine, or run against a local store."
+            )
         degraded = bool(body.pop("semantic_skipped", False))
         return CurationQueueResult.model_validate(
             {**body, "semantic": semantic, "semantic_degraded": degraded}
@@ -628,7 +678,8 @@ class HttpBackend:
     # ------------------------------------------------------------------
     # Operator-verb surface — thin mirrors of the §5 + corpus
     # parity endpoints, parsed back into the same shared models LocalBackend
-    # returns. The engine takes full IDs (no prefix resolution).
+    # returns. The engine takes full IDs, except GET /particles/{id} and its
+    # /source, which resolve an unambiguous prefix and the p- display form.
     # ------------------------------------------------------------------
 
     async def particle_show(self, particle_id: str) -> Particle | None:
@@ -663,10 +714,47 @@ class HttpBackend:
         return [SubjectView.model_validate(s) for s in body]
 
     async def subject_show(self, subject_id: str, *, by_name: bool = False) -> Subject | None:
-        # The engine route resolves IDs and prefixes only, so ``by_name`` has no
-        # remote analogue and a name misses as not found.
-        body = await self._get_optional(f"/subjects/{_seg(subject_id)}")
-        return SubjectView.model_validate(body) if body is not None else None
+        if by_name:
+            return await self._lookup_subject(subject_id)
+        return await self._subject_by_id(subject_id)
+
+    async def _subject_by_id(self, subject_id: str) -> SubjectView | None:
+        """``GET /subjects/{id}``: a 404 is ``None``, and a 400 (an ID prefix
+        several Subjects share) is the local backend's ``ValueError``."""
+        path = f"/subjects/{_seg(subject_id)}"
+        resp = await self._request("GET", path)
+        if resp.status_code == 404:
+            return None
+        if resp.status_code == 400:
+            raise ValueError(_detail(resp))
+        if resp.status_code >= 400:
+            raise _http_error(resp, path)
+        return SubjectView.model_validate(resp.json())
+
+    async def _lookup_subject(self, ref: str) -> SubjectView | None:
+        """The engine's ID, ID-prefix, name or alias lookup.
+
+        ``ref`` rides the query string, so a name holding ``/`` reaches the
+        engine whole. A 409 is the engine refusing an ambiguous reference, and
+        is raised as the local backend's ``ValueError`` with the candidates the
+        engine named, so the verb prints one message across both transports.
+        """
+        path = "/subjects/lookup"
+        resp = await self._request("GET", path, params={"ref": ref})
+        if resp.status_code == 409:
+            raise ValueError(_detail(resp))
+        if resp.status_code == 404:
+            # An engine older than the lookup route reads ``lookup`` as an ID and
+            # 404s, so try the ID route it does serve before calling it a miss.
+            # No ID holds ``/``, and the engine decodes ``%2F`` back into a path
+            # separator, so such a reference would reach a different route.
+            ident = ref.strip()
+            if ident in ("", ".", "..") or "/" in ident:
+                return None
+            return await self._subject_by_id(ident)
+        if resp.status_code >= 400:
+            raise _http_error(resp, path)
+        return SubjectView.model_validate(resp.json())
 
     async def corpus_show(self, entry_id: str) -> CorpusEntry | None:
         body = await self._get_optional(f"/corpus/{_seg(entry_id)}")
@@ -761,14 +849,17 @@ class HttpBackend:
         return [Particle.model_validate(p) for p in body]
 
     async def subject_detail(self, subject_id: str, *, particle_id_limit: int) -> SubjectDetail:
-        subject_body = await self._get_optional(f"/subjects/{_seg(subject_id)}")
-        if subject_body is None:
+        # The reference resolves as the local backend's does (``lookup_subject``),
+        # and the particle IDs are read by the ID it resolved to, so a prefix or
+        # a name lists the Subject's particles rather than none.
+        subject = await self._lookup_subject(subject_id)
+        if subject is None:
             raise ValueError(f"Subject {subject_id!r} not found.")
         ids_body = await self._get(
-            f"/subjects/{_seg(subject_id)}/particle-ids", params={"limit": particle_id_limit}
+            f"/subjects/{_seg(subject.id)}/particle-ids", params={"limit": particle_id_limit}
         )
         return SubjectDetail(
-            subject=SubjectView.model_validate(subject_body),
+            subject=subject,
             particle_ids=list(ids_body["particle_ids"]),
             particle_count=int(ids_body["particle_count"]),
         )
@@ -807,6 +898,14 @@ class HttpBackend:
             f"/digest/{_seg(store)}/retirements", params=_digest_params(project, since)
         )
         return str(body["markdown"])
+
+    async def loaded_statuses(self, store: str, ids: list[str]) -> list[LoadedStatus]:
+        from particles.operations.loaded_status import LoadedStatus
+
+        if not ids:
+            return []
+        body = await self._post(f"/digest/{_seg(store)}/loaded-status", {"particle_ids": ids})
+        return [LoadedStatus.model_validate(item) for item in body]
 
     async def digest_located(
         self,
@@ -884,6 +983,18 @@ class HttpBackend:
         await self._post(
             "/session-exposures", exposure.model_dump(mode="json"), params={"store": store}
         )
+
+    async def record_context_manifest(self, store: str, manifest: ContextManifest) -> None:
+        # The row lands in the store the transcript was deposited to.
+        await self._post(
+            "/session-context-manifests",
+            manifest.model_dump(mode="json"),
+            params={"store": store},
+        )
+
+    async def record_served_result(self, store: str, served: ServedResult) -> None:
+        # The row lands in the store the read was made from.
+        await self._post("/served-results", served.model_dump(mode="json"), params={"store": store})
 
     async def events_list(
         self,

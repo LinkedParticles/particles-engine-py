@@ -508,7 +508,14 @@ async def plan_session_mine(
 
     ``shown`` is the candidate pool: the beliefs the session was shown that
     are still ACTIVE (:func:`shown_beliefs`). Reads only: no LLM call and no
-    write. The arguments mean what they mean on :func:`mine_session`.
+    write. :func:`judge_sessions` answers the plan's groups and
+    :func:`record_session_mine` credits what they rule applied.
+
+    ``behavioural_matching`` overrides the config knob for one run. ``False``
+    (the degraded consolidation pass) plans no judge call, so the
+    mine records nothing. ``max_behavioural_calls`` overrides the
+    config cap for this plan: ``0`` plans no calls and reports
+    ``behavioural_truncated`` when judgement was wanted.
     """
     action_lines = extract_action_lines(transcript)
     nominated = match_literal(shown, action_lines)
@@ -689,47 +696,6 @@ async def record_session_mine(
     )
 
 
-async def mine_session(
-    session: AsyncSession,
-    session_id: str,
-    transcript: str,
-    shown: Sequence[Particle],
-    *,
-    behavioural_matching: bool | None = None,
-    max_behavioural_calls: int | None = None,
-    latency_tolerant: bool = False,
-) -> MiningResult:
-    """Mine one session's actions into utility events for the beliefs it was shown.
-
-    ``shown`` is the candidate pool (:func:`shown_beliefs`). Nominates
-    candidates by both routes, has the judge rule on them, and records the
-    ones ruled applied as utility events for ``session_id`` (idempotent).
-
-    ``behavioural_matching`` overrides the config knob for one run. ``False``
-    (the degraded consolidation pass) makes no LLM call and so
-    records nothing.
-
-    ``latency_tolerant`` lets the judge's calls go out as one
-    asynchronous half-price batch. The SessionEnd inline mine leaves it
-    ``False``; the consolidation pass mines many sessions and pools them through
-    :func:`plan_session_mine` / :func:`judge_sessions` instead.
-
-    ``max_behavioural_calls`` overrides the config cap for THIS invocation.
-    ``0`` makes no calls, records nothing, and reports
-    ``behavioural_truncated`` when judgement was wanted.
-    """
-    mine = await plan_session_mine(
-        session,
-        session_id,
-        transcript,
-        shown,
-        behavioural_matching=behavioural_matching,
-        max_behavioural_calls=max_behavioural_calls,
-    )
-    (replies,) = await judge_sessions([mine], latency_tolerant=latency_tolerant)
-    return await record_session_mine(session, mine, replies)
-
-
 async def shown_beliefs(
     session: AsyncSession,
     reader: ExposureReader,
@@ -769,48 +735,6 @@ async def shown_beliefs(
         # whole ACTIVE set, in the order that set would list them.
         return await get_active_particles_by_ids(session, shown), exposure
     return [p for p in actives if p.id in shown], exposure
-
-
-async def mine_session_from_transcript(
-    store: str,
-    transcript: str,
-    session_id: str,
-    *,
-    started_at: datetime | None = None,
-    project_key: str | None = None,
-) -> MiningResult:
-    """Open a store session and mine ``transcript`` against what the session was shown.
-
-    The harvest-cycle entry point: called after the session's
-    harvest + extract. ``started_at`` and ``project_key`` are what the
-    SessionEnd hook knows about the session; the harvested transcript's entry
-    and the session's recorded exposure rows fill in the rest.
-    """
-    from particles.corpus.store import get_entry_by_uri, list_snapshots_for_entry
-
-    async with session_scope(store) as session:
-        entry = await get_entry_by_uri(session, f"{_SESSION_URI_PREFIX}{session_id}")
-        first_captured: datetime | None = None
-        if entry is not None:
-            captured = [
-                s.captured_at for s in await list_snapshots_for_entry(session, entry.entry_id)
-            ]
-            first_captured = min(captured) if captured else None
-        reader = await ExposureReader.load(session)
-        shown, _ = await shown_beliefs(
-            session,
-            reader,
-            session_id=session_id,
-            transcript=transcript,
-            actives=None,
-            entry_tags=entry.tags if entry is not None else (),
-            first_captured_at=first_captured,
-            started_at=started_at,
-            project_key=project_key,
-        )
-        result = await mine_session(session, session_id, transcript, shown)
-        await session.commit()
-    return result
 
 
 _SESSION_URI_PREFIX = HARNESS_SOURCES["claude-code"].session_prefix

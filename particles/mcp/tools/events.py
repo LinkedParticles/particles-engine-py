@@ -31,7 +31,9 @@ async def events_list(
         corpus_entry: Only events touching this corpus entry id.
             (At most one of ``particle`` / ``subject`` / ``corpus_entry``.)
         event_type: Only events of this type, e.g. ``SOURCE_RETRACTED``,
-            ``SUBJECTS_SPLIT``, ``TRUST_CHANGED``, ``REVIEW_RESOLVED``.
+            ``SUBJECTS_SPLIT``, ``TRUST_CHANGED``, ``REVIEW_RESOLVED``, or
+            ``PARTICLE_SUBJECT_CHANGED``, whose payload gives a belief's
+            subjects ``before`` and ``after`` one link was changed.
         limit: Maximum events to return (default 50).
     """
     from particles.api.client import get_backend

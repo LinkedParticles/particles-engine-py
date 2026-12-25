@@ -55,7 +55,6 @@ from particles.corpus.store import (
     get_snapshot,
     list_absent_entry_ids,
     list_snapshots_for_entry,
-    snapshot_exists_by_hash,
     update_extraction_status,
 )
 from particles.ingest.absence import absences_last, process_absence
@@ -99,7 +98,6 @@ class TestRecord:
         entry, _ = await generation(db_session, "note.md", "a note", [])
         await _absent(db_session, entry)
         assert await get_entry_by_content_hash(db_session, EMPTY_BODY_SHA256) is None
-        assert not await snapshot_exists_by_hash(db_session, EMPTY_BODY_SHA256)
 
     async def test_an_empty_file_never_deduplicates_onto_an_absence(self, db_session: Any) -> None:
         entry, _ = await generation(db_session, "note.md", "a note", [])

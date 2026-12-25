@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 
@@ -62,7 +63,7 @@ from particles.corpus.harvest_marks import HARNESS_SOURCES
 from particles.corpus.redaction import redact_secrets as redact_secrets
 from particles.extraction.day_marks import escape_mark_lines, format_turn_heading, mark_days
 from particles.render.markdown import find_projected_regions
-from particles.url_safety import url_without_userinfo
+from particles.url_safety import shown_url
 
 log = logging.getLogger(__name__)
 
@@ -216,6 +217,22 @@ def resolve_session_project(payload: Mapping[str, Any]) -> SessionProject:
         resolved_from="repository",
         root=root,
     )
+
+
+#: The variable Claude Code sets to the session's id in Bash tool commands, hook
+#: commands and stdio MCP server processes. An MCP server keeps the value it was
+#: started with, so after ``/clear`` it names the previous session.
+SESSION_ID_ENV = "CLAUDE_CODE_SESSION_ID"
+
+
+def harness_session_id() -> str | None:
+    """The Claude Code session this process runs in, or ``None`` outside one.
+
+    A harness convention, read here in the Surface adapter and handed to the
+    Engine as an opaque string. A value too long to be an id is not one.
+    """
+    value = os.environ.get(SESSION_ID_ENV, "").strip()
+    return value if value and len(value) <= 128 else None
 
 
 def server_project_key(cwd: Path) -> str | None:
@@ -463,11 +480,38 @@ def artifact_relative_path(namespace_key: str, path: str) -> str | None:
     return None
 
 
+def project_display_name(namespace_key: str, uris: Sequence[str] = ()) -> str | None:
+    """The directory name of the project ``namespace_key`` names, or ``None``.
+
+    A project key is its root's path with the separators flattened, so the
+    name cannot be cut back out of it. Two things can say it. The roots this
+    machine recorded for the key, when they share one directory name. Failing
+    that, ``uris``: a ``file://`` source the store holds for the project lies
+    under the project's root, and the root is the one parent directory whose
+    flattened path is the key (an engine in a container holds such sources
+    and no recorded root). ``None`` leaves the Engine's default.
+    """
+    names = {Path(root).name for root in recorded_project_roots(namespace_key)}
+    names.discard("")
+    if len(names) == 1:
+        return next(iter(names))
+    if names:
+        return None
+    for uri in uris:
+        if not uri.startswith("file:///"):
+            continue
+        for parent in Path(unquote(uri[len("file://") :])).parents:
+            if claude_project_slug(parent) == namespace_key:
+                return parent.name or None
+    return None
+
+
 def register_artifact_namespace_hook() -> None:
     """Make this adapter's project fold the Engine's artifact namespace.
 
     Also registers its root rule, which maps an absolute path to its form from
-    the repository root. Called from the CLI's root callback,
+    the repository root, and its display rule, which names a
+    project by its directory. Called from the CLI's root callback,
     which every Surface process passes through (`engine serve`, `mcp serve` and
     the hooks are CLI verbs). A raw ``uvicorn particles.api.app:app`` launch
     skips it and gets the Engine's fail-closed defaults. Idempotent.
@@ -475,10 +519,12 @@ def register_artifact_namespace_hook() -> None:
     from particles.ingest.artifact_namespace import (
         register_artifact_namespace,
         register_artifact_relative_path,
+        register_namespace_display,
     )
 
     register_artifact_namespace(artifact_namespace_key)
     register_artifact_relative_path(artifact_relative_path)
+    register_namespace_display(project_display_name)
 
 
 def is_live_project_key(key: str, projects_root: Path) -> bool:
@@ -1001,7 +1047,7 @@ _MAX_TOOL_SUMMARY_CHARS = 120
 
 
 def _tool_line(block: dict[str, Any]) -> str:
-    name = str(block.get("name", "unknown"))
+    name = " ".join(str(block.get("name", "unknown")).split())
     tool_input = block.get("input")
     detail = ""
     if isinstance(tool_input, dict):
@@ -1018,15 +1064,95 @@ def _tool_line(block: dict[str, Any]) -> str:
     return f"[tool: {name} — {detail}]" if detail else f"[tool: {name}]"
 
 
-def _turn_parts(entry_type: str, content: Any) -> list[str]:
+#: The tags the harness writes into a ``user`` record around its own text, or
+#: around text it took from the editor or a terminal.
+_HARNESS_TAGS = (
+    "ide_selection",
+    "ide_opened_file",
+    "ide_diagnostics",
+    "new-diagnostics",
+    "terminal",
+    "system-reminder",
+    "task-notification",
+    "local-command-stdout",
+    "local-command-stderr",
+    "local-command-caveat",
+    "bash-stdout",
+    "bash-stderr",
+)
+
+
+#: Elements whose text the person did type or paste: a slash command, a shell line.
+_TYPED_ELEMENTS = frozenset(
+    {"command-name", "command-message", "command-args", "bash-input", "pasted_content"}
+)
+#: The opening tag of a harness-style element: a lower-case name with a dash or
+#: an underscore, which no HTML element has.
+_ELEMENT_OPEN = re.compile(r"<([a-z][a-z0-9]*(?:[-_][a-z0-9]+)+)(?:\s[^<>]*)?>")
+#: What the harness writes when the person stops a turn.
+_INTERRUPTION = re.compile(r"\[Request interrupted by user[^\[\]\n]*\]")
+
+
+def _typed_text(text: str) -> str:
+    """A ``user`` text block without the blocks the harness wrote into it.
+
+    A block runs from the first opening tag of its name to the last closing one,
+    since the text inside may quote either. Every block is found in the text as
+    written and all of them are dropped together, so one that overlaps another
+    cannot leave its own text behind. Each name is one linear scan, however many
+    tags a pasted text leaves open. A text that is wholly one element of a kind
+    this reader does not know, or an interruption note, is dropped whole.
+    """
+    spans: list[tuple[int, int]] = []
+    for name in _HARNESS_TAGS:
+        close = f"</{name}>"
+        end = text.rfind(close)
+        if end < 0:
+            continue
+        start = re.compile(rf"<{name}(?:\s[^<>]*)?>").search(text, 0, end)
+        if start is not None:
+            spans.append((start.start(), end + len(close)))
+    typed = text
+    if spans:
+        kept: list[str] = []
+        position = 0
+        for begin, stop in sorted(spans):
+            if begin > position:
+                kept.append(text[position:begin])
+            position = max(position, stop)
+        kept.append(text[position:])
+        typed = "".join(kept).strip()
+    whole = typed.strip()
+    if _INTERRUPTION.fullmatch(whole):
+        return ""
+    element = _ELEMENT_OPEN.match(whole)
+    if (
+        element is not None
+        and element.group(1) not in _TYPED_ELEMENTS
+        and whole.endswith(f"</{element.group(1)}>")
+    ):
+        return ""
+    return typed
+
+
+def _turn_parts(entry_type: str, content: Any, *, escape: bool = False) -> list[str]:
     """Extract the distilled parts of one transcript turn.
 
     Speaker text blocks are kept verbatim; assistant ``tool_use`` blocks become
     one-line summaries; ``tool_result`` and ``thinking`` blocks are dropped
     (tool results are where payloads and secrets concentrate).
+    A ``user`` turn keeps only what the person typed: a harness notice in the
+    same record is dropped, so it never speaks in their voice (RD9). ``escape``
+    escapes each speaker's words with ``escape_mark_lines``, and leaves the
+    summaries, so only :func:`_tool_line` writes a line that reads as one (RE9).
     """
+
+    def said(text: str) -> str:
+        return escape_mark_lines(text) if escape else text
+
     if isinstance(content, str):
-        return [content] if content.strip() else []
+        content = _typed_text(content) if entry_type == "user" else content
+        return [said(content)] if content.strip() else []
     if not isinstance(content, list):
         return []
     parts: list[str] = []
@@ -1036,8 +1162,10 @@ def _turn_parts(entry_type: str, content: Any) -> list[str]:
         block_type = block.get("type")
         if block_type == "text":
             text = block.get("text")
+            if isinstance(text, str) and entry_type == "user":
+                text = _typed_text(text)
             if isinstance(text, str) and text.strip():
-                parts.append(text)
+                parts.append(said(text))
         elif block_type == "tool_use" and entry_type == "assistant":
             parts.append(_tool_line(block))
     return parts
@@ -1056,7 +1184,49 @@ def _turn_parts(entry_type: str, content: Any) -> list[str]:
 #:   append-only delta read treat a first marked snapshot as an extension of an
 #:   unmarked one. The version is not stored: the text shows whether it
 #:   carries marks.
-DISTILLER_VERSION = 2
+#: * **3**: a body line shaped like an undated turn heading (``## User``) is
+#:   escaped too, so a turn's own words open no turn (security review RC13).
+#:   ``reduce_marks(v3)`` is still the version-1 text, so a version-2 snapshot
+#:   stays a prefix of its version-3 successor. The one exception is a
+#:   transcript whose own words already held ``\## User``, which is read afresh.
+#: * **4**: a ``user`` record the harness or the model wrote is left out whatever
+#:   marks it (:func:`is_person_speaking`: a compaction summary, a sub-agent's
+#:   prompt, a turn of nothing but harness notices), a harness notice beside
+#:   typed words is dropped from the turn, and the escape covers a
+#:   heading set off by any line break the extractor splits on (security review
+#:   2026-12-23-1, RD7 and RD9). A session harvested under version 3 that held
+#:   such a record is read afresh.
+#: * **5**: a ``user`` record whose ``origin`` is not a human's, and the editor,
+#:   terminal and interruption text in one, are left out (RE8), and a line of a
+#:   speaker's own words shaped like a tool-call summary is escaped (RE9). A
+#:   session that held such a record is read afresh; the new escape alone
+#:   reduces to the version-1 text, as the others do.
+DISTILLER_VERSION = 5
+
+#: The flags Claude Code sets on a ``user`` record no person typed: injected
+#: text, the model's own compaction summary, and a sub-agent's prompt.
+_NOT_TYPED_FLAGS = ("isMeta", "isCompactSummary", "isSidechain")
+
+
+def is_person_speaking(entry: dict[str, Any]) -> bool:
+    """Whether a ``user`` transcript record holds words the person typed.
+
+    Claude Code writes several kinds of record with the type ``user`` that the
+    person never typed. Distilled as a ``## User`` turn, each would lend its
+    claims the owner's voice, so every reader of who spoke asks here. A slash
+    command or a shell line the person ran counts as theirs; its output does not.
+    """
+    if any(entry.get(flag) for flag in _NOT_TYPED_FLAGS):
+        return False
+    # Claude Code names who a record came from when it was not simply typed
+    # (a plugin, a peer session, an automatic continuation), and a later version
+    # may add more, so only the kind that says "human" is taken (RE8).
+    origin = entry.get("origin")
+    if origin is not None and not (isinstance(origin, dict) and origin.get("kind") == "human"):
+        return False
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return bool(_turn_parts("user", content))
 
 
 def _record_timestamp(entry: dict[str, Any]) -> datetime | None:
@@ -1089,13 +1259,15 @@ def distill_transcript(
     transcript's first timestamp, the instant :func:`transcript_started_at`
     returns and the deposit records as the snapshot's date, so the first day's
     turns carry no mark. It never moves backward, and a turn with no timestamp
-    keeps it. A line of a turn's own text shaped like a mark is escaped.
+    keeps it. A line of a turn's own text shaped like a turn heading, dated or
+    not, or like a tool-call summary, is escaped.
 
-    A ``user`` record Claude Code marks ``isMeta`` is left out too: the
-    harness injected it (a loaded skill's body, a local-command caveat, an
-    auto-continue prompt, a message from another session, an expanded slash
-    command), so it is not the person speaking and must not be distilled as
-    a ``## User`` turn whose claims would be attributed to them.
+    A ``user`` record the person did not type is left out too
+    (:func:`is_person_speaking`): the harness injected it (a loaded skill's
+    body, a local-command caveat, an auto-continue prompt, a message from
+    another session), or the model wrote it (a compaction summary, a
+    sub-agent's prompt), and it must not be distilled as a ``## User`` turn
+    whose claims would be attributed to them.
     """
     out: list[str] = []
     if session_id:
@@ -1119,7 +1291,49 @@ def distill_transcript(
         entry_type = entry.get("type")
         if entry_type not in ("user", "assistant"):
             continue
-        if entry_type == "user" and entry.get("isMeta"):
+        if entry_type == "user" and not is_person_speaking(entry):
+            continue
+        message = entry.get("message")
+        if not isinstance(message, dict):
+            continue
+        parts = _turn_parts(str(entry_type), message.get("content"), escape=True)
+        if not parts:
+            continue
+        speaker = "User" if entry_type == "user" else "Assistant"
+        mark = None
+        if day is not None and day_in_force is not None and day > day_in_force:
+            mark = day_in_force = day
+        out.append(format_turn_heading(speaker, mark))
+        out.append("\n\n".join(parts))
+    return ("\n\n".join(out) + "\n") if out else ""
+
+
+def transcript_turn_times(jsonl_text: str) -> list[tuple[datetime | None, str, str]]:
+    """Each turn :func:`distill_transcript` keeps: its time, its speaker and its text.
+
+    One item per ``## User`` / ``## Assistant`` heading of the distilled text,
+    in order, with the record's ``timestamp`` (``None`` when it has none). The
+    distilled text carries day marks only, so a measurement that
+    needs the hour a passage was said reads it here, from the raw transcript
+    while it still exists; the after-action measurement of the session
+    interval rule does. Records are not in time order around a
+    compaction, so the times are not sorted.
+    """
+    turns: list[tuple[datetime | None, str, str]] = []
+    for raw_line in jsonl_text.splitlines():
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            entry = json.loads(raw_line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        entry_type = entry.get("type")
+        if entry_type not in ("user", "assistant"):
+            continue
+        if entry_type == "user" and not is_person_speaking(entry):
             continue
         message = entry.get("message")
         if not isinstance(message, dict):
@@ -1128,12 +1342,8 @@ def distill_transcript(
         if not parts:
             continue
         speaker = "User" if entry_type == "user" else "Assistant"
-        mark = None
-        if day is not None and day_in_force is not None and day > day_in_force:
-            mark = day_in_force = day
-        out.append(format_turn_heading(speaker, mark))
-        out.append(escape_mark_lines("\n\n".join(parts)))
-    return ("\n\n".join(out) + "\n") if out else ""
+        turns.append((_record_timestamp(entry), speaker, "\n\n".join(parts)))
+    return turns
 
 
 def transcript_days(jsonl_text: str) -> list[date]:
@@ -1575,11 +1785,6 @@ def project_state_dir(memory_dir: Path) -> Path:
 _PROJECT_KEY_RE = re.compile(r"[A-Za-z0-9-]+")
 
 
-def project_roots_path(key: str) -> Path:
-    """Where the repository roots seen for one project key are recorded."""
-    return state_dir() / "projects" / key / "roots.json"
-
-
 def recorded_project_roots(key: str) -> list[str]:
     """Legacy API for the cross-harness diagnostic root union."""
     return recorded_identity_roots(key)
@@ -1983,7 +2188,7 @@ def _remote_projection_refusal(
             "in each hook command"
         )
     return (
-        f"store {store!r} on {engine_url and url_without_userinfo(engine_url)} is not the store "
+        f"store {store!r} on {engine_url and shown_url(engine_url)} is not the store "
         "the installed Claude Code "
         f"hooks name ({', '.join(sorted({str(b.settings_path) for b in bindings}))})"
     )

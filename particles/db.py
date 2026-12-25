@@ -28,7 +28,11 @@ says.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
+import stat
+import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -39,6 +43,7 @@ from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 from opentelemetry import metrics
 from sqlalchemy import event
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -106,10 +111,11 @@ _file_write_locks: dict[StoreHandle, FileLock] = {}
 
 
 class WriteLockTimeout(Exception):
-    """A writer could not acquire the cross-process write lock within the timeout.
+    """A writer could not acquire the store's write lock within the timeout.
 
     Raised by :func:`write_lock` when ``storage.write_lock.timeout_seconds``
-    elapses with another process still holding the store's writer lock. The CLI
+    elapses with another writer, in this process or another, still holding the
+    store's writer lock. The CLI
     ``run()`` helper and the engine request path translate it into a clean
     "another writer holds the store — retry" message.
     """
@@ -134,8 +140,93 @@ class StoreDirectoryError(Exception):
     """
 
 
+def close_to_others(path: str | Path) -> None:
+    """Drop every group and other permission from ``path``, a file of the store (RC4).
+
+    By name, never through a descriptor: closing any descriptor on a SQLite
+    file drops the locks this process holds on it. A path that is missing, or
+    that another account owns, is left as it is. So is a link, a file with a
+    second name and anything but a regular file: a cloned repository can hold
+    one at the default store's name, and its target is not the store's to change.
+    """
+    try:
+        st = os.lstat(path)
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is None or st.st_uid != geteuid() or not stat.S_IMODE(st.st_mode) & 0o077:
+            return
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return
+        _chmod_no_link(path, st, stat.S_IMODE(st.st_mode) & ~0o077)
+    except OSError:
+        return
+    log.info("closed %s to other accounts", path)
+
+
+def _chmod_no_link(path: str | Path, judged: os.stat_result, mode: int) -> None:
+    """Set the mode of the file ``judged`` describes, never of a link's target.
+
+    ``path`` can be replaced between the check and this call. Where ``chmod``
+    itself cannot refuse a link (Linux), the file is held by an ``O_PATH``
+    descriptor, which reads nothing and whose closing drops no SQLite lock.
+
+    Raises:
+        OSError: When the path is no longer that file, or its mode cannot be set.
+    """
+    if os.chmod in os.supports_follow_symlinks:
+        os.chmod(path, mode, follow_symlinks=False)
+        return
+    # By ``getattr``: the flag exists on Linux only.
+    fd = os.open(path, getattr(os, "O_PATH", 0) | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if not os.path.samestat(os.fstat(fd), judged):
+            raise FileNotFoundError(f"{path} was replaced")
+        os.chmod(f"/proc/self/fd/{fd}", mode)
+    finally:
+        os.close(fd)
+
+
+def private_sqlite_file(path: str) -> None:
+    """Make the SQLite database at ``path`` readable by its owner only (RC4).
+
+    A missing database is created empty with mode ``0600``, since SQLite would
+    create it under the process umask, and SQLite gives its ``-wal`` and
+    ``-shm`` files the database's own mode. A store an older version created is
+    closed the same way, with the side files already there.
+    """
+    with contextlib.suppress(OSError):
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        close_to_others(f"{path}{suffix}")
+
+
+def make_private_directory(directory: Path) -> None:
+    """Create ``directory`` and any missing parent for the owner alone (``0700``; RC4).
+
+    One that exists keeps its mode, since it may hold more than the store.
+
+    Raises:
+        OSError: As ``Path.mkdir``; ``FileExistsError`` when a file is there.
+    """
+    missing = [d for d in (directory, *directory.parents) if not d.exists()]
+    for each in reversed(missing):
+        each.mkdir(mode=0o700, exist_ok=True)
+    directory.mkdir(exist_ok=True)
+
+
+def _private_on_connect(
+    _dialect: object, _record: object, cargs: Any, _cparams: dict[str, Any]
+) -> None:
+    """SQLAlchemy ``do_connect`` hook: judge the file the driver is about to open."""
+    path = cargs[0] if cargs else None
+    if isinstance(path, str) and path and path != ":memory:" and not path.startswith("file:"):
+        private_sqlite_file(path)
+
+
 def _ensure_sqlite_parent_dir(url: str) -> None:
     """Create the parent directory of a file-backed SQLite ``url``, if missing.
+
+    Every directory created is the owner's alone (``0700``). One that exists
+    keeps its mode, since it may hold more than the store.
 
     A no-op for in-memory SQLite and non-SQLite URLs. Called at every point that
     first touches a store's file (engine creation, table creation, the write
@@ -154,7 +245,7 @@ def _ensure_sqlite_parent_dir(url: str) -> None:
         return
     parent = Path(path).parent
     try:
-        parent.mkdir(parents=True, exist_ok=True)
+        make_private_directory(parent)
     except FileExistsError as exc:
         raise StoreDirectoryError(
             f"cannot create database directory {parent}: a file already exists at that path"
@@ -212,7 +303,9 @@ def _get_async_write_lock(store: StoreHandle) -> asyncio.Lock:
 
 
 @asynccontextmanager
-async def write_lock(store: StoreHandle = DEFAULT_STORE) -> AsyncGenerator[None, None]:
+async def write_lock(
+    store: StoreHandle = DEFAULT_STORE, *, bounded: bool = False
+) -> AsyncGenerator[None, None]:
     """Hold the per-store writer lock for the duration of the block.
 
     Wrap a **write transaction** — never the LLM / fetch / embed phase — so a
@@ -225,6 +318,14 @@ async def write_lock(store: StoreHandle = DEFAULT_STORE) -> AsyncGenerator[None,
     releases automatically if the holding process dies, so a crash never wedges
     the store.
 
+    ``bounded`` puts the in-process wait under the same ``timeout_seconds``,
+    one budget for both waits. It is for a short write a client is waiting on
+    (an operator verb over HTTP): queued behind a long in-process writer, such
+    as a consolidation pass, it answers "busy, retry" instead of hanging. A
+    background writer leaves it off and queues in-process without a limit, so
+    work it has already paid for (an extraction's LLM calls) is never dropped
+    for the wait. A negative ``timeout_seconds`` means no limit for either wait.
+
     A **no-op** when ``storage.write_lock.enabled`` is false or the store is not
     a file-based SQLite database (in-memory SQLite / PostgreSQL), so the
     single-machine and test paths are byte-for-byte unchanged.
@@ -235,7 +336,19 @@ async def write_lock(store: StoreHandle = DEFAULT_STORE) -> AsyncGenerator[None,
         return
 
     async_lock = _get_async_write_lock(store)
-    await async_lock.acquire()
+    limit = cfg.timeout_seconds
+    deadline = time.monotonic() + limit
+    if bounded and limit >= 0:
+        try:
+            async with asyncio.timeout(limit):
+                await async_lock.acquire()
+        except TimeoutError as exc:
+            raise WriteLockTimeout(
+                "another writer in this process is holding the store write lock; "
+                "it will free shortly, retry."
+            ) from exc
+    else:
+        await async_lock.acquire()
     try:
         flock = _file_write_locks.get(store)
         if flock is None:
@@ -246,10 +359,17 @@ async def write_lock(store: StoreHandle = DEFAULT_STORE) -> AsyncGenerator[None,
             # threads. filelock's default thread-local lock state would then make
             # the release a no-op (and ``is_locked`` lie) — sharing the state
             # across threads keeps the acquire/release on the event loop correct.
-            flock = FileLock(_write_lock_path(store), thread_local=False)
+            # Owner-only: a reader of the lockfile could hold the lock and
+            # stop every writer (RC4). filelock sets the mode on creation only.
+            lock_path = _write_lock_path(store)
+            close_to_others(lock_path)
+            flock = FileLock(lock_path, mode=0o600, thread_local=False)
             _file_write_locks[store] = flock
         try:
-            await asyncio.to_thread(flock.acquire, timeout=cfg.timeout_seconds)
+            # A bounded writer gets what is left of its budget; filelock reads
+            # a negative timeout as no limit, as the config does.
+            remaining = max(0.0, deadline - time.monotonic()) if bounded and limit >= 0 else limit
+            await asyncio.to_thread(flock.acquire, timeout=remaining)
         except FileLockTimeout as exc:
             raise WriteLockTimeout(
                 "another particles writer is holding the store write lock; "
@@ -405,6 +525,7 @@ def get_engine(store: StoreHandle = DEFAULT_STORE) -> AsyncEngine:
         # or a span (G12, SECURITY_REVIEW_20261027-1).
         engine = create_async_engine(url, echo=False, hide_parameters=True)
         if url.startswith("sqlite"):
+            event.listen(engine.sync_engine, "do_connect", _private_on_connect)
             event.listen(engine.sync_engine, "connect", _sqlite_set_pragmas)
             # Count write-lock contention at the DB boundary.
             event.listen(engine.sync_engine, "handle_error", _record_sqlite_busy)
@@ -512,15 +633,15 @@ async def session_scope(
     The session *is* the store binding — operations that take a ``session`` stay
     store-agnostic; only entry points choose the store.
 
-    Pass ``write=True`` to hold the cross-process writer lock for the
-    session's duration — correct for a **short, pure write** whose whole session
+    Pass ``write=True`` to hold the writer lock, with a bounded
+    wait, for the session's duration — correct for a **short, pure write** whose whole session
     body is the write transaction (operator verbs, a local-file deposit). Do
     **not** use it for a session that spans slow I/O before the write (an LLM
     extraction, a URL fetch); those acquire :func:`write_lock` around the write
     phase only, so the lock is never held across the slow call.
     """
     if write:
-        async with write_lock(store), get_session_factory(store)() as session:
+        async with write_lock(store, bounded=True), get_session_factory(store)() as session:
             yield session
     else:
         async with get_session_factory(store)() as session:
@@ -549,7 +670,7 @@ async def get_write_session() -> AsyncGenerator[AsyncSession, None]:
     :func:`get_session` dep instead — the extract pipeline acquires
     :func:`write_lock` around its own write phase, never across the LLM.
     """
-    async with write_lock(), get_session_factory()() as session:
+    async with write_lock(bounded=True), get_session_factory()() as session:
         yield session
 
 
@@ -591,7 +712,8 @@ async def create_tables(store: StoreHandle = DEFAULT_STORE) -> None:
     ``alembic/env.py``), which takes precedence over the ``DATABASE_URL`` env var.
 
     Alembic opens its own connection from the DSN rather than through
-    :func:`get_engine`, so a missing SQLite directory is created here too.
+    :func:`get_engine`, so a missing SQLite directory is created here too, and
+    the database file is made its owner's alone.
 
     Raises:
         StoreDirectoryError: If a file-backed SQLite store's directory cannot be
@@ -610,8 +732,14 @@ async def create_tables(store: StoreHandle = DEFAULT_STORE) -> None:
     # directory (e.g. ``particles init claude-code`` run outside the repo root)
     # and from an installed wheel with no checkout at all.
     alembic_cfg.set_main_option("script_location", str(script_location))
+    # Alembic puts ``prepend_sys_path`` first on this process's import path and
+    # never takes it off. The shipped file sets none; an edit that brings back
+    # ``.`` must not let the working directory supply a module.
+    alembic_cfg.remove_main_option("prepend_sys_path")
     store_url = _resolve_store_dsn(store)
     _ensure_sqlite_parent_dir(store_url)
+    if _sqlite_file_path(store_url) is not None and (file := make_url(store_url).database):
+        private_sqlite_file(file)
     alembic_cfg.attributes["store_url"] = store_url
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(None, command.upgrade, alembic_cfg, "head")

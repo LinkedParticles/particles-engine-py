@@ -2495,28 +2495,28 @@ class TestAblationKnobs:
         )
 
     def test_context_clamp_keeps_rank_order_prefix(self) -> None:
-        from particles.benchmark.memory.runner import _particles_context
+        from particles.benchmark.memory.runner import _particles_context_lines
 
         particles = [self._particle(f"claim number {i} " + "x" * 80) for i in range(10)]
-        full = _particles_context(particles, {})
-        assert full.count("\n") == 9
+        full = _particles_context_lines(particles, {})
+        assert len(full) == 10
         # ~25 tokens ≈ 100 chars → roughly the first line only.
-        clamped = _particles_context(particles, {}, budget_tokens=30)
-        assert clamped.startswith("- [undated] claim number 0")
-        assert clamped.count("\n") < 9
+        clamped = _particles_context_lines(particles, {}, budget_tokens=30)
+        assert clamped[0][1].startswith("- [undated] claim number 0")
+        assert len(clamped) < 10
 
     def test_context_clamp_always_keeps_first_particle(self) -> None:
-        from particles.benchmark.memory.runner import _particles_context
+        from particles.benchmark.memory.runner import _particles_context_lines
 
         particles = [self._particle("y" * 500)]
-        clamped = _particles_context(particles, {}, budget_tokens=1)
-        assert "y" in clamped  # never an empty context when particles exist
+        clamped = _particles_context_lines(particles, {}, budget_tokens=1)
+        assert "y" in clamped[0][1]  # never an empty context when particles exist
 
     def test_no_budget_is_unclamped(self) -> None:
-        from particles.benchmark.memory.runner import _particles_context
+        from particles.benchmark.memory.runner import _particles_context_lines
 
         particles = [self._particle(f"c{i}") for i in range(5)]
-        assert _particles_context(particles, {}) == _particles_context(
+        assert _particles_context_lines(particles, {}) == _particles_context_lines(
             particles, {}, budget_tokens=None
         )
 

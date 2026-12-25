@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
 from particles.core.schema import (
     Snapshot,
+    SourceType,
     TrustLensDefinition,
     TrustLensStatement,
     TrustLensUrlRule,
@@ -98,14 +100,17 @@ class TestTrustLensModel:
 
 
 def test_deposit_sentinel_detection() -> None:
-    from particles.corpus.deposit import _is_taxonomy_definition, _is_trust_lens_definition
+    from particles.corpus.deposit import _resolve_source_type
+
+    def detect(content: bytes, name: str = "x.json") -> str:
+        return _resolve_source_type(Path(name), content, None)
 
     lens_blob = _lens().model_dump_json().encode()
-    assert _is_trust_lens_definition(lens_blob, ".json")
-    assert not _is_trust_lens_definition(lens_blob, ".txt")
-    assert not _is_taxonomy_definition(lens_blob, ".json")
-    assert not _is_trust_lens_definition(b'{"name": "x", "version": "1", "tags": []}', ".json")
-    assert not _is_trust_lens_definition(b"not json", ".json")
+    assert detect(lens_blob) == SourceType.TRUST_LENS_DEFINITION
+    assert detect(lens_blob, "x.txt") != SourceType.TRUST_LENS_DEFINITION
+    taxonomy_blob = b'{"name": "x", "version": "1", "tags": []}'
+    assert detect(taxonomy_blob) == SourceType.TAXONOMY_DEFINITION
+    assert detect(b"not json") != SourceType.TRUST_LENS_DEFINITION
 
 
 @pytest.mark.asyncio

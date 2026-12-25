@@ -85,11 +85,10 @@ async def load_source_rows(
     for p in particles:
         src = next((r for r in p.provenance if r.type == ProvenanceRefType.SOURCE), None)
         if src:
-            pub_at, author_id = (
-                snap_meta.get(src.snapshot_id or "", (None, None))
-                if src.snapshot_id
-                else (None, None)
-            )
+            pub_at, author_id, held_by = snap_meta.get(src.snapshot_id or "", (None, None, ""))
+            if held_by != src.corpus_entry_id:
+                # Another entry's snapshot lends its author and date to no claim (RD6).
+                pub_at = author_id = None
             src_type = entry_source_types.get(src.corpus_entry_id, "")
             uri_r = entry_uris.get(src.corpus_entry_id)
             result[p.id] = (pub_at, src_type, src.corpus_entry_id, uri_r, author_id)

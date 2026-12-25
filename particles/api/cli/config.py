@@ -104,9 +104,16 @@ def config_validate_cmd() -> None:
             err=True,
         )
 
+    from particles.operations.consolidation import consolidation_schedule_warnings
     from particles.operations.extract_budget import extract_budget_warnings
 
     for warning in extract_budget_warnings():
+        typer.echo(f"Warning: {warning}", err=True)
+    for warning in consolidation_schedule_warnings():
+        typer.echo(f"Warning: {warning}", err=True)
+    from particles.store.utility_store import explicit_weight_warnings
+
+    for warning in explicit_weight_warnings():
         typer.echo(f"Warning: {warning}", err=True)
     if _cfg.engine.base_url:
         # these warnings judge this file, which a thin client's

@@ -6,6 +6,7 @@
  */
 
 import {
+  requiredText,
   SUBJECT_LABEL,
   SUBJECT_SEARCH_MIN,
   SUBJECT_SUGGEST_FAILED,
@@ -34,6 +35,8 @@ type FieldSpec = {
   options?: ChoiceOption[];
   /** On a `subject` field, the belief whose suggestions it lists. */
   particleId?: string;
+  /** The sheet stays open, and says so at the field, while this field is empty. */
+  required?: boolean;
 };
 
 /** What the sheet calls on the engine for a `subject` field. */
@@ -307,6 +310,26 @@ export function openSheet(
           .filter((r) => r.checked)
           .map((r) => r.value)
           .join(",");
+      }
+      // A required field left empty keeps the sheet open, with what was
+      // entered: closing it would discard the operator's other answers.
+      let missing: HTMLElement | undefined;
+      for (const f of fields) {
+        const el = inputs[f.name] ?? choices[f.name]?.[0];
+        if (!f.required || !el) continue;
+        const wrap = el.closest(".field");
+        wrap?.querySelector(".field-error")?.remove();
+        if (out[f.name]) continue;
+        const note = document.createElement("p");
+        note.className = "hint field-error";
+        note.setAttribute("role", "alert");
+        note.textContent = requiredText(f);
+        wrap?.appendChild(note);
+        missing ??= el;
+      }
+      if (missing) {
+        missing.focus();
+        return;
       }
       close(out);
     };

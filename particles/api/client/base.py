@@ -36,6 +36,9 @@ from particles.core.schema import (
     ContestedBadge,
     CorpusEntry,
     GraphData,
+    GraphMembersChoice,
+    GraphPartKind,
+    GraphViewChoice,
     LintReport,
     Particle,
     ParticleRelation,
@@ -62,11 +65,13 @@ if TYPE_CHECKING:
     from particles.operations.curation import CardKind, CurationCard, CurationQueueResult
     from particles.operations.deposit_suggest import DepositSuggestReport
     from particles.operations.digest import RenderedDigest
+    from particles.operations.loaded_status import LoadedStatus
     from particles.operations.projection import DocManifest
     from particles.operations.projection.memory_region import MemoryRegion
     from particles.operations.source_passage import SourcePassage
     from particles.store.event_store import OperatorEvent
-    from particles.store.session_exposure_store import SessionExposure
+    from particles.store.session_exposure_store import ServedResult, SessionExposure
+    from particles.store.told_store import ContextManifest
 
 
 class CodexTurnEvidence(TypedDict):
@@ -391,6 +396,11 @@ class Backend(Protocol):
         max_nodes: int | None = None,
         store: str = "default",
         observer_project: str | None = None,
+        view: GraphViewChoice = "subjects",
+        part: str | None = None,
+        part_kind: GraphPartKind | None = None,
+        members: GraphMembersChoice = "listed",
+        depth: int = 1,
     ) -> GraphData:
         """One scoped epistemic subgraph.
 
@@ -398,13 +408,28 @@ class Backend(Protocol):
         ``inconsistency_id`` / ``manifest``+``section`` — an
         unscoped render does not exist. Locally this runs
         ``operations.graph_view.build_graph_data`` in-process; remotely it is
-        ``GET /graph`` on the canonical engine.
+        ``GET /graph`` on the canonical engine. ``view``, ``part`` and
+        ``part_kind`` choose the overview of a one-hop subject scope or one
+        part of it. ``members`` is how many members an opened
+        part lists. ``depth`` is 2 for a part of a part.
         """
         ...
 
     async def lint(
-        self, *, fix: bool, semantic: bool, low_coverage_threshold: int
-    ) -> LintReport: ...
+        self,
+        *,
+        fix: bool,
+        semantic: bool,
+        low_coverage_threshold: int,
+        verify: bool = True,
+        on_verify_plan: Callable[[int, float | None], None] | None = None,
+    ) -> LintReport:
+        """Run lint. ``verify`` reads each contradiction flag a second time;
+        ``on_verify_plan`` is told the planned readings and
+        their estimate before they are sent, by an in-process backend only:
+        a remote engine reports them in ``contradiction_check`` afterwards.
+        """
+        ...
 
     async def review_list(self) -> list[Particle]: ...
 
@@ -426,11 +451,16 @@ class Backend(Protocol):
         kind: CardKind | None,
         semantic: bool,
         no_snapshot: bool,
+        dormant: bool = False,
+        session_bound: bool = False,
     ) -> CurationQueueResult:
         """The leverage-ranked curation queue with its staleness stamp.
 
         ``no_snapshot`` runs the finders for this call instead of serving the
-        stored collection. Over HTTP this is ``GET /curation``.
+        stored collection. ``dormant`` returns the dormant cards in place of
+        the awake ones. ``session_bound`` returns one card per
+        subjectless claim the collection left out of the subject cards.
+        Over HTTP this is ``GET /curation``.
         """
         ...
 
@@ -487,8 +517,10 @@ class Backend(Protocol):
 
         ``by_name`` is the read surfaces' lookup: the local backend
         resolves it with ``lookup_subject``, which refuses an ambiguous
-        reference with ``ValueError``. A remote engine resolves IDs only, and
-        ignores the flag (graceful degradation).
+        reference with ``ValueError``. The HTTP backend asks the engine's
+        ``GET /subjects/lookup``, which runs the same lookup and answers an
+        ambiguous reference with a 409 the backend raises as that
+        ``ValueError``.
         """
         ...
 
@@ -538,6 +570,14 @@ class Backend(Protocol):
         self, store: str, project: str | None = None, since: datetime | None = None
     ) -> str:
         """The digest's automatic-retirement section alone; empty when none."""
+        ...
+
+    async def loaded_statuses(self, store: str, ids: list[str]) -> list[LoadedStatus]:
+        """The status of each loaded trailer id that is not ACTIVE.
+
+        A read by id, never observer-filtered. Sparse: an ACTIVE id is left
+        out; an id the store no longer holds comes back with no status.
+        """
         ...
 
     async def digest_located(
@@ -789,6 +829,24 @@ class Backend(Protocol):
 
         The engine resolves short ``p-`` ids to full ids. On the HTTP backend the
         row lands in the engine's store named ``store``, like every hook write.
+        """
+        ...
+
+    async def record_context_manifest(self, store: str, manifest: ContextManifest) -> None:
+        """Append what one session was told by the files it loaded.
+
+        Paths and hashes only, never a file's text. On the HTTP backend the row
+        lands in the engine's store named ``store``, like every hook write.
+        """
+        ...
+
+    async def record_served_result(self, store: str, served: ServedResult) -> None:
+        """Append what one read handed to its reader.
+
+        The surface calls it after its own cut. On the HTTP backend the row
+        lands in the engine's store named ``store``; the engine stamps the
+        time, the writer and the ranking configuration, and keeps the question
+        only where its own config says so.
         """
         ...
 

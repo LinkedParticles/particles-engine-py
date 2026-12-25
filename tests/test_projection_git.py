@@ -18,19 +18,20 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from particles.api.cli._projection_git import (
-    _GIT_CONTEXT_VARS,
     _ordered_bullet_ids,
     build_commit_message,
     commit_projection,
     format_delta,
     new_run_id,
 )
+from tests._client_fixtures import _GIT_REDIRECT_VARS
 
 
 @pytest.fixture(autouse=True)
@@ -43,7 +44,7 @@ def _clean_git_env(monkeypatch: pytest.MonkeyPatch) -> None:
     test), so clear them for every test here — production runs from a
     SessionEnd hook where they are never set.
     """
-    for var in _GIT_CONTEXT_VARS:
+    for var in _GIT_REDIRECT_VARS:
         monkeypatch.delenv(var, raising=False)
 
 
@@ -70,7 +71,7 @@ def _git(repo: Path, *args: str) -> str:
     # Scrubbed here too, not only by the fixtures: ``_init_repo`` runs
     # ``git init``, which under an inherited GIT_DIR re-initialises the outer
     # repository as bare.
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_CONTEXT_VARS}
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_REDIRECT_VARS}
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         check=True,
@@ -303,20 +304,29 @@ def test_an_included_filter_driver_skips_the_commit(tmp_path: Path, conditional:
     assert not marker.exists()
 
 
-def test_a_global_filter_driver_is_the_operators_and_is_honoured(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("filtered", [True, False])
+def test_a_file_an_operators_global_filter_applies_to_skips_the_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filtered: bool
 ) -> None:
-    """A driver in the operator's own global config (``git lfs install``) does not skip."""
+    """A global filter may read the repository's config and start what it names (RE10)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    marker = tmp_path / "filter-ran"
+    (home / ".gitconfig").write_text(
+        f'[filter "operator"]\n\tclean = touch {marker} && cat\n', encoding="utf-8"
+    )
     repo = _init_repo(tmp_path / "memrepo")
-    global_cfg = tmp_path / "global.cfg"
-    global_cfg.write_text('[filter "operator"]\n\tclean = cat\n', encoding="utf-8")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
-    (repo / ".gitattributes").write_text("*.md filter=operator\n", encoding="utf-8")
+    pattern = "*.md" if filtered else "*.bin"
+    (repo / ".gitattributes").write_text(f"{pattern} filter=operator\n", encoding="utf-8")
     memory_dir = repo / "memory"
     memory_dir.mkdir()
     (memory_dir / "MEMORY.md").write_text(_BODY_V1, encoding="utf-8")
 
-    assert _commit(memory_dir, body=_BODY_V1, snapshot=None).startswith("committed ")
+    status = _commit(memory_dir, body=_BODY_V1, snapshot=None)
+    assert status == "skipped: filter-configured" if filtered else status.startswith("committed ")
+    assert not marker.exists()
 
 
 def test_a_repository_signing_program_skips_a_signed_commit(
@@ -390,3 +400,66 @@ def test_a_repository_gpg_setting_does_not_block_an_unsigned_commit(
     memory_dir.mkdir()
     (memory_dir / "MEMORY.md").write_text(_BODY_V1, encoding="utf-8")
     assert _commit(memory_dir, body=_BODY_V1, snapshot=None).startswith("committed ")
+
+
+# ---------------------------------------------------------------------------
+# What the commit records, now that it stages without ``git add``
+# ---------------------------------------------------------------------------
+
+
+def test_the_commit_records_what_git_add_would(tmp_path: Path) -> None:
+    """New, changed, deleted, ignored, executable, linked, oddly named and swapped files."""
+    repo = _init_repo(tmp_path / "repo")
+    memory = repo / "memory"
+    (memory / "deep").mkdir(parents=True)
+    (repo / ".gitignore").write_text("*.tmp\n")
+    for name in ("a.md", "gone.md", "swap", "deep/b.md"):
+        (memory / name).write_text(f"{name}\n")
+    assert _commit(memory, body="- a\n", snapshot=None).startswith("committed ")
+
+    (memory / "a.md").write_text("changed\n")
+    (memory / "gone.md").unlink()
+    (memory / "swap").unlink()
+    (memory / "swap").mkdir()
+    (memory / "swap" / "in.md").write_text("in\n")
+    (memory / "x.tmp").write_text("ignored\n")
+    (memory / 'quote" \u00e9.md').write_text("odd\n")
+    (memory / '"lead.md').write_text("odd\n")
+    (memory / "run.sh").write_text("#!/bin/sh\n")
+    (memory / "run.sh").chmod(0o755)
+    (memory / "link").symlink_to("a.md")
+    other = tmp_path / "other"
+    _git(tmp_path, "clone", "-q", str(repo), str(other))
+    _git(other, "config", "user.name", "x")
+    _git(other, "config", "user.email", "x@example.test")
+    shutil.copy(repo / ".gitignore", other / ".gitignore")
+    shutil.rmtree(other / "memory")
+    shutil.copytree(memory, other / "memory", symlinks=True)
+    _git(other, "add", "memory")
+
+    assert _commit(memory, body="- a\n", snapshot=None).startswith("committed ")
+    assert _git(repo, "rev-parse", "HEAD:memory") == _git(other, "write-tree", "--prefix=memory/")
+    assert _git(repo, "status", "--porcelain", "memory") == ""
+
+
+def test_a_deletion_is_recorded_in_a_sha256_repository(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    shutil.rmtree(repo / ".git")
+    _git(repo, "init", "-q", "--object-format=sha256")
+    _git(repo, "config", "user.name", "Test Operator")
+    _git(repo, "config", "user.email", "op@example.test")
+    for name in ("a.md", "gone.md"):
+        (repo / name).write_text(f"{name}\n")
+    assert _commit(repo, body="- a\n", snapshot=None).startswith("committed ")
+    (repo / "gone.md").unlink()
+    assert _commit(repo, body="- a\n", snapshot=None).startswith("committed ")
+    assert _git(repo, "ls-tree", "--name-only", "HEAD").split() == ["a.md"]
+
+
+def test_a_first_commit_and_a_waiting_merge(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    (repo / "MEMORY.md").write_text(_BODY_V1)
+    assert _commit(repo, body=_BODY_V1, snapshot=None).startswith("committed ")
+    (repo / ".git" / "MERGE_HEAD").write_text(_git(repo, "rev-parse", "HEAD"))
+    (repo / "MEMORY.md").write_text(_BODY_V2)
+    assert _commit(repo, body=_BODY_V2, snapshot=_BODY_V1) == "skipped: merge-in-progress"

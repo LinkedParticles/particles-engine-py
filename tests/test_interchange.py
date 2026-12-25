@@ -1131,7 +1131,9 @@ class TestReservedAsserterOnImport:
         assert [(c.id, c.role) for c in eris.contributors or []] == [
             (self._identities()[1], "author")
         ]
-        assert ceres.asserted_by == "operator"
+        # The import made both; an asserter that is not reserved is not counted.
+        assert ceres.asserted_by == IMPORT_ASSERTER
+        assert [(c.id, c.role) for c in ceres.contributors or []] == [("operator", "author")]
 
 
 class TestPackageRootSurface:

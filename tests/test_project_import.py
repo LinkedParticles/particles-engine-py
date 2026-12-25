@@ -294,7 +294,7 @@ class TestDepositFilePythonDetection:
 
 
 # ---------------------------------------------------------------------------
-# _iter_vault_markdown still honours the vault `_`/`.` skip after refactor
+# iter_vault_files still honours the vault `_`/`.` skip after refactor
 # ---------------------------------------------------------------------------
 
 
@@ -302,7 +302,7 @@ class TestVaultWalkerUnchanged:
     """The vault walker delegates to ``_iter_tree`` but keeps its `_`/`.` rule."""
 
     def test_vault_skips_underscore_and_dot_components(self, tmp_path: Path) -> None:
-        from particles.corpus.deposit import _iter_vault_markdown
+        from particles.corpus.deposit import iter_vault_files
 
         vault = tmp_path / "vault"
         vault.mkdir()
@@ -315,7 +315,7 @@ class TestVaultWalkerUnchanged:
         dotdir.mkdir()
         (dotdir / "settings.md").write_text("# settings\n")
 
-        found = _iter_vault_markdown(vault)
+        found = iter_vault_files(vault)
         assert [p.name for p in found] == ["keep.md"]
 
 

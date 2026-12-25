@@ -36,6 +36,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from particles.config import get_config
+from particles.core.open_enum import decode_known
 from particles.mcp.limits import admit
 from particles.mcp.observer import bound_project
 
@@ -128,7 +129,13 @@ async def particle_assert(
         replaced *this agent's own* earlier belief, whose id is
         ``superseded_particle_id``), ``INCONSISTENCY_RAISED``, or
         ``HELD_FOR_REVIEW``
-        (the claim re-states one already held for review).
+        (the claim re-states one already held for review), or
+        ``RETRACTION_CARRIED`` (the claim restates word for word one an
+        operator retracted, in a scope the retraction covers: nothing is
+        stored as a new belief, and ``asserted_particle_id`` names the
+        retracted claim). Restating a belief this agent already
+        holds adds the source to it and returns its id; restating another
+        principal's stores this agent's own copy and leaves theirs unchanged.
     """
     from particles.api.client import get_backend
 
@@ -267,7 +274,7 @@ def _parse_relation(relation_type: str) -> Any:
     from particles.core.schema import RelationType
 
     try:
-        rt = RelationType(relation_type)
+        rt = decode_known(RelationType, relation_type)
     except ValueError as exc:
         raise ValueError(f"Unknown relation_type {relation_type!r}.") from exc
     if rt != RelationType.CO_EVIDENTIAL:

@@ -37,7 +37,8 @@ from particles.core.schema import (
 )
 from particles.core.scoring.confidence import CalibrationSource
 from particles.core.status import Status
-from particles.extraction.general import _build_extract_prompt, _parse_extraction_response
+from particles.extraction.components import assemble_prompt
+from particles.extraction.general import _parse_extraction_response, extract_prompt_components
 from particles.extraction.polarity import (
     NON_ASSERTED_POLARITIES,
     POLARITY_ASSERTED,
@@ -85,8 +86,10 @@ class TestIsNonAsserted:
 
 class TestBuildExtractPrompt:
     def test_polarity_clause_present_when_enabled(self) -> None:
-        prompt = _build_extract_prompt(
-            scope_enabled=False, modality_enabled=False, polarity_enabled=True
+        prompt = assemble_prompt(
+            extract_prompt_components(
+                scope_enabled=False, modality_enabled=False, polarity_enabled=True
+            )
         )
         assert "polarity" in prompt
         assert "DECLINED" in prompt
@@ -100,8 +103,10 @@ class TestBuildExtractPrompt:
         )
 
     def test_polarity_clause_absent_when_disabled(self) -> None:
-        prompt = _build_extract_prompt(
-            scope_enabled=False, modality_enabled=False, polarity_enabled=False
+        prompt = assemble_prompt(
+            extract_prompt_components(
+                scope_enabled=False, modality_enabled=False, polarity_enabled=False
+            )
         )
         assert '"polarity"' not in prompt
         assert "SOURCE TEXT:" not in prompt

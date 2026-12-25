@@ -34,6 +34,7 @@ wrapper's 120-char excerpt remains the only record of claim B.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -43,6 +44,7 @@ from particles.config import get_config
 from particles.core.conflict_review import (
     CLOSED_RECORD,
     FurtherMembers,
+    ResolutionPlan,
     TrustJudgment,
     conflict_pair_ids,
     decide_resolution,
@@ -59,6 +61,7 @@ from particles.core.schema import (
     PolicyProvenance,
     ResolutionAction,
     ReviewParticle,
+    SchemaVersionMismatchError,
     SourceRef,
     SourceRefType,
     SourceTrustStatement,
@@ -67,7 +70,13 @@ from particles.core.schema import (
 from particles.core.scoring.confidence import CalibrationSource
 from particles.core.status import Status, StatusReason
 from particles.observability import traced
-from particles.operations._quarantine import apply_demotion, promote_unless_contradicted
+from particles.operations._quarantine import (
+    HeldSearch,
+    apply_demotion,
+    gather_held_search,
+    probe_held_search,
+    promote_unless_contradicted,
+)
 from particles.operations.cascade import run_trust_cascade
 from particles.store.event_store import EventRefKind, OperatorEventType, list_events, record_event
 from particles.store.particle_store import (
@@ -143,29 +152,29 @@ async def prior_reviews(session: AsyncSession, inconsistency: Particle) -> list[
     return sorted(out, key=lambda r: r.reviewed_at)
 
 
-@traced("review")
-async def resolve(
-    session: AsyncSession,
-    inconsistency_particle_id: str,
-    action: ResolutionAction,
-    reviewer_id: str,
-    domain: str = "general",
-    note: str | None = None,
-    actor: str = "review",
-) -> ReviewParticle:
-    """Apply a resolution action to an INCONSISTENCY particle.
+@dataclass(frozen=True)
+class _Gathered:
+    """What a resolution read before it decides: the record, its claims, the plan."""
 
-    Returns the REVIEW particle written as an audit record.
-    The demotion-only rule is enforced: PREFER resolutions set the lower-trust
-    particle to PROVENANCE_STALE rather than silently suppressing it.
+    a_id: str | None
+    b_id: str | None
+    b: Particle | None
+    extra_a_ids: list[str]
+    extra_b_ids: list[str]
+    plan: ResolutionPlan
+    members: list[str]
+    """The record and every claim it names: never reconciled against here."""
+
+
+async def _gather(
+    session: AsyncSession, inconsistency_particle_id: str, action: ResolutionAction
+) -> _Gathered:
+    """Read the record and its claims and decide the plan; writes nothing.
+
+    Raises:
+        ValueError: The record is missing or not open.
+        ResolutionRefused: The action cannot do what it says on this record.
     """
-    # refuse to resolve in a store with mismatched-schema
-    # particles. The resolution writes new ACTIVE / PROVENANCE_STALE rows
-    # whose interpretation depends on the surrounding store being current.
-    from particles.operations.version_guard import assert_store_schema_current
-
-    await assert_store_schema_current(session)
-
     inc = await get_particle(session, inconsistency_particle_id)
     if inc is None:
         raise ValueError(f"Particle {inconsistency_particle_id} not found")
@@ -175,8 +184,8 @@ async def resolve(
             " expected INCONSISTENCY"
         )
 
-    # Gather: the two claims the wrapper names. The first PARTICLE provenance
-    # ref is A and the second is B; either may dangle on a pre-ADR-0117 wrapper.
+    # The two claims the wrapper names. The first PARTICLE provenance ref is A
+    # and the second is B; either may dangle on a pre-ADR-0117 wrapper.
     particle_a_id, particle_b_id = conflict_pair_ids(inc)
     particle_a = await get_particle(session, particle_a_id) if particle_a_id else None
     particle_b = await get_particle(session, particle_b_id) if particle_b_id else None
@@ -199,8 +208,97 @@ async def resolve(
             f"Use {', '.join(others[:-1])} or {others[-1]}."
         )
 
-    # Decide (D2): every write below is chosen here, store-free.
+    # Decide (D2): every write the resolution makes is chosen here, store-free.
     plan = decide_resolution(action, inc, particle_a, particle_b, further)
+    members = [
+        inconsistency_particle_id,
+        *(pid for pid in (particle_a_id, particle_b_id) if pid),
+        *extra_a_ids,
+        *extra_b_ids,
+    ]
+    return _Gathered(
+        particle_a_id, particle_b_id, particle_b, extra_a_ids, extra_b_ids, plan, members
+    )
+
+
+def _to_promote(plan: ResolutionPlan) -> list[Particle]:
+    """The held claims ``plan`` would mint ACTIVE, in the order it mints them."""
+    out = [plan.promote] if plan.promote is not None else []
+    return out + [mark.particle for mark in plan.aleatory if mark.mint]
+
+
+async def probe_promotions(
+    session: AsyncSession, inconsistency_particle_id: str, action: ResolutionAction
+) -> dict[str, HeldSearch]:
+    """Before the writer lock, ask the probe about each claim a resolution would mint.
+
+    ``PREFER_B`` and ``BOTH_VALID`` return a held claim to the store only past
+    the claim §6.6 chooses nearest it, and the search alone does not say the
+    two disagree. This reads what :func:`resolve` will decide, gathers the
+    held search for every claim it would mint (with the record's members left
+    out, as ``resolve`` leaves them out) and asks the contradiction probe
+    about the claim each search chose (``_quarantine.probe_held_search``).
+    Pass the result to :func:`resolve` as ``probed``: a ``NO`` on the claim
+    the search under the lock finds lets the held claim return, and anything
+    else holds it, as before.
+
+    Writes nothing. Calls the model, so the caller runs it before it takes the
+    writer lock (``tests/test_writer_lock_guard.py``), and the read transaction
+    ends before the first call. Every other action, a record that
+    is not open, a refused action and a store :func:`resolve` refuses for its
+    schema give an empty result and ask nothing; :func:`resolve` reports those.
+
+    Returns:
+        The probed search for each claim to be minted, by its id.
+    """
+    from particles.operations.version_guard import assert_store_schema_current
+
+    try:
+        await assert_store_schema_current(session)
+        gathered = await _gather(session, inconsistency_particle_id, action)
+    except (ValueError, SchemaVersionMismatchError):
+        return {}
+    searches = [
+        (claim, await gather_held_search(session, claim, exclude=gathered.members))
+        for claim in _to_promote(gathered.plan)
+    ]
+    await session.commit()
+    return {claim.id: await probe_held_search(claim, search) for claim, search in searches}
+
+
+@traced("review")
+async def resolve(
+    session: AsyncSession,
+    inconsistency_particle_id: str,
+    action: ResolutionAction,
+    reviewer_id: str,
+    domain: str = "general",
+    note: str | None = None,
+    actor: str = "review",
+    probed: Mapping[str, HeldSearch] | None = None,
+) -> ReviewParticle:
+    """Apply a resolution action to an INCONSISTENCY particle.
+
+    Returns the REVIEW particle written as an audit record.
+    The demotion-only rule is enforced: PREFER resolutions set the lower-trust
+    particle to PROVENANCE_STALE rather than silently suppressing it.
+
+    ``probed`` is :func:`probe_promotions`' result, read before the caller
+    took the writer lock; without it a held claim the resolution would mint is
+    held again behind any claim the search under the lock finds.
+    """
+    # refuse to resolve in a store with mismatched-schema
+    # particles. The resolution writes new ACTIVE / PROVENANCE_STALE rows
+    # whose interpretation depends on the surrounding store being current.
+    from particles.operations.version_guard import assert_store_schema_current
+
+    await assert_store_schema_current(session)
+
+    gathered = await _gather(session, inconsistency_particle_id, action)
+    plan, members = gathered.plan, gathered.members
+    particle_a_id, particle_b_id = gathered.a_id, gathered.b_id
+    extra_a_ids, extra_b_ids = gathered.extra_a_ids, gathered.extra_b_ids
+    probed = probed or {}
 
     # Apply, in the order the plan documents.
     if plan.demote is not None:
@@ -213,22 +311,30 @@ async def resolve(
     # when §6.6 now pairs it with a claim committed while it was held
     # (security review 2026-10-31-3, AF1).
     held_behind_ids: list[str] = []
-    members = [
-        inconsistency_particle_id,
-        *(pid for pid in (particle_a_id, particle_b_id) if pid),
-        *extra_a_ids,
-        *extra_b_ids,
+    # The probe answers asked before the lock, on the record of the ruling that
+    # used them.
+    neighbour_probes: list[dict[str, object]] = [
+        {
+            "held": claim.id,
+            "id": search.nearest.id,
+            "contradicts": search.probe,
+            "decided_by": search.decided_by,
+        }
+        for claim in _to_promote(plan)
+        if (search := probed.get(claim.id)) is not None
+        and search.asked
+        and search.nearest is not None
     ]
     minted: Particle | None = None
     if plan.promote is not None:
         minted, held_behind = await promote_unless_contradicted(
-            session, plan.promote, exclude=members
+            session, plan.promote, exclude=members, search=probed.get(plan.promote.id)
         )
         if minted is not None:
             promoted_ids.append(minted.id)
         if held_behind is not None:
             held_behind_ids.append(held_behind.id)
-    elif action == ResolutionAction.PREFER_B and particle_b_id and particle_b is None:
+    elif action == ResolutionAction.PREFER_B and particle_b_id and gathered.b is None:
         log.warning(
             "PREFER_B: particle %s not in DB (pre-ADR-0117 wrapper); claim B is"
             " unrecoverable beyond the wrapper excerpt",
@@ -241,6 +347,7 @@ async def resolve(
                 mark.particle,
                 exclude=members,
                 uncertainty_nature=UncertaintyNature.ALEATORY,
+                search=probed.get(mark.particle.id),
             )
             if aleatory is not None:
                 promoted_ids.append(aleatory.id)
@@ -327,6 +434,7 @@ async def resolve(
             "promoted_particle_ids": promoted_ids,
             "held_behind_record_ids": held_behind_ids,
             "retracted_particle_ids": retracted_ids,
+            **({"neighbour_probes": neighbour_probes} if neighbour_probes else {}),
         },
     )
     await session.commit()

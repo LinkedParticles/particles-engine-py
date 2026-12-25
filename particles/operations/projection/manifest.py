@@ -27,6 +27,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
+import yaml
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from particles.core import bounded_yaml
@@ -263,6 +264,17 @@ class DocManifest(BaseModel):
         }
 
 
+class ManifestInvalid(ValueError):
+    """A manifest file that is not a valid manifest, described with none of its values.
+
+    ``problems`` holds one line per problem: where it is and what kind it is.
+    """
+
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
 def load_manifest(
     path: Path,
     *,
@@ -278,20 +290,41 @@ def load_manifest(
     it did not choose itself (``GET /graph``) confines the read to a manifest
     root and caps its size (security review 2026-10-24-2, P1).
 
-    Raises ``ValueError`` when the file is not a YAML mapping; Pydantic
-    ``ValidationError`` when a section is malformed (e.g. a derived section with
-    no binding); ``OSError`` (``LocalReadRefused`` among them) when the file is
-    missing or the read is refused. The YAML is read through the bounded loader,
-    so a few anchor and alias lines cannot stand for a large value and a refusal
-    raises ``yaml.YAMLError`` (security review 2026-10-27-1, G21, G64).
+    Raises :class:`ManifestInvalid` when the file is not YAML, not a mapping, or
+    has a malformed section (e.g. a derived section with no binding), and
+    ``OSError`` (``LocalReadRefused`` among them) when the file is missing or
+    the read is refused. The YAML is read through the bounded loader, so a few
+    anchor and alias lines cannot stand for a large value (security review
+    2026-10-27-1, G21, G64). The parser's and the validator's own errors quote
+    the file, so neither leaves this function, even as a cause: whatever a
+    caller logs or prints holds none of the file's values (RC23).
     """
     read = read_local_file(
         path, follow_symlinks=follow_symlinks, max_bytes=max_bytes, allowed=allowed
     )
-    raw = bounded_yaml.load(read.content.decode("utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"manifest {path} must be a YAML mapping, got {type(raw).__name__}")
-    return DocManifest.model_validate(raw)
+    try:
+        raw = bounded_yaml.load(read.content.decode("utf-8"))
+    except UnicodeDecodeError:
+        problems = ["not UTF-8 text"]
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        problems = [f"not valid YAML at line {mark.line + 1}" if mark else "not valid YAML"]
+    else:
+        if not isinstance(raw, dict):
+            raise ManifestInvalid([f"must be a YAML mapping, got {type(raw).__name__}"])
+        try:
+            return DocManifest.model_validate(raw)
+        except ValidationError as exc:
+            problems = _problems(exc)
+    raise ManifestInvalid(problems)
+
+
+def _problems(exc: ValidationError) -> list[str]:
+    """Each validation problem's location and type, never the input."""
+    return [
+        f"{'.'.join(str(part) for part in err['loc']) or '(top level)'}: {err['type']}"
+        for err in exc.errors(include_input=False, include_url=False)
+    ]
 
 
 def manifest_error_text(exc: Exception) -> str:
@@ -303,8 +336,5 @@ def manifest_error_text(exc: Exception) -> str:
     renders as itself.
     """
     if isinstance(exc, ValidationError):
-        return "; ".join(
-            f"{'.'.join(str(part) for part in err['loc']) or '(top level)'}: {err['type']}"
-            for err in exc.errors(include_input=False, include_url=False)
-        )
+        return "; ".join(_problems(exc))
     return str(exc)

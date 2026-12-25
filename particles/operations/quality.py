@@ -7,7 +7,8 @@
 Aggregate queries delegated to the store layer; no LLM calls, no
 mutations. Returns a QualityReport with particle calibration distribution,
 corpus snapshot status counts, subject coverage metrics, the store's
-recorded LLM spend, and the curation queue's precision over the default window.
+recorded LLM spend, the curation queue's precision over the default window, and
+the open curation cards by kind and reach.
 
 For full structural and semantic diagnostics use the Lint operation.
 """
@@ -18,12 +19,14 @@ import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from particles.core.schema import CalibrationBucket, QualityReport
+from particles.config import get_config
+from particles.core.schema import CalibrationBucket, CurationQueueCounts, QualityReport
 from particles.core.status import Status
 from particles.corpus.store import count_entries, count_snapshots_by_extraction_status
 from particles.ingest.refusal_hold import held_snapshots
 from particles.observability import traced
 from particles.operations.llm_spend import store_llm_spend
+from particles.store.curation_snapshot_store import latest_snapshot
 from particles.store.particle_store import (
     count_active_particles_by_calibration_source,
     count_active_particles_without_embedding,
@@ -84,10 +87,12 @@ async def get_quality_report(session: AsyncSession) -> QualityReport:
     held = await held_snapshots(session)
     # beliefs semantic query cannot reach, because they carry no vector.
     unembedded = await count_active_particles_without_embedding(session)
+    queue = await _queue_counts(session)
 
     return QualityReport(
         active_particles=active_particles,
         inconsistency_particles=inconsistency_particles,
+        particles_by_status=dict(sorted(status_counts.items())),
         active_without_embedding=unembedded,
         calibration=calibration,
         extractor_direct_fraction=extractor_direct_fraction,
@@ -103,4 +108,31 @@ async def get_quality_report(session: AsyncSession) -> QualityReport:
         structured_claims_by_structurizer=dict(coverage["by_structurizer"]),
         llm_spend=llm_spend,
         curation_precision=precision,
+        curation_queue=queue,
+    )
+
+
+async def _queue_counts(session: AsyncSession) -> CurationQueueCounts | None:
+    """The open cards of the newest stored collection, by kind and reach.
+
+    Read through the queue itself, so the live filters (suppression, the
+    on-request kinds, reach) are the ones ``particles curate`` applies. ``None``
+    when the store keeps no collection: the queue would then collect live,
+    which runs every finder and is far too slow for a report.
+    """
+    if not get_config().curation.snapshot_enabled or await latest_snapshot(session) is None:
+        return None
+    # defer: cycle — the curation package imports this module (see above).
+    from particles.operations.curation import build_curation_queue
+
+    result = await build_curation_queue(session, limit=1)
+    reach = result.reach
+    return CurationQueueCounts(
+        built_at=result.built_at,
+        reach_applied=reach.applied,
+        reach_window_days=reach.window_days,
+        awake=dict(reach.awake_by_kind),
+        dormant=dict(reach.dormant_by_kind),
+        on_request=dict(result.on_request),
+        session_bound=result.session_bound,
     )

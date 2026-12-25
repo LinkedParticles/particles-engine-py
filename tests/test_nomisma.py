@@ -356,7 +356,7 @@ class TestNomismaImporter:
         set_capped_responses(mock_client, return_value=mock_resp)
 
         with patch("particles.http.particles_client", return_value=mock_client):
-            body = await NomismaImporter().refetch("http://nomisma.org/id/al")
+            body = (await NomismaImporter().refetch("http://nomisma.org/id/al")).content
 
         assert body == content
         assert mock_client.stream.call_args.args[1] == "https://nomisma.org/id/al.jsonld"

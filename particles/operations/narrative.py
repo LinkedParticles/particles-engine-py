@@ -7,8 +7,8 @@
 A NARRATIVE particle is prose-level structural connective tissue: its
 ``content`` is a one-sentence label, and the narrative it names exists only
 as the subgraph induced by ``PART_OF`` / ``SEQUENCE_IN`` edges in the
-relation store. No "chain" object is persisted — these three read helpers
-*are* the narrative surface, reconstructing constituents and their order from
+relation store. No "chain" object is persisted — these read helpers *are*
+the narrative surface, reconstructing constituents and their order from
 the edges on demand.
 
 Both kinds are asymmetric: ``PART_OF`` runs constituent →
@@ -40,17 +40,6 @@ async def _fetch_particles(session: AsyncSession, ids: list[str]) -> list[Partic
         if particle is not None:
             particles.append(particle)
     return particles
-
-
-async def get_narrative_constituents(session: AsyncSession, narrative_id: str) -> list[Particle]:
-    """Return the particles that are ``PART_OF`` the narrative.
-
-    These are the narrative's members in no particular order (use
-    :func:`get_narrative_sequence` for the SEQUENCE_IN ordering). Ordered by
-    particle id for deterministic output.
-    """
-    constituent_ids = await get_incoming(session, narrative_id, RelationType.PART_OF)
-    return await _fetch_particles(session, constituent_ids)
 
 
 async def get_narrative_sequence(session: AsyncSession, narrative_id: str) -> list[Particle]:

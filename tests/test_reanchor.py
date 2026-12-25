@@ -63,6 +63,7 @@ from particles.core.scoring.confidence import CalibrationSource
 from particles.core.status import Status, StatusReason
 from particles.extraction.general import CandidateParticle, ExtractionResult
 from particles.ingest.pipeline import update_decided_by
+from tests._session_capture import harvested_after_start
 
 T0 = datetime(2026, 9, 1, tzinfo=UTC)
 
@@ -175,6 +176,7 @@ async def _session(
         # One project, as the harness stamps it.
         tags=["project:-Users-o-src-app"],
     )
+    await harvested_after_start(session, snapshot_id)
     await session.commit()
     await extract_snapshot(session, entry_id, snapshot_id, extractor=ex)
     await session.commit()
@@ -1009,6 +1011,7 @@ async def _note(
         # One project, as the harness stamps it.
         tags=["project:-Users-o-src-app"],
     )
+    await harvested_after_start(session, snapshot_id)
     await session.commit()
     await extract_snapshot(session, entry_id, snapshot_id, extractor=ex)
     await session.commit()

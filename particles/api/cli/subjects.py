@@ -6,8 +6,8 @@
 
 This is a single Typer command with manual action dispatch via a positional
 argument (list, search, show, alias, merge, confirm, unlink, split, delete,
-gc, set-class, fix-labels, find-duplicates, relink-gated, rebuild-aliases,
-fold-artifacts) — Typer sub-Typer
+gc, set-class, fill-classes, fix-labels, find-duplicates, relink-gated,
+rebuild-aliases, fold-artifacts) — Typer sub-Typer
 style would be more idiomatic but the current shape is preserved for
 backwards compatibility.
 """
@@ -27,9 +27,11 @@ from particles.db import session_scope
 
 if TYPE_CHECKING:
     from particles.api.client.base import Backend
+    from particles.core.subject_class import SubjectClassReading
     from particles.operations.artifact_fold import FoldReport
     from particles.operations.subject_provisional import BackfillReport, ProvisionalEntry
     from particles.operations.subject_relink import RelinkReport
+    from particles.operations.work_fold import WorkFoldReport
     from particles.store.subject_store import AliasIndexDrift
 
 # (b): subjects actions with no engine endpoint. They refuse in
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
 _SUBJECTS_LOCAL_ONLY = frozenset(
     {
         "set-class",
+        "fill-classes",
         "delete",
         "gc",
         "prune-empty",
@@ -49,6 +52,7 @@ _SUBJECTS_LOCAL_ONLY = frozenset(
         "relink-gated",
         "rebuild-aliases",
         "fold-artifacts",
+        "fold-work-ids",
         "provisional-backfill",
     }
 )
@@ -69,8 +73,8 @@ def subjects_cmd(
         "list",
         help=(
             "Action: list, search, show, alias, accept, confirm, unlink, merge, split, "
-            "delete, gc, set-class, fix-labels, find-duplicates, relink-gated, "
-            "rebuild-aliases, fold-artifacts, provisional-backfill"
+            "delete, gc, set-class, fill-classes, fix-labels, find-duplicates, relink-gated, "
+            "rebuild-aliases, fold-artifacts, fold-work-ids, provisional-backfill"
         ),
     ),
     rest: list[str] | None = typer.Argument(None, help="Arguments for the chosen action"),
@@ -78,6 +82,14 @@ def subjects_cmd(
         False, "--dry-run", help="Preview merge/split/gc without committing"
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="merge only: skip the confirmation prompt"),
+    refresh: bool = typer.Option(
+        False,
+        "--refresh",
+        help=(
+            "fill-classes only: refetch every linked item's class and every class label,"
+            " whatever its age, under the per-run cap"
+        ),
+    ),
     force: bool = typer.Option(
         False,
         "--force",
@@ -157,23 +169,49 @@ def subjects_cmd(
         None,
         "--namespace",
         help=(
-            "fold-artifacts only: the project key to fold. Defaults to the key of the"
-            " --repo checkout."
+            "fold-artifacts and fold-work-ids: the project key to fold. Defaults to the"
+            " key of the --repo checkout."
         ),
     ),
     repo: Path | None = typer.Option(
         None,
         "--repo",
         help=(
-            "fold-artifacts only: a git checkout of the project. Its file list decides"
-            " which bare names, partial paths and module names fold. Without it only"
-            " absolute paths fold."
+            "fold-artifacts and fold-work-ids: a git checkout of the project."
+            " fold-artifacts reads its file list (without it only absolute paths fold);"
+            " fold-work-ids reads its origin, tags and commits."
         ),
     ),
     undo: str | None = typer.Option(
         None,
         "--undo",
-        help="fold-artifacts only: reverse the fold that recorded this event id.",
+        help=(
+            "fold-artifacts and fold-work-ids: reverse the fold step that recorded this event id."
+        ),
+    ),
+    retire: bool = typer.Option(
+        False,
+        "--retire",
+        help=(
+            "fold-work-ids only: also list (and with --apply, delete) the commit, branch"
+            " and task-id Subjects. Each deletion is undoable from its event."
+        ),
+    ),
+    tags_file: Path | None = typer.Option(
+        None,
+        "--tags",
+        help=(
+            "fold-work-ids only: a file of the repository's tags, one per line"
+            " (`git tag -l`), when no --repo checkout is at hand."
+        ),
+    ),
+    commits_file: Path | None = typer.Option(
+        None,
+        "--commits",
+        help=(
+            "fold-work-ids only: a file of the repository's full commit ids, one per"
+            " line (`git rev-list --all`), when no --repo checkout is at hand."
+        ),
     ),
 ) -> None:
     """Manage subjects (canonical real-world entities).
@@ -192,6 +230,7 @@ def subjects_cmd(
         particles subjects delete SUBJECT_ID [--force]
         particles subjects gc [--dry-run]          (alias: prune-empty)
         particles subjects set-class SUBJECT_ID CLASS   (e.g. nmo:NumismaticObject)
+        particles subjects fill-classes [--refresh] [--dry-run]
         particles subjects split SOURCE_ID --particle PID [--particle PID ...] \\
             (--new-name "Applied Optoelectronics" | --new-external-id wikidata:Q30297735) \\
             [--dry-run]
@@ -199,6 +238,9 @@ def subjects_cmd(
         particles subjects rebuild-aliases [--check]
         particles subjects fold-artifacts [--repo DIR] [--namespace KEY] [--apply]
         particles subjects fold-artifacts --undo EVENT_ID
+        particles subjects fold-work-ids --namespace KEY [--repo DIR | --tags F --commits F]
+            [--retire] [--apply]
+        particles subjects fold-work-ids --undo EVENT_ID
     """
     args = rest or []
 
@@ -292,6 +334,8 @@ def subjects_cmd(
         for ref in subject.external_ids:
             line = f"{ref.namespace}:{ref.id}" + (f"  {ref.uri}" if ref.uri else "")
             terminal_echo(f"External:    {terminal_field(line)}")
+        for line in _class_lines(backend, subject):
+            terminal_echo(line)
         if (mark := getattr(subject, "provisional", None)) is not None:
             shared = f", shared by {terminal_field(mark.shared_by)}" if mark.shared_by else ""
             terminal_echo(f"Provisional: {terminal_field(mark.principal)}{shared}")
@@ -367,6 +411,17 @@ def subjects_cmd(
     elif action == "fold-artifacts":
         _fold_artifacts(namespace=namespace, repo=repo, apply=apply, undo=undo)
 
+    elif action == "fold-work-ids":
+        _fold_work_ids(
+            namespace=namespace,
+            repo=repo,
+            tags_file=tags_file,
+            commits_file=commits_file,
+            retire=retire,
+            apply=apply,
+            undo=undo,
+        )
+
     elif action == "find-duplicates":
         pairs = run(_find_duplicate_subjects())
         if pairs is None:
@@ -395,7 +450,7 @@ def subjects_cmd(
         if not args:
             terminal_echo("Usage: subjects delete SUBJECT_ID [--force]", err=True)
             raise typer.Exit(1)
-        subject = run(backend.subject_show(args[0]))
+        subject = _subject_by_id(backend, args[0])
         if subject is None:
             terminal_echo(f"Subject {args[0]!r} not found.", err=True)
             raise typer.Exit(1)
@@ -441,7 +496,7 @@ def subjects_cmd(
         if not new_class.strip():
             terminal_echo("CLASS must be a non-empty value (e.g. nmo:Material).", err=True)
             raise typer.Exit(1)
-        subject = run(backend.subject_show(subject_id))
+        subject = _subject_by_id(backend, subject_id)
         if subject is None:
             terminal_echo(f"Subject {subject_id!r} not found.", err=True)
             raise typer.Exit(1)
@@ -459,6 +514,12 @@ def subjects_cmd(
             )
             terminal_echo("  Re-export to apply the matching exporter template.")
 
+    elif action == "fill-classes":
+        # fetch the Wikidata class rows that are missing or past
+        # their refetch age, and the labels of class items, under the per-run
+        # cap; then print the class coverage (§8). --dry-run fetches nothing.
+        run(_fill_classes_command(refresh=refresh, dry_run=dry_run))
+
     elif action == "confirm":
         if len(args) < 2:
             terminal_echo("Usage: subjects confirm SUBJECT_ID NAMESPACE:ID", err=True)
@@ -468,7 +529,7 @@ def subjects_cmd(
             terminal_echo("NAMESPACE:ID must contain a colon (e.g. wikidata:Q47462183).", err=True)
             raise typer.Exit(1)
         namespace, ref_id = ref_label.split(":", 1)
-        subject = run(backend.subject_show(subject_id))
+        subject = _subject_by_id(backend, subject_id)
         if subject is None:
             terminal_echo(f"Subject {subject_id!r} not found.", err=True)
             raise typer.Exit(1)
@@ -494,7 +555,7 @@ def subjects_cmd(
             terminal_echo("NAMESPACE:ID must contain a colon (e.g. wikidata:Q37230).", err=True)
             raise typer.Exit(1)
         namespace, ref_id = ref_label.split(":", 1)
-        subject = run(backend.subject_show(subject_id))
+        subject = _subject_by_id(backend, subject_id)
         if subject is None:
             terminal_echo(f"Subject {subject_id!r} not found.", err=True)
             raise typer.Exit(1)
@@ -535,7 +596,7 @@ def subjects_cmd(
                 err=True,
             )
             raise typer.Exit(1)
-        source = run(backend.subject_show(source_id_arg))
+        source = _subject_by_id(backend, source_id_arg)
         if source is None:
             terminal_echo(f"Source subject {source_id_arg!r} not found.", err=True)
             raise typer.Exit(1)
@@ -603,6 +664,7 @@ def subjects_cmd(
         terminal_echo(
             f"Unknown action: {action}."
             " Use list, search, show, alias, accept, merge, split, delete, gc, set-class,"
+            " fill-classes,"
             " confirm, unlink, fix-labels, find-duplicates, relink-gated, rebuild-aliases,"
             " fold-artifacts, or provisional-backfill.",
             err=True,
@@ -706,6 +768,19 @@ async def _relink_gated(
         return build_report(plan, sample=sample, seed=seed, result=result)
 
 
+def _subject_by_id(backend: Backend, ref: str) -> Subject | None:
+    """The Subject an ID or ID prefix names, or ``None``.
+
+    A prefix several Subjects share is refused with the backend's message and
+    exit 1, on both transports, rather than escaping ``run()`` as a traceback.
+    """
+    try:
+        return run(backend.subject_show(ref))
+    except ValueError as exc:
+        terminal_echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+
+
 def _merge_subjects(
     backend: Backend, source_ids: list[str], target_id: str, *, dry_run: bool, yes: bool
 ) -> None:
@@ -730,7 +805,13 @@ def _merge_subjects(
         for ref in src.refs_carried:
             terminal_echo(f"    carries {ref} to the target")
         for ref in src.refs_withheld:
-            terminal_echo(f"    drops {ref}: it names another project")
+            # a ``work`` ref is withheld when the target is another change.
+            why = (
+                "the target is another change or release"
+                if str(ref).startswith("work:")
+                else "it names another project"
+            )
+            terminal_echo(f"    drops {ref}: {why}")
     if plan.aliases_added:
         terminal_echo(f"  Aliases to add: {', '.join(plan.aliases_added)}")
     terminal_echo(f"  Particle links to re-point: {plan.particles_relinked}")
@@ -794,21 +875,15 @@ def _checkout_files(repo: Path) -> tuple[str, list[str]]:
     import subprocess
 
     from particles.api.cli._claude_code import claude_project_slug, repository_root
-    from particles.url_safety import GIT_LOCAL_ARGS, local_git_env, pinned_subprocess_env
+    from particles.url_safety import GIT_LOCAL_ARGS, local_git_env
 
     root = repository_root(repo.expanduser().absolute())
-    # git, and any program it runs, is looked up only on the PATH entries no
-    # other user may write (the child's PATH is the one searched): a relative
-    # entry would find one the checkout ships (security review 2026-10-28-2,
-    # AA13).
-    env = local_git_env(os.environ)
-    env["PATH"] = pinned_subprocess_env({"PATH": os.environ.get("PATH", "")})["PATH"]
     try:
         done = subprocess.run(  # noqa: S603 — fixed argv, no shell
             ["git", *GIT_LOCAL_ARGS, "-C", str(repo), "ls-files", "-z"],  # noqa: S607
             capture_output=True,
             check=True,
-            env=env,
+            env=local_git_env(os.environ),
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         terminal_echo(f"Cannot list the files of {repo}: {exc}", err=True)
@@ -864,6 +939,171 @@ def _fold_artifacts(
             return report
 
     _print_fold_report(run(_fold()), applied=apply)
+
+
+def _git_lines(repo: Path, *args: str) -> list[str]:
+    """One git query's output lines, run as `_checkout_files` runs git."""
+    import os
+    import subprocess
+
+    from particles.url_safety import GIT_LOCAL_ARGS, local_git_env
+
+    done = subprocess.run(  # noqa: S603 — fixed argv, no shell
+        ["git", *GIT_LOCAL_ARGS, "-C", str(repo), *args],  # noqa: S607
+        capture_output=True,
+        check=False,
+        env=local_git_env(os.environ),
+    )
+    if done.returncode != 0:
+        return []
+    return [line for line in done.stdout.decode("utf-8", "replace").splitlines() if line]
+
+
+def _origin_slug(url: str) -> str | None:
+    """``Owner/repo`` from a GitHub remote URL (https or ssh), else ``None``."""
+    import re
+
+    m = re.search(r"github\.com[:/]([A-Za-z0-9][\w.-]*)/([A-Za-z0-9][\w.-]*?)(?:\.git)?/?$", url)
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def _checkout_work_refs(repo: Path) -> tuple[str, str | None, list[str], list[str]]:
+    """The checkout's project key, ``origin`` repository, tags and commit ids."""
+    from particles.api.cli._claude_code import claude_project_slug, repository_root
+
+    root = repository_root(repo.expanduser().absolute())
+    tags = _git_lines(repo, "tag", "-l")
+    commits = _git_lines(repo, "rev-list", "--all")
+    if not commits:
+        terminal_echo(f"Cannot list the commits of {repo}.", err=True)
+        raise typer.Exit(2)
+    origin = _git_lines(repo, "config", "--get", "remote.origin.url")
+    return claude_project_slug(root), _origin_slug(origin[0]) if origin else None, tags, commits
+
+
+def _read_lines(path: Path) -> list[str]:
+    try:
+        return [line.strip() for line in path.expanduser().read_text().splitlines() if line.strip()]
+    except OSError as exc:
+        terminal_echo(f"Cannot read {path}: {exc}", err=True)
+        raise typer.Exit(2) from exc
+
+
+def _fold_work_ids(
+    *,
+    namespace: str | None,
+    repo: Path | None,
+    tags_file: Path | None,
+    commits_file: Path | None,
+    retire: bool,
+    apply: bool,
+    undo: str | None,
+) -> None:
+    """Fold pull-request and release spellings; retire commits, branches, task ids."""
+    from particles.operations.work_fold import (
+        build_work_fold_report,
+        checkout_repository,
+        undo_step,
+    )
+
+    if undo is not None:
+
+        async def _undo() -> str:
+            async with session_scope(write=True) as session:
+                said = await undo_step(session, undo)
+                await session.commit()
+                return said
+
+        try:
+            said = run(_undo())
+        except ValueError as exc:
+            terminal_echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
+        terminal_echo(f"Undid {undo}: {said}.")
+        return
+
+    slug: str | None = None
+    tags: list[str] | None = _read_lines(tags_file) if tags_file is not None else None
+    commits: list[str] | None = _read_lines(commits_file) if commits_file is not None else None
+    if repo is not None:
+        repo_key, slug, repo_tags, repo_commits = _checkout_work_refs(repo)
+        if namespace is not None and namespace != repo_key:
+            terminal_echo(
+                f"--repo {repo} is project {repo_key}, not {namespace}; refusing to fold"
+                " one project against another's repository.",
+                err=True,
+            )
+            raise typer.Exit(1)
+        namespace = repo_key
+        tags = repo_tags if tags is None else tags
+        commits = repo_commits if commits is None else commits
+    if namespace is None:
+        terminal_echo("Provide --namespace KEY or --repo DIR.", err=True)
+        raise typer.Exit(1)
+    repository = checkout_repository(namespace, slug=slug, tags=tags, commits=commits)
+
+    async def _fold() -> WorkFoldReport:
+        async with session_scope(write=apply) as session:
+            report = await build_work_fold_report(
+                session, namespace, repository, retire=retire, apply=apply
+            )
+            if apply:
+                await session.commit()
+            return report
+
+    _print_work_fold_report(run(_fold()), applied=apply, retire=retire)
+
+
+def _print_work_fold_report(report: WorkFoldReport, *, applied: bool, retire: bool) -> None:
+    from collections import Counter
+
+    def _claims(subject_id: str) -> str:
+        span = report.spans.get(subject_id)
+        return f"{span.claims if span else 0} claims"
+
+    plan = report.plan
+    known = [
+        "tags" if report.has_tags else "no tags",
+        "commits" if report.has_commits else "no commits",
+    ]
+    terminal_echo(
+        f"Project {report.namespace_key}: repository {report.repository or '(none)'}"
+        f" ({', '.join(known)})."
+    )
+    for group in plan.groups:
+        terminal_echo(
+            f"  {group.placement.canonical_name}  <- {group.target_name}"
+            f" [{_claims(group.target_id)}]" + (" (gains the identity)" if group.anchor else "")
+        )
+        for sid, name in zip(group.source_ids, group.source_names, strict=True):
+            terminal_echo(f"      merges {name}  [{_claims(sid)}]")
+    terminal_echo(f"\n{len(plan.groups)} identit(ies), {plan.merges} merge(s).")
+    if retire:
+        by_kind = Counter(r.kind.value for r in plan.retirements)
+        terminal_echo(
+            f"{len(plan.retirements)} Subject(s) to retire: "
+            + (", ".join(f"{n} {k}" for k, n in sorted(by_kind.items())) or "none")
+            + f", carrying {sum(r.active_claims for r in plan.retirements)} active claim link(s)."
+        )
+        for retirement in plan.retirements:
+            terminal_echo(
+                f"  retire {retirement.kind.value:7s} {retirement.name}"
+                f"  [{retirement.active_claims} claims]"
+            )
+    if plan.refusals:
+        terminal_echo(f"{len(plan.refusals)} left as they are:")
+        for reason, n in Counter(r.reason.value for r in plan.refusals).most_common():
+            terminal_echo(f"  {n:5d}  {reason}")
+        for r in plan.refusals:
+            terminal_echo(f"  {r.kind.value:7s} {r.name}: {r.reason.value}")
+    if applied:
+        terminal_echo(
+            f"\nApplied {len(report.applied_events)} step(s). Undo one with"
+            " `particles subjects fold-work-ids --undo EVENT_ID` (a group's merges before"
+            " its identity)."
+        )
+    else:
+        terminal_echo("\nNothing written. Re-run with --apply to fold them.")
 
 
 def _print_fold_report(report: FoldReport, *, applied: bool) -> None:
@@ -1101,3 +1341,87 @@ async def _unlink_subject_ref(subject_id: str, namespace: str, ref_id: str) -> b
         if ok:
             await session.commit()
         return ok
+
+
+def _class_lines(backend: Backend, subject: Subject) -> list[str]:
+    """The ``Class:`` lines of ``subjects show``.
+
+    Against a local store the stored class and the Wikidata class are both
+    shown, with the link's confidence and the fetch date. A remote engine
+    sends the stored class only.
+    """
+    if backend.remote:
+        return (
+            [f"Class:       {terminal_field(subject.subject_class)}  (stored)"]
+            if (subject.subject_class)
+            else []
+        )
+    reading, label = run(_class_reading(subject))
+    lines: list[str] = []
+    if reading.stored:
+        lines.append(f"Class:       {terminal_field(reading.stored)}  (stored)")
+    if reading.wikidata:
+        named = f" {terminal_field(label)}" if label else ""
+        fetched = reading.fetched_at.date().isoformat() if reading.fetched_at else "?"
+        expired = ", past its refetch age" if reading.expired else ""
+        confidence = reading.link_confidence or 0.0
+        lines.append(
+            f"Class:       {terminal_field(reading.wikidata)}{named}  (Wikidata,"
+            f" link {confidence:.2f}, fetched {fetched}{expired})"
+        )
+    elif reading.wikidata_reason is not None and reading.wikidata_reason != "no_link":
+        lines.append(f"Class:       no Wikidata class ({reading.wikidata_reason.value})")
+    return lines
+
+
+async def _class_reading(subject: Subject) -> tuple[SubjectClassReading, str | None]:
+    from particles.operations.subject_classes import read_subject_classes
+    from particles.store.wikidata_cache import get_labels
+
+    async with session_scope() as session:
+        reading = (await read_subject_classes(session, [subject]))[subject.id]
+        label = None
+        if reading.wikidata:
+            key = reading.wikidata.removeprefix("wd:")
+            label = (await get_labels(session, [key])).get(key)
+    return reading, label
+
+
+async def _fill_classes_command(*, refresh: bool, dry_run: bool) -> None:
+    from particles.egress import EgressRefused
+    from particles.operations.subject_classes import (
+        class_coverage,
+        class_display_names,
+        fill_subject_classes,
+        render_class_fill_line,
+    )
+
+    async with session_scope() as session:
+        if not dry_run:
+            try:
+                fill = await fill_subject_classes(session, refresh=refresh)
+            except EgressRefused as exc:
+                terminal_echo(f"Wikidata is refused by network.egress: {exc}", err=True)
+                raise typer.Exit(1) from None
+            await session.commit()
+            terminal_echo(render_class_fill_line(fill))
+        coverage = await class_coverage(session)
+        shown = await class_display_names(session, list(coverage.by_class)[:10])
+    terminal_echo(
+        f"Wikidata-linked subjects with an ACTIVE claim: {coverage.linked};"
+        f" with a class: {coverage.effective_classed}"
+        f" ({coverage.stored_classed} stored, {coverage.wikidata_classed} from Wikidata)"
+    )
+    for reason, count in coverage.unclassed_by_reason.items():
+        terminal_echo(f"  no Wikidata class, {reason}: {count}")
+    if coverage.served_expired:
+        terminal_echo(f"  served past their refetch age: {coverage.served_expired}")
+    if coverage.internal or coverage.gone_links:
+        terminal_echo(
+            f"  signs of a wrong link: {coverage.internal} Wikimedia-internal classes,"
+            f" {coverage.gone_links} links to a gone item"
+        )
+    if coverage.by_class:
+        terminal_echo("  most common Wikidata classes:")
+    for value, count in list(coverage.by_class.items())[:10]:
+        terminal_echo(f"    {terminal_field(shown.get(value, value))}: {count}")

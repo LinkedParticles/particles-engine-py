@@ -107,6 +107,16 @@ export class Element {
   dispatch(type, event) {
     for (const fn of this.listeners[type] ?? []) fn(event);
   }
+  setAttribute(name, value) {
+    this.attrs[name] = String(value);
+  }
+  removeAttribute(name) {
+    delete this.attrs[name];
+  }
+  hasPointerCapture() {
+    return false;
+  }
+  setPointerCapture() {}
   querySelector(selector) {
     if (!selector.startsWith(".")) throw new Error(`unsupported selector ${selector}`);
     const cls = selector.slice(1);
@@ -118,12 +128,21 @@ export class Element {
     return null;
   }
   querySelectorAll(selector) {
-    if (!selector.startsWith(".")) throw new Error(`unsupported selector ${selector}`);
-    const cls = selector.slice(1);
+    // A class (`.name`) or a bare tag name (`button`).
+    let match;
+    if (selector.startsWith(".")) {
+      const cls = selector.slice(1);
+      match = (c) => c.classList.contains(cls);
+    } else if (/^[a-z]+$/.test(selector)) {
+      const tag = selector.toUpperCase();
+      match = (c) => c.tagName === tag;
+    } else {
+      throw new Error(`unsupported selector ${selector}`);
+    }
     const out = [];
     const walk = (el) => {
       for (const c of el.children) {
-        if (c.classList.contains(cls)) out.push(c);
+        if (match(c)) out.push(c);
         walk(c);
       }
     };

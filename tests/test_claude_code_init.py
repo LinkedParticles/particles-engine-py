@@ -1414,10 +1414,10 @@ class TestProjectRemoveStaysAtProjectScope:
         ],
         ids=["other-name", "other-scope", "other-program", "malformed-env"],
     )
-    def test_is_recorded_mcp_add_rejects(self, previous: list[str]) -> None:
-        from particles.api.cli.init import _is_recorded_mcp_add
+    def test_recorded_mcp_add_rejects(self, previous: list[str]) -> None:
+        from particles.api.cli.init import _recorded_mcp_add
 
-        assert not _is_recorded_mcp_add(previous, "particles")
+        assert _recorded_mcp_add(previous, "particles") is None
 
     def test_project_remove_does_not_write_through_a_symlinked_settings_file(
         self, runner: CliRunner, init_env: dict[str, Path], project: Path
@@ -1581,9 +1581,9 @@ class TestLinkedProjectFilesAndReplay:
     )  # fmt: skip
     def test_the_replay_accepts_only_a_direct_particles_server(self, argv: list[str]) -> None:
         """The audit's proof, widened: only a direct particles server, pinned absolute."""
-        from particles.api.cli.init import _is_recorded_mcp_add
+        from particles.api.cli.init import _recorded_mcp_add
 
-        assert not _is_recorded_mcp_add(argv, "particles")
+        assert _recorded_mcp_add(argv, "particles") is None
 
     @pytest.mark.parametrize(
         "tail",
@@ -1592,7 +1592,7 @@ class TestLinkedProjectFilesAndReplay:
     def test_the_replay_accepts_what_the_installer_records(
         self, tail: list[str], tmp_path: Path
     ) -> None:
-        from particles.api.cli.init import _is_recorded_mcp_add
+        from particles.api.cli.init import _recorded_mcp_add
 
         argv = [
             "mcp", "add", "--scope", "user",
@@ -1601,4 +1601,4 @@ class TestLinkedProjectFilesAndReplay:
             "-e", "PARTICLES_ENGINE_BASE_URL=",
             "particles", "--", _installed_particles(tmp_path), "mcp", "serve", *tail,
         ]  # fmt: skip
-        assert _is_recorded_mcp_add(argv, "particles")
+        assert _recorded_mcp_add(argv, "particles") is not None

@@ -112,7 +112,8 @@ def export_cmd(
         help=(
             "Obsidian/Logseq: export into a directory that holds Markdown files "
             "this export did not write, such as an existing vault, and overwrite "
-            "any such file whose path a note takes. Without it the first export "
+            "any such file whose path a note takes, along with any exported note "
+            "changed since the last export. Without it the first export "
             "into a populated directory is refused, and a later one skips those "
             "paths. Files the export did not write are never deleted."
         ),

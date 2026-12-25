@@ -37,6 +37,7 @@ from particles.operations.curation import (
     CurationCard,
     apply_gesture,
     build_curation_queue,
+    get_curation_card,
     load_rulings,
     rulings_path,
 )
@@ -104,8 +105,9 @@ def runs_dir(tmp_path: Path) -> Path:
 
 
 async def _demotion_card(session: AsyncSession) -> CurationCard:
-    cards = (await build_curation_queue(session, semantic=False)).cards
-    [card] = [c for c in cards if c.kind is CardKind.DEMOTION]
+    # The queue lists a retirement only when asked for by kind.
+    cards = (await build_curation_queue(session, semantic=False, kind=CardKind.DEMOTION)).cards
+    [card] = cards
     return card
 
 
@@ -166,7 +168,7 @@ class TestDemotionCard:
         retired, replacement = await _seed_demotion(db_session)
         card = await _demotion_card(db_session)
         assert card.particle_ids == [retired.id, replacement.id]
-        assert card.suggested_gestures == ["affirm", "dismiss", "snooze"]
+        assert card.suggested_gestures == ["affirm", "dismiss", "restore", "snooze"]
         assert "SUPERSEDED_BY_UPDATE" in card.diagnostic
 
     async def test_the_card_leaves_the_queue_once_the_replacement_is_gone(
@@ -177,8 +179,51 @@ class TestDemotionCard:
             db_session, replacement.id, Status.RETRACTED, StatusReason.EXPLICIT_RETRACTION
         )
         await db_session.flush()
-        cards = (await build_curation_queue(db_session, semantic=False)).cards
-        assert not [c for c in cards if c.kind is CardKind.DEMOTION]
+        result = await build_curation_queue(db_session, semantic=False, kind=CardKind.DEMOTION)
+        assert result.cards == []
+
+    async def test_the_default_queue_leaves_the_card_out_and_counts_it(
+        self, db_session: AsyncSession
+    ) -> None:
+        # The retirement is already made: the card asks for a label, not a
+        # decision, so it is not offered beside the cards that need one.
+        await _seed_demotion(db_session)
+        result = await build_curation_queue(db_session, semantic=False)
+        assert not [c for c in result.cards if c.kind is CardKind.DEMOTION]
+        assert result.on_request == {"demotion": 1}
+        assert result.open_count == len(result.cards)
+
+    async def test_asking_for_the_kind_lists_the_card(self, db_session: AsyncSession) -> None:
+        retired, replacement = await _seed_demotion(db_session)
+        result = await build_curation_queue(db_session, semantic=False, kind=CardKind.DEMOTION)
+        [card] = result.cards
+        assert card.particle_ids == [retired.id, replacement.id]
+        assert result.open_count == 1
+        # Nothing is left out of a queue asked for by kind.
+        assert result.on_request == {}
+
+    async def test_another_kind_reports_nothing_left_out(self, db_session: AsyncSession) -> None:
+        await _seed_demotion(db_session)
+        result = await build_curation_queue(db_session, semantic=False, kind=CardKind.STALE)
+        assert result.cards == []
+        assert result.on_request == {}
+
+    async def test_a_ruled_card_is_no_longer_counted(
+        self, db_session: AsyncSession, runs_dir: Path
+    ) -> None:
+        await _seed_demotion(db_session)
+        card = await _demotion_card(db_session)
+        await apply_gesture(db_session, card, "affirm", actor="tester")
+        result = await build_curation_queue(db_session, semantic=False)
+        assert result.on_request == {}
+
+    async def test_the_card_still_opens_by_key(self, db_session: AsyncSession) -> None:
+        # Leaving a kind out of the queue is not hiding it: a link to the card,
+        # and `curate --card KEY`, read it as before.
+        await _seed_demotion(db_session)
+        card = await _demotion_card(db_session)
+        opened = await get_curation_card(db_session, card.key)
+        assert opened is not None and opened.key == card.key
 
     def test_the_help_discloses_the_fixture_only_while_recording_is_on(self) -> None:
         card = CurationCard(kind=CardKind.DEMOTION, particle_ids=["a", "b"], diagnostic="")

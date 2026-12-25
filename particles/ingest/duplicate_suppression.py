@@ -47,15 +47,21 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.core.duplicate_key import content_hash, duplicate_key
+from particles.core.observer_scope import BeliefScope
+from particles.core.open_enum import is_unrecognised
 from particles.core.schema import Particle, is_truth_apt
 from particles.core.stance import holder_from_properties
 from particles.core.status import Status, StatusReason
+from particles.core.told import is_told
 from particles.extraction.polarity import is_non_asserted
 from particles.extraction.scope import is_excluded_document_meta
+from particles.store.observer_scope_join import load_scopes
 from particles.store.particle_store import (
     get_active_particles_by_content_hashes,
     get_particles_by_content_hashes_and_state,
@@ -67,6 +73,10 @@ log = logging.getLogger(__name__)
 # The identity tuple two claims must share: normalized content, subject-id set,
 # stance holder.
 DuplicateKey = tuple[str, frozenset[str], str | None]
+
+# A retirement stamp older than any real one, for a row stored before the
+# column existed.
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def is_suppression_eligible(particle: Particle) -> bool:
@@ -119,6 +129,7 @@ class DuplicateIndex:
         exclude_ids: frozenset[str] = frozenset(),
     ) -> None:
         self._by_key: dict[DuplicateKey, Particle] = {}
+        self._told_by_key: dict[DuplicateKey, Particle] = {}
         self._exclude_ids = exclude_ids
         for particle in existing:
             self.add(particle)
@@ -127,6 +138,12 @@ class DuplicateIndex:
         """Register a written / existing ACTIVE particle as a suppression target."""
         if particle.id in self._exclude_ids or not is_suppression_eligible(particle):
             return
+        if is_told(particle.properties):
+            # A told claim is never a suppression target: an
+            # observed restatement folded into it would be keyed by its teller.
+            # It is kept apart, so that restatement is linked to it instead.
+            self._told_by_key.setdefault(particle_key(particle), particle)
+            return
         self._by_key.setdefault(particle_key(particle), particle)
 
     def find(self, particle: Particle) -> Particle | None:
@@ -134,6 +151,16 @@ class DuplicateIndex:
         if not is_suppression_eligible(particle):
             return None
         return self._by_key.get(particle_key(particle))
+
+    def find_told(self, particle: Particle) -> Particle | None:
+        """The earliest told claim holding this exact claim, when no observed one does.
+
+        An observed candidate whose only twin is told is minted, not folded,
+        and linked to that twin.
+        """
+        if not is_suppression_eligible(particle) or is_told(particle.properties):
+            return None
+        return self._told_by_key.get(particle_key(particle))
 
 
 async def build_duplicate_index(
@@ -209,9 +236,21 @@ async def _status_came_with_a_bundle(session: AsyncSession, particle: Particle) 
     )
 
 
+#: The statuses a judgment retirement leaves a claim in. A retired claim in one
+#: of them whose reason this SDK does not know is read as a judgment, because
+#: reading it as none would let a value a person rejected under a newer reason
+#: come back believed.
+JUDGMENT_STATUSES: tuple[Status, ...] = tuple(dict.fromkeys(s for s, _ in JUDGMENT_RETIREMENTS))
+
+
 def is_judgment_retired(particle: Particle) -> bool:
-    """True when the particle left ACTIVE by a judgment about its value."""
-    return (particle.status, particle.status_reason) in JUDGMENT_RETIREMENTS
+    """True when the particle left ACTIVE by a judgment about its value.
+
+    An unknown reason on a judgment status counts as one.
+    """
+    if (particle.status, particle.status_reason) in JUDGMENT_RETIREMENTS:
+        return True
+    return particle.status in JUDGMENT_STATUSES and is_unrecognised(particle.status_reason)
 
 
 def is_pending_hold(particle: Particle) -> bool:
@@ -245,9 +284,126 @@ async def build_retired_value_index(
     """
     hashes = [content_hash(c) for c in contents]
     pending = await get_particles_by_content_hashes_and_state(session, hashes, PENDING_HOLD)
-    retired = await get_particles_by_content_hashes_and_state(session, hashes, JUDGMENT_RETIREMENTS)
+    retired = await get_particles_by_content_hashes_and_state(
+        session, hashes, JUDGMENT_RETIREMENTS, unrecognised_reason_statuses=JUDGMENT_STATUSES
+    )
     rows = [p for p in [*pending, *retired] if not await _status_came_with_a_bundle(session, p)]
     return DuplicateIndex(rows, exclude_ids=exclude_ids)
+
+
+#: The one retirement that carries to a verbatim copy: the
+#: operator, or the asserting principal, withdrew the claim. A supersession and
+#: a conflict resolution name a replacement or a winner, so a restatement of
+#: theirs keeps the hold and its review.
+CARRYING_RETIREMENT: tuple[tuple[Status, StatusReason], ...] = (
+    (Status.RETRACTED, StatusReason.EXPLICIT_RETRACTION),
+)
+
+#: The key: normalized content and stance holder, no subjects.
+RetractionKey = tuple[str, str | None]
+
+
+def retraction_key(particle: Particle) -> RetractionKey:
+    """The text-and-holder key an explicit retraction carries under.
+
+    The subject-id set is left out on purpose: the retraction judged the
+    text, and the subjects are a regenerable reading of it that varies
+    between extractions. The holder is kept: a claim a document or a person is
+    said to hold is a report of the claim, not the claim.
+    """
+    holder = holder_from_properties(particle.properties)
+    norm, _, _ = duplicate_key(particle.content, (), holder)
+    return norm, holder
+
+
+@dataclass(frozen=True)
+class Retraction:
+    """An explicitly retracted claim a candidate restates, with its ever-scope."""
+
+    particle: Particle
+    scope: BeliefScope
+    """The retracted claim's scope over every snapshot its sources ever
+    attested."""
+
+
+class RetractionIndex:
+    """Explicitly retracted claims by text and holder, for one write pass.
+
+    Where several retracted claims share a key, the one retracted most
+    recently is kept (§4). Nothing is added during the pass: a carried
+    candidate mints nothing, and a claim retracted mid-pass is not a
+    retraction the pass was asked to honour.
+    """
+
+    def __init__(
+        self, retractions: Iterable[Retraction] = (), holds: Iterable[Particle] = ()
+    ) -> None:
+        self._by_key: dict[RetractionKey, Retraction] = {
+            retraction_key(r.particle): r for r in retractions
+        }
+        self._holds: dict[RetractionKey, Particle] = {}
+        for hold in holds:
+            self._holds.setdefault(retraction_key(hold), hold)
+
+    def find(self, particle: Particle) -> Retraction | None:
+        """The explicit retraction ``particle`` restates word for word, if any."""
+        if not is_suppression_eligible(particle):
+            return None
+        return self._by_key.get(retraction_key(particle))
+
+    def open_hold(self, particle: Particle) -> Particle | None:
+        """An open hold of ``particle``'s text and holder, whatever its subjects.
+
+        A copy the retraction does not cover is held under the text-and-holder
+        key (§3), so a later copy whose subjects were read otherwise must land
+        on that hold too, not open a second review of the same text (§4).
+        """
+        if not is_suppression_eligible(particle):
+            return None
+        return self._holds.get(retraction_key(particle))
+
+
+async def build_retraction_index(session: AsyncSession, contents: Sequence[str]) -> RetractionIndex:
+    """Load the explicit retractions some candidate restates, in one indexed probe.
+
+    The probe is the retired-value one over
+    :data:`CARRYING_RETIREMENT`, keyed on the content hash, which the subject
+    set does not enter. A row whose status came with an interchange bundle is
+    left out, as the retired-value index leaves it out: no one here retracted
+    it. Each kept claim's ever-scope is read in one batch.
+    """
+    hashes = [content_hash(c) for c in contents]
+    rows = await get_particles_by_content_hashes_and_state(session, hashes, CARRYING_RETIREMENT)
+    latest: dict[RetractionKey, tuple[datetime, Particle]] = {}
+    for row in rows:
+        if not is_suppression_eligible(row) or await _status_came_with_a_bundle(session, row):
+            continue
+        when = await get_retired_at(session, row.id) or _EPOCH
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        key = retraction_key(row)
+        if key not in latest or (when, row.id) > (latest[key][0], latest[key][1].id):
+            latest[key] = (when, row)
+    kept = [p for _, p in latest.values()]
+    if not kept:
+        return RetractionIndex()
+    scopes = await load_scopes(session, kept, current_only=False)
+    pending = await get_particles_by_content_hashes_and_state(session, hashes, PENDING_HOLD)
+    holds = [
+        p
+        for p in pending
+        if is_suppression_eligible(p) and not await _status_came_with_a_bundle(session, p)
+    ]
+    return RetractionIndex((Retraction(p, scopes[p.id]) for p in kept), holds)
+
+
+def retraction_carried_note(count: int) -> str:
+    """The disclosure line for the candidates a retraction carried to."""
+    return (
+        f"RETRACTION_CARRIED: {count} candidate(s) restated word for word an explicitly "
+        f"retracted claim, in a scope the retraction covers; each source was "
+        f"recorded on the retracted claim and no particle was minted"
+    )
 
 
 def retired_value_note(quarantined: int, absorbed: int) -> str:

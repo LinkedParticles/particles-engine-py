@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Collapse superseded, unextracted snapshots of ``MUTABLE`` entries.
+"""Collapse superseded, unextracted snapshots.
 
 Extraction is deferred by default, so a file edited in N sessions between two
 extraction passes holds N pending snapshots, and every bulk path used to
@@ -28,10 +28,15 @@ blob by definition, so the blob-on-disk rule does not apply to it. Nothing
 here ever collapses a ``COMPLETE`` snapshot: retiring what a completed
 generation stated is what processing the absence does, through the cascade.
 
-Only ``MUTABLE`` entries are touched. ``APPEND_ONLY`` content is additive, so
-extracting an older snapshot is never wrong there, only redundant; ``STABLE``
-entries hold versions the operator deposited on purpose; ``EPHEMERAL`` entries
-have no blob.
+``APPEND_ONLY`` content is additive, so extracting an older snapshot is never
+wrong there, only redundant, and a pending one is never collapsed. One
+append-only case is: a ``FAILED`` RESPONSE snapshot whose blob is
+gone and which holds no read (no whole-read marker, no partial read) collapses
+into the entry's newest later ``COMPLETE``, uncollapsed RESPONSE whose blob is
+on disk. ``FAILED`` means the blob is missing, so no retry can read
+it, and under the append-only promise the later read already holds its text.
+An ``ABSENT`` record never supersedes there. ``STABLE`` entries hold versions
+the operator deposited on purpose; ``EPHEMERAL`` entries have no blob.
 
 The four bulk paths call :func:`collapse_superseded_pending` before they list
 what to extract, and pass ``skip_if_superseded=True`` to the pipeline so a
@@ -78,6 +83,9 @@ class CollapseReport:
 
     #: ``(entry_id, snapshot_id, superseded_by)`` for each snapshot collapsed.
     collapsed: list[tuple[str, str, str]] = field(default_factory=list)
+    #: The collapsed snapshots of ``APPEND_ONLY`` entries, a subset
+    #: of ``collapsed`` by snapshot id.
+    unreadable: set[str] = field(default_factory=set)
 
     @property
     def snapshots(self) -> int:
@@ -88,14 +96,33 @@ class CollapseReport:
         return len({entry_id for entry_id, _, _ in self.collapsed})
 
     def summary(self) -> str | None:
-        """The one-line disclosure, or None when nothing was collapsed."""
+        """The disclosure, or None when nothing was collapsed.
+
+        One sentence per class: the ``MUTABLE`` generations a newer one
+        replaces, and the ``APPEND_ONLY`` snapshots whose blob is
+        gone, counted apart.
+        """
         if not self.collapsed:
             return None
-        noun = "entry" if self.entries == 1 else "entries"
-        return (
-            f"Skipped {self.snapshots} superseded snapshot(s) across {self.entries} "
-            f"MUTABLE {noun}: a newer snapshot of the same source replaces them."
-        )
+        parts: list[str] = []
+        mutable = [row for row in self.collapsed if row[1] not in self.unreadable]
+        if mutable:
+            count = len({entry_id for entry_id, _, _ in mutable})
+            noun = "entry" if count == 1 else "entries"
+            parts.append(
+                f"Skipped {len(mutable)} superseded snapshot(s) across {count} "
+                f"MUTABLE {noun}: a newer snapshot of the same source replaces them."
+            )
+        unreadable = [row for row in self.collapsed if row[1] in self.unreadable]
+        if unreadable:
+            count = len({entry_id for entry_id, _, _ in unreadable})
+            noun = "entry" if count == 1 else "entries"
+            parts.append(
+                f"Collapsed {len(unreadable)} failed snapshot(s) across {count} "
+                f"APPEND_ONLY {noun}: their stored text is gone, and a later read of "
+                "the same source holds it."
+            )
+        return " ".join(parts)
 
 
 def plan_collapse(
@@ -108,8 +135,11 @@ def plan_collapse(
     superseding snapshot is the entry's **newest** eligible generation whose
     blob is present, so every collapsed row names the snapshot that will
     actually be extracted rather than an intermediate one that is itself about
-    to be collapsed.
+    to be collapsed. An ``APPEND_ONLY`` entry's generations go to
+    :func:`plan_unreadable_collapse` instead.
     """
+    if generations and generations[0].append_only:
+        return plan_unreadable_collapse(generations, present_blobs)
     superseder: GenerationRow | None = None
     for row in reversed(generations):
         # An ABSENT record has no blob, so it is exempt from the presence rule.
@@ -131,13 +161,59 @@ def _is_eligible_superseder(row: GenerationRow) -> bool:
     return row.extraction_status in _CAN_SUPERSEDE and not row.collapsed
 
 
+def plan_unreadable_collapse(
+    generations: list[GenerationRow], present_blobs: AbstractSet[str]
+) -> list[tuple[str, str]]:
+    """``(snapshot_id, superseded_by)`` for one ``APPEND_ONLY`` entry.
+
+    A snapshot *S* collapses when it is ``FAILED``, not collapsed, holds no
+    read, and its blob is not in ``present_blobs``, and a later RESPONSE *T*
+    is ``COMPLETE``, not collapsed, and has its blob present. Every such *S*
+    names the newest such *T*. Pure, like :func:`plan_collapse`.
+    """
+    superseder: GenerationRow | None = None
+    for row in reversed(generations):
+        if _is_read_superseder(row) and row.content_hash in present_blobs:
+            superseder = row
+            break
+    if superseder is None:
+        return []
+    cut = generations.index(superseder)
+    return [
+        (row.snapshot_id, superseder.snapshot_id)
+        for row in generations[:cut]
+        if _is_unreadable(row) and row.content_hash not in present_blobs
+    ]
+
+
+def _is_read_superseder(row: GenerationRow) -> bool:
+    """Whether an append-only ``row`` is a read that may hold older text, blob aside."""
+    return row.extraction_status is ExtractionStatus.COMPLETE and not (row.collapsed or row.absent)
+
+
+def _is_unreadable(row: GenerationRow) -> bool:
+    """Whether an append-only ``row`` may be collapsed, blob presence aside."""
+    return row.extraction_status is ExtractionStatus.FAILED and not (
+        row.collapsed or row.absent or row.holds_read
+    )
+
+
+def _needs_stat(row: GenerationRow) -> bool:
+    """Whether the decision reads ``row``'s blob presence, so the gather stats it."""
+    if row.absent:
+        return False
+    if row.append_only:
+        return _is_read_superseder(row) or _is_unreadable(row)
+    return _is_eligible_superseder(row)
+
+
 async def collapse_superseded_pending(
     session: AsyncSession,
     *,
     entry_ids: Collection[str] | None = None,
     dry_run: bool = False,
 ) -> CollapseReport:
-    """Mark every superseded, unextracted snapshot of a ``MUTABLE`` entry collapsed.
+    """Mark every superseded, unextracted snapshot collapsed.
 
     A no-op returning an empty report when
     ``extraction.collapse_superseded_pending`` is off or nothing qualifies.
@@ -157,32 +233,47 @@ async def collapse_superseded_pending(
         return report
 
     grouped = await list_generations_with_unextracted_snapshots(session, entry_ids=entry_ids)
-    # Gather: stat only the rows that could supersede, as the decision needs.
+    # Gather: stat only the rows whose blob the decision reads.
     present_blobs = {
         row.content_hash
         for generations in grouped.values()
         for row in generations
-        if _is_eligible_superseder(row) and not row.absent and blob_path(row.content_hash).exists()
+        if _needs_stat(row) and blob_path(row.content_hash).exists()
     }
     planned = [
         (entry_id, snapshot_id, superseded_by)
         for entry_id, generations in grouped.items()
         for snapshot_id, superseded_by in plan_collapse(generations, present_blobs)
     ]
+    append_only = {entry_id for entry_id, gens in grouped.items() if gens and gens[0].append_only}
     if not planned:
         return report
     if dry_run:
         report.collapsed.extend(planned)
+        report.unreadable.update(sid for eid, sid, _ in planned if eid in append_only)
         return report
 
     async with db.write_lock(store_of(session)):
         for entry_id, snapshot_id, superseded_by in planned:
             if await mark_snapshot_superseded(session, snapshot_id, superseded_by=superseded_by):
                 report.collapsed.append((entry_id, snapshot_id, superseded_by))
+                if entry_id in append_only:
+                    report.unreadable.add(snapshot_id)
         await session.commit()
 
     per_entry: dict[str, int] = {}
-    for entry_id, _, _ in report.collapsed:
+    for entry_id, snapshot_id, superseded_by in report.collapsed:
+        if snapshot_id in report.unreadable:
+            # Named one by one: the record of which snapshots lost their
+            # FAILED status.
+            log.info(
+                "Entry %s: collapsed failed snapshot %s into %s (APPEND_ONLY; its blob "
+                "is gone, a later read of the same source holds its text)",
+                entry_id[:8],
+                snapshot_id,
+                superseded_by,
+            )
+            continue
         per_entry[entry_id] = per_entry.get(entry_id, 0) + 1
     for entry_id, count in per_entry.items():
         log.info(

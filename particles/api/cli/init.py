@@ -78,7 +78,7 @@ from particles.config import (
     user_config_path,
 )
 from particles.corpus.fetch import store_file_judgement
-from particles.url_safety import trusted_path, trusted_which, url_without_userinfo
+from particles.url_safety import HIDDEN_VALUE, shown_url, trusted_path, trusted_which
 
 log = logging.getLogger(__name__)
 
@@ -728,7 +728,7 @@ def _note_inherited_engine_url(result: dict[str, Any], config_path: Path) -> Non
     if not inherited:
         return
     message = (
-        f"PARTICLES_ENGINE_BASE_URL={_shown_url(inherited)} is set in this install's "
+        f"PARTICLES_ENGINE_BASE_URL={shown_url(inherited)} is set in this install's "
         "environment, but the hooks and the MCP server do not use it: they use "
         f"engine.base_url from {config_path}. To make the hooks thin clients of that "
         "engine, set engine.base_url there and re-run `particles init claude-code`."
@@ -801,13 +801,13 @@ def _note_store_origin(result: dict[str, Any], hook_env: dict[str, str], config_
     if pinned is None:
         return
     db_file = sqlite_file_path(pinned)
-    shown = db_file or _shown_url(pinned)
+    shown = db_file or shown_url(pinned)
     inherited = environment_database_url()
     configured = pinned_default_dsn({"PARTICLES_CONFIG": hook_env["PARTICLES_CONFIG"]})
     message: str | None = None
     if inherited and absolutize_sqlite_dsn(inherited) != absolutize_sqlite_dsn(configured):
         message = (
-            f"DATABASE_URL={_shown_url(inherited)} is set in this install's "
+            f"DATABASE_URL={shown_url(inherited)} is set in this install's "
             f"environment, so the hooks and the MCP server are pinned to the default store "
             f"{shown}, not the one {config_path} names. If that variable was not meant for "
             "Particles, unset it and re-run `particles init claude-code`."
@@ -856,8 +856,9 @@ def _warn_if_store_dsn_cwd_relative(handle: str, hook_env: dict[str, str]) -> No
     if absolutize_sqlite_dsn(dsn) != dsn:
         typer.echo(
             f"Warning: store '{handle}' has a working-directory-relative database path "
-            f"({dsn}). Claude Code runs the hooks from each session's directory, so they "
-            f"refuse this store and do nothing. Set an absolute path in storage.stores.{handle}.",
+            f"({shown_url(dsn)}). Claude Code runs the hooks from each session's directory, so "
+            "they refuse this store and do nothing. Set an absolute path in "
+            f"storage.stores.{handle}.",
             err=True,
         )
         return
@@ -1223,8 +1224,8 @@ def _install_thin(
         "store": handle,
         "settings_path": str(settings_path),
         "engine": {
-            "base_url": _shown_url(url),
-            "previous_base_url": _shown_url(old_url) if old_url and old_url != url else None,
+            "base_url": shown_url(url),
+            "previous_base_url": shown_url(old_url) if old_url and old_url != url else None,
             "local_store": None,
         },
         "token_files": {client: plan.shown() for client, plan in plans.items()},
@@ -1247,7 +1248,7 @@ def _install_thin(
     _note_config_origin(result, config_path, explicit_config=explicit_config)
 
     if dry_run:
-        _say(f"--dry-run: thin client of {_shown_url(url)}, store '{handle}' on the engine.")
+        _say(f"--dry-run: thin client of {shown_url(url)}, store '{handle}' on the engine.")
         _say("  No local store, no blob directory, no DATABASE_URL.")
         if new_config_text is not None:
             _say(f"--dry-run: would write {config_path}:")
@@ -1340,7 +1341,7 @@ def _install_thin(
     _write_settings(settings_path, rendered)
     _say(
         f"Installed the Claude Code hooks into {settings_path} as a thin client of "
-        f"{_shown_url(url)} (store: {handle})."
+        f"{shown_url(url)} (store: {handle})."
     )
     result["hooks"] = _hook_command_map(merged)
     if install_skills_files:
@@ -1354,7 +1355,7 @@ def _install_thin(
             replace_config_pin=explicit_config,
             thin=True,
         )
-    thin.write_state({"token_files_written": written, "engine": _shown_url(url)})
+    thin.write_state({"token_files_written": written, "engine": shown_url(url)})
 
     _say("Not done on a thin client:")
     for entry in not_done:
@@ -1429,7 +1430,7 @@ def _register_mcp_server(
     )
     kept = kept_database_url(existing, env, None if plan is None else plan[0])
     if kept is not None:
-        have, wanted_url = _shown_url(kept), _shown_url(env["DATABASE_URL"])
+        have, wanted_url = shown_url(kept), shown_url(env["DATABASE_URL"])
         result["next_steps"].append(
             f"The Particles MCP server keeps DATABASE_URL={have}, not {wanted_url}, which "
             "the hooks pin; its tools serve that store, not the one the hooks harvest. To "
@@ -1459,7 +1460,7 @@ def _register_mcp_server(
             result["next_steps"].append(
                 "The Particles MCP server registration was removed and could not be restored; "
                 f"re-add it with `{_shown_claude_command(replaced.add_argv())}`, setting each "
-                f"{_HIDDEN_VALUE} value to the one the old registration carried."
+                f"{HIDDEN_VALUE} value to the one the old registration carried."
             )
         result["mcp_server"]["action"] = "manual"
         result["next_steps"].append(
@@ -1467,8 +1468,8 @@ def _register_mcp_server(
             + (f"`claude mcp remove --scope user {wanted.name}` then " if replaced else "")
             + f"`{command}`"
             + (
-                f", setting each {_HIDDEN_VALUE} value to the one the old registration carried."
-                if _HIDDEN_VALUE in command
+                f", setting each {HIDDEN_VALUE} value to the one the old registration carried."
+                if HIDDEN_VALUE in command
                 else "."
             )
         )
@@ -1496,10 +1497,6 @@ def _register_mcp_server(
     _say("  Restart running Claude Code sessions to pick it up.")
 
 
-#: What a printed ``claude mcp`` command shows in place of an env value the
-#: install did not choose (an engine token the owner pinned by hand).
-_HIDDEN_VALUE = "<hidden>"
-
 #: The env pins the install itself writes, shown as they are: the config path,
 #: and the store and engine URLs without their userinfo.
 _SHOWN_ENV_KEYS = frozenset({"PARTICLES_CONFIG", "DATABASE_URL", "PARTICLES_ENGINE_BASE_URL"})
@@ -1510,19 +1507,8 @@ def _shown_env_value(key: str, value: str) -> str:
     if key in ("PARTICLES_CONFIG", "PARTICLES_ENGINE_TOKEN_FILE") or not value:
         return value
     if key in _SHOWN_ENV_KEYS:
-        return _shown_url(value)
-    return _HIDDEN_VALUE
-
-
-def _shown_url(value: str) -> str:
-    """A URL or DSN with its userinfo removed and any query or fragment hidden.
-
-    A DSN may carry its password as a query parameter (``?password=…``), which
-    removing the userinfo leaves in place (security review 2026-10-28-2, AA23).
-    """
-    shown = url_without_userinfo(value)
-    cut = min((i for i in (shown.find("?"), shown.find("#")) if i >= 0), default=-1)
-    return shown if cut < 0 else f"{shown[:cut]}?{_HIDDEN_VALUE}"
+        return shown_url(value)
+    return HIDDEN_VALUE
 
 
 def _shown_claude_command(argv: list[str]) -> str:
@@ -1762,11 +1748,6 @@ def _recorded_mcp_add(argv: list[str], name: str) -> McpRegistration | None:
     return McpRegistration(name=name, command=command, args=tuple(args), env=env)
 
 
-def _is_recorded_mcp_add(argv: list[str], name: str) -> bool:
-    """Whether ``argv`` is a replayable recorded ``mcp add`` (see :func:`_recorded_mcp_add`)."""
-    return _recorded_mcp_add(argv, name) is not None
-
-
 def _hook_command_map(settings: dict[str, Any]) -> dict[str, list[str]]:
     """The Particles-owned hook commands per lifecycle event, for the JSON result.
 
@@ -1792,7 +1773,7 @@ def _shown_command(command: str) -> str:
     try:
         words = shlex.split(command)
     except ValueError:
-        return _HIDDEN_VALUE
+        return HIDDEN_VALUE
     for word in words:
         name, sep, value = word.partition("=")
         if not (sep and value and _ENV_NAME.fullmatch(name)):
@@ -1824,7 +1805,7 @@ def _shown_settings(value: Any) -> Any:
     for key, item in value.items():
         if key == "env" and isinstance(item, dict):
             shown[key] = {
-                name: _shown_env_value(name, v) if isinstance(v, str) else _HIDDEN_VALUE
+                name: _shown_env_value(name, v) if isinstance(v, str) else HIDDEN_VALUE
                 for name, v in item.items()
             }
         elif key == "command" and isinstance(item, str):
@@ -1983,7 +1964,7 @@ def _store_dsn(handle: str) -> str | None:
 
 def _sqlite_file_path(dsn: str) -> Path:
     """The on-disk file of a SQLite DSN (``sqlite+aiosqlite:////abs/path.db``)."""
-    return Path(re.sub(r"^sqlite[^:]*:///", "", dsn))
+    return Path(re.sub(r"^sqlite[^:]*:///", "", dsn).split("?", 1)[0])
 
 
 def _claude_memory_files() -> list[Path]:

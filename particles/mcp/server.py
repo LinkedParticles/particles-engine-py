@@ -40,6 +40,7 @@ from opentelemetry import trace
 from particles import __version__
 from particles.config import environment_engine_url, get_config
 from particles.egress import ensure_backstop, require_covered_loop
+from particles.mcp.menu import HELP_INSTRUCTIONS, bare_description, make_tool_help
 from particles.mcp.resources import register_digest_resources
 from particles.mcp.tools.corpus import corpus_links_suggest, list_corpus_entries
 from particles.mcp.tools.diagnostics import quality_report
@@ -61,7 +62,7 @@ from particles.mcp.tools.write import (
     particle_tag,
     particle_untag,
 )
-from particles.url_safety import url_without_userinfo
+from particles.url_safety import shown_url
 
 log = logging.getLogger(__name__)
 
@@ -71,7 +72,7 @@ SERVER_INSTRUCTIONS = (
     "`query` for natural-language questions with optional tag/subject filters; "
     "`particle_show` / `subjects_show` to inspect individual records; "
     "`lint` and `quality_report` for diagnostics; `links_suggest` to find "
-    "candidate co-evidential (duplicate-claim) pairs within a Subject; "
+    "candidate co-evidential (duplicate-claim) pairs, across Subjects; "
     "`corpus_links_suggest` to rank undeposited but frequently-cited URLs as "
     "deposit suggestions; "
     "`events_list` / `event_show` to read the operator event log — the audit "
@@ -164,20 +165,44 @@ def build_server() -> FastMCP:
     only when ``mcp.write.enabled_stores`` is non-empty (default-deny, §5) — a
     stock install exposes exactly the read-only surface it had.
 
+    A tool named in ``mcp.bare_tools`` is listed by the paragraphs before its
+    ``Args:`` block alone, and ``tool_help`` is registered to return the rest
+    (``particles.mcp.menu``). With that list empty every tool is listed whole
+    and ``tool_help`` is absent.
+
     Separated from ``main`` so unit tests can inspect / invoke the tool
     handlers without spawning the stdio transport.
     """
-    server: FastMCP = FastMCP(name=SERVER_NAME, instructions=SERVER_INSTRUCTIONS)
+    cfg = get_config().mcp
+    fns = list(_TOOL_REGISTRATION_ORDER)
+    if cfg.write.enabled_stores:
+        fns += _WRITE_TOOL_REGISTRATION_ORDER
+    # The tools listed by their first paragraphs alone (``mcp.bare_tools``).
+    # A name that is no tool of this server is skipped with a warning, so a
+    # config written for another version still starts the server. A write tool
+    # named while no store is write-enabled is a tool that is merely absent.
+    known = {fn.__name__ for fn in (*_TOOL_REGISTRATION_ORDER, *_WRITE_TOOL_REGISTRATION_ORDER)}
+    for unknown in sorted(set(cfg.bare_tools) - known):
+        log.warning(
+            "MCP server: mcp.bare_tools names %r, which is not a tool of this server", unknown
+        )
+    bare = {
+        fn.__name__: desc
+        for fn in fns
+        if fn.__name__ in cfg.bare_tools and (desc := bare_description(fn)) is not None
+    }
+    instructions = SERVER_INSTRUCTIONS + (HELP_INSTRUCTIONS if bare else "")
+    server: FastMCP = FastMCP(name=SERVER_NAME, instructions=instructions)
     # FastMCP takes no version, so the wrapped low-level server would report
     # the ``mcp`` library's own version in ``serverInfo``. Its ``version``
     # attribute is public; only the handle FastMCP keeps on it is not. The
     # memory-compat server passes the same value to ``Server`` directly.
     server._mcp_server.version = __version__
-    for fn in _TOOL_REGISTRATION_ORDER:
-        server.tool()(_traced_tool(fn))
-    if get_config().mcp.write.enabled_stores:
-        for fn in _WRITE_TOOL_REGISTRATION_ORDER:
-            server.tool()(_traced_tool(fn))
+    for fn in fns:
+        server.tool(description=bare.get(fn.__name__))(_traced_tool(fn))
+    if bare:
+        # Last, so the tools before it keep their place in the golden file.
+        server.tool()(_traced_tool(make_tool_help(fns)))
     # session-start recall: the digest resource template is always
     # available (a read-only view of any store); concrete per-store digests are
     # listed for the write-enabled / opted-in memory stores (§2).
@@ -198,7 +223,7 @@ def _note_the_engine_origin() -> None:
         log.warning(
             "MCP server: reaching the engine %s, named by PARTICLES_ENGINE_BASE_URL in this "
             "server's environment rather than by its config",
-            url_without_userinfo(inherited),
+            shown_url(inherited),
         )
 
 

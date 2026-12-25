@@ -12,7 +12,6 @@
 !README.md
 !LICENSE
 !NOTICE
-!CHANGELOG.md
 !alembic.ini
 !alembic/**
 !particles/**
@@ -31,6 +30,8 @@
 !tests/fixtures/update_probe/past_value_pairs.json
 !tests/fixtures/update_probe/past_marker_heldout.json
 !deploy/config.container.yaml
+# The version-free closure key the builder stage caches on (deploy/closure_key.py).
+!deploy/closure_key.py
 
 # Re-exclude noise that lives inside the admitted trees.
 **/__pycache__/**

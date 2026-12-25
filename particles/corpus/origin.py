@@ -270,7 +270,7 @@ async def count_reorigin(
     """How many ``file://`` entries of ``from_host`` (under ``uri_prefix``) a repair would move."""
     stmt = select(func.count()).where(
         CorpusEntryRow.uri_r.is_not(None),
-        CorpusEntryRow.uri_r.startswith(uri_prefix or FILE_SCHEME),
+        CorpusEntryRow.uri_r.startswith(uri_prefix or FILE_SCHEME, autoescape=True),
         CorpusEntryRow.origin_host == from_host,
     )
     return int((await session.execute(stmt)).scalar_one())
@@ -284,7 +284,7 @@ async def apply_reorigin(
         update(CorpusEntryRow)
         .where(
             CorpusEntryRow.uri_r.is_not(None),
-            CorpusEntryRow.uri_r.startswith(uri_prefix or FILE_SCHEME),
+            CorpusEntryRow.uri_r.startswith(uri_prefix or FILE_SCHEME, autoescape=True),
             CorpusEntryRow.origin_host == from_host,
         )
         .values(origin_host=to_host)

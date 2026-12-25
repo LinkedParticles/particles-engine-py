@@ -606,6 +606,7 @@ class TestExtractTimeRecords:
             "withdrawn": 1,
             "failed": 0,
             "deferred": 0,
+            "neighbour_probes": 0,
         }
         closed = await get_particle(db_session, record.id)
         assert closed is not None
@@ -625,6 +626,37 @@ class TestExtractTimeRecords:
         assert event.payload["origin"] == "extraction"
         assert event.payload["successor"] == successor.id
         assert [c["cause"] for c in report.closed] == ["withdrawn"]
+
+    async def test_each_reading_commits_in_its_own_write_transaction(
+        self, db_session: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A settled reading is committed before the rest of the pass runs.
+
+        The readings used to be applied under one writer lock with the lapse
+        sweep and the mint, and a run that settled hundreds of them held the
+        lock for minutes while every operator write waited. Each now commits
+        in its own short transaction, so a failure later in the pass leaves
+        the withdrawals it already made.
+        """
+        from particles.operations import contradiction_disclosure as cd
+
+        record = await self._record(db_session)
+        self._reads(monkeypatch, False)
+
+        async def boom(*_a: Any, **_k: Any) -> Any:
+            raise RuntimeError("the lapse sweep failed")
+
+        monkeypatch.setattr(cd, "_merge_survivors", boom)
+        with pytest.raises(RuntimeError, match="lapse sweep"):
+            await run_disclosure(db_session, confirmed=[], mint=True, reread=True)
+        await db_session.rollback()
+
+        closed = await get_particle(db_session, record.id)
+        assert closed is not None
+        assert (closed.status, closed.status_reason) == (
+            Status.RETRACTED,
+            StatusReason.CONFLICT_RESOLVED,
+        )
 
     async def test_a_withdrawal_never_restores_the_newcomer_beside_a_claim_it_was_not_read_against(
         self, db_session: Any, monkeypatch: pytest.MonkeyPatch
@@ -681,6 +713,165 @@ class TestExtractTimeRecords:
         held_behind = await get_particle(db_session, event.payload["held_behind"])
         assert held_behind is not None and held_behind.status is Status.INCONSISTENCY
         assert conflict_pair_ids(held_behind) == (committed[0].id, quarantined.id)
+
+    @pytest.mark.parametrize(
+        ("probe", "returns"),
+        [(False, True), (True, False), (None, False)],
+        ids=["probe-no-returns", "probe-yes-holds", "probe-incomplete-holds"],
+    )
+    async def test_a_withdrawal_asks_the_probe_about_the_next_nearest_claim(
+        self,
+        db_session: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        probe: bool | None,
+        returns: bool,
+    ) -> None:
+        """A near claim holds the newcomer again only on the probe's word.
+
+        Before the fix the search's nearest claim held it unasked, so each
+        night's withdrawal moved the newcomer to its next neighbour's record
+        (663 of 709 withdrawals in the owner's store, 2026-11-05 to 12-04).
+        """
+        from particles import embeddings as ep
+        from particles.core.conflict_review import conflict_pair_ids
+        from particles.ingest import pipeline
+        from particles.store.particle_store import insert_particle
+        from tests.test_update_supersession import BOSTON, DENVER, _by_content
+
+        record = await self._record(db_session)
+        [quarantined] = await _by_content(db_session, DENVER)
+        lisbon_text = "The user's home city is Lisbon."
+        lisbon = quarantined.model_copy(
+            update={
+                "id": "lisbon-" + quarantined.id[7:],
+                "content": lisbon_text,
+                "status": Status.ACTIVE,
+                "status_reason": None,
+            }
+        )
+        [vector] = ep.get_embedding_model().encode([lisbon_text])  # type: ignore[union-attr]
+        await insert_particle(db_session, lisbon, [float(x) for x in vector])
+        await db_session.commit()
+
+        self._reads(monkeypatch, False)
+        asked: list[tuple[str, str]] = []
+
+        async def confirms(a: str, b: str) -> bool | None:
+            asked.append((a, b))
+            return probe
+
+        monkeypatch.setattr(pipeline, "_has_contradiction_signal", confirms)
+        report = await run_disclosure(db_session, confirmed=[], mint=True, reread=True)
+
+        from particles.ingest.pipeline import reconcile_probe_stamp
+
+        assert report.extract_reread["withdrawn"] == 1
+        assert report.extract_reread["neighbour_probes"] == 1
+        # Asked once, about the claim the search chose after A (Boston, just read).
+        assert asked == [(DENVER, lisbon_text)]
+        assert BOSTON not in {text for pair in asked for text in pair}
+        closed = await get_particle(db_session, record.id)
+        assert closed is not None and closed.status is Status.RETRACTED
+        [event] = await list_events(db_session, event_type=OperatorEventType.INCONSISTENCY_CLOSED)
+        assert event.payload is not None
+        assert event.payload["neighbour_probe"] == {
+            "id": lisbon.id,
+            "contradicts": probe,
+            "decided_by": str(reconcile_probe_stamp()) if probe is not None else None,
+        }
+        denvers = {p.status: p for p in await _by_content(db_session, DENVER)}
+        if returns:
+            successor = denvers[Status.ACTIVE]
+            assert successor.supersedes == quarantined.id
+            assert event.payload["successor"] == successor.id
+            assert "held_behind" not in event.payload
+        else:
+            assert set(denvers) == {Status.PROVENANCE_STALE}
+            held_behind = await get_particle(db_session, event.payload["held_behind"])
+            assert held_behind is not None and held_behind.status is Status.INCONSISTENCY
+            assert conflict_pair_ids(held_behind) == (lisbon.id, quarantined.id)
+            assert event.payload["held_behind_partner"] == lisbon.id
+
+    async def test_a_no_on_one_claim_never_returns_the_newcomer_past_a_nearer_one(
+        self, db_session: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The probe's NO settles only the claim it was asked about (AF1 kept).
+
+        A claim committed during the pass, nearer than the one asked about,
+        holds the newcomer behind a record naming it.
+        """
+        from particles import embeddings as ep
+        from particles.core.conflict_review import conflict_pair_ids
+        from particles.ingest import pipeline
+        from particles.store.particle_store import get_embeddings_by_ids, insert_particle
+        from tests.test_update_supersession import DENVER, _by_content
+
+        record = await self._record(db_session)
+        [quarantined] = await _by_content(db_session, DENVER)
+        far_text = "The user's home city is Lisbon."
+        far = quarantined.model_copy(
+            update={
+                "id": "lisbon-" + quarantined.id[7:],
+                "content": far_text,
+                "status": Status.ACTIVE,
+                "status_reason": None,
+            }
+        )
+        [vector] = ep.get_embedding_model().encode([far_text])  # type: ignore[union-attr]
+        await insert_particle(db_session, far, [float(x) for x in vector])
+        await db_session.commit()
+        own = (await get_embeddings_by_ids(db_session, [quarantined.id]))[quarantined.id]
+        nearer: list[Any] = []
+
+        async def confirms(a: str, b: str) -> bool | None:
+            # Another writer commits a claim with the newcomer's own vector.
+            twin = quarantined.model_copy(
+                update={
+                    "id": "nearer-" + quarantined.id[7:],
+                    "content": "The user's home city is Oslo.",
+                    "status": Status.ACTIVE,
+                    "status_reason": None,
+                }
+            )
+            await insert_particle(db_session, twin, [float(x) for x in own])
+            await db_session.commit()
+            nearer.append(twin)
+            return False
+
+        self._reads(monkeypatch, False)
+        monkeypatch.setattr(pipeline, "_has_contradiction_signal", confirms)
+        await run_disclosure(db_session, confirmed=[], mint=True, reread=True)
+
+        assert len(nearer) == 1
+        closed = await get_particle(db_session, record.id)
+        assert closed is not None and closed.status is Status.RETRACTED
+        [event] = await list_events(db_session, event_type=OperatorEventType.INCONSISTENCY_CLOSED)
+        assert event.payload is not None and "successor" not in event.payload
+        assert event.payload["neighbour_probe"]["id"] == far.id
+        assert event.payload["held_behind_partner"] == nearer[0].id
+        held_behind = await get_particle(db_session, event.payload["held_behind"])
+        assert held_behind is not None
+        assert conflict_pair_ids(held_behind) == (nearer[0].id, quarantined.id)
+
+    async def test_a_confirmed_reading_asks_no_neighbour_probe(
+        self, db_session: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The probe is spent only on a withdrawal, the one move that returns B."""
+        from particles.ingest import pipeline
+
+        await self._record(db_session)
+        self._reads(monkeypatch, True)
+        asked: list[tuple[str, str]] = []
+
+        async def confirms(a: str, b: str) -> bool | None:
+            asked.append((a, b))
+            return False
+
+        monkeypatch.setattr(pipeline, "_has_contradiction_signal", confirms)
+        report = await run_disclosure(db_session, confirmed=[], mint=True, reread=True)
+
+        assert report.extract_reread["confirmed"] == 1
+        assert asked == []
 
     async def test_a_verbatim_active_duplicate_takes_the_newcomers_provenance(
         self, db_session: Any, monkeypatch: pytest.MonkeyPatch
@@ -827,6 +1018,7 @@ class TestExtractTimeRecords:
             "withdrawn": 0,
             "failed": 0,
             "deferred": 1,
+            "neighbour_probes": 0,
         }
 
 

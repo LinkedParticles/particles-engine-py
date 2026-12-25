@@ -35,7 +35,7 @@ from particles.benchmark.query_latency.schema import (
     StoreManifest,
     Variant,
 )
-from particles.url_safety import pinned_subprocess_env
+from particles.url_safety import local_git_env, pinned_subprocess_env
 
 
 def peak_rss_bytes() -> int:
@@ -55,7 +55,7 @@ def _cmd(*args: str) -> str | None:
             text=True,
             timeout=10,
             check=True,
-            env=pinned_subprocess_env(os.environ),
+            env=local_git_env(pinned_subprocess_env(os.environ)),
         )
     except (OSError, subprocess.SubprocessError):
         return None

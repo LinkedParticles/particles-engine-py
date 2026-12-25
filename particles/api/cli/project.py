@@ -18,8 +18,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import typer
-import yaml
-from pydantic import ValidationError
 
 from particles.api.cli import app, run
 from particles.api.cli._logging import configure_logging
@@ -99,7 +97,8 @@ def project_cmd(
         "--allow-outside-paths",
         help=(
             "Let the manifest's own `output:` and block paths be absolute, use "
-            "`..`, or resolve outside the repository that holds the manifest. "
+            "`..`, resolve outside the repository that holds the manifest, or "
+            "reach into its git directory. "
             "Without it they are refused, because a manifest a repository ships "
             "is data. It also lets the manifest file itself resolve outside that "
             "repository. Pass it only for a manifest you wrote."
@@ -160,7 +159,12 @@ async def _project(
     allow_outside_paths: bool = False,
 ) -> None:
     from particles.operations.projection import load_manifest
-    from particles.operations.projection.paths import ManifestPathError, write_root
+    from particles.operations.projection.manifest import ManifestInvalid
+    from particles.operations.projection.paths import (
+        ManifestPathError,
+        inside_tree,
+        write_root,
+    )
 
     mpath = Path(manifest_path).expanduser()
     if not mpath.exists():
@@ -173,19 +177,11 @@ async def _project(
     try:
         manifest = load_manifest(
             mpath,
-            allowed=None if allow_outside_paths else (lambda p: p.is_relative_to(root)),
+            allowed=None if allow_outside_paths else (lambda p: inside_tree(p, root)),
         )
-    except ValidationError as exc:
-        # Locations and error types only: the input values are the file's own
-        # contents, which an error message must not echo.
-        problems = "\n".join(
-            f"  {'.'.join(str(part) for part in err['loc']) or '(top level)'}: {err['type']}"
-            for err in exc.errors(include_input=False, include_url=False)
-        )
+    except ManifestInvalid as exc:
+        problems = "\n".join(f"  {problem}" for problem in exc.problems)
         typer.echo(f"Invalid manifest {mpath}:\n{problems}", err=True)
-        raise typer.Exit(2) from exc
-    except yaml.YAMLError as exc:
-        typer.echo(f"Invalid manifest {mpath}: not valid YAML.", err=True)
         raise typer.Exit(2) from exc
     except (ValueError, OSError) as exc:
         typer.echo(f"Invalid manifest {mpath}: {exc}", err=True)

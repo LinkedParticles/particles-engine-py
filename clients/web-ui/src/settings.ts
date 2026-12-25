@@ -53,6 +53,38 @@ export function saveSettings(settings: EngineSettings): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
 }
 
+/**
+ * Ask the browser not to evict this origin's storage, the saved key with it.
+ *
+ * Without it, storage is "best effort": a browser may clear it under storage
+ * pressure, and the operator finds the app back on this screen with no key.
+ * The browser decides; the answer is not surfaced, because the key is saved
+ * either way and nothing here can change a refusal. Never throws.
+ */
+export async function requestPersistentStorage(): Promise<void> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.storage?.persist) {
+      await navigator.storage.persist();
+    }
+  } catch {
+    // An older browser, or one that refuses outright: the key stays saved.
+  }
+}
+
+/**
+ * Whether this app is running as an iOS home-screen web app.
+ *
+ * On iOS a home-screen web app has storage of its own, apart from Safari's,
+ * so a key saved in a Safari tab at the same address is not here. Elsewhere
+ * (an installed Chrome app, say) the installed app shares the browser's
+ * storage, so only iOS's own flag counts, not `display-mode: standalone`.
+ */
+export function isIosHomeScreenApp(): boolean {
+  if (typeof window === "undefined") return false;
+  // Set by iOS Safari only when the app was launched from the home screen.
+  return (window.navigator as { standalone?: boolean }).standalone === true;
+}
+
 /** reviewer_id recorded on POST /review resolutions (separate from the bearer). */
 const REVIEWER_KEY = "particles.curation.reviewerId";
 

@@ -29,8 +29,12 @@ services:
       #          VCS_REF="$(git rev-parse --short HEAD)" \
       #          VERSION="$(grep -m1 '^version' ../pyproject.toml | cut -d'"' -f2)"
       #
-      # — or skip them and get an image that declines to say what it is,
-      # which builds fine and is exactly the status quo.
+      # VERSION is required. A checkout whose pyproject.toml carries no version
+      # (the version is read from the release tag) takes the installed one:
+      #   VERSION="$(cd .. && uv run python -c 'import particles; print(particles.__version__)')"
+      #
+      # — or skip BUILD_DATE and VCS_REF and get an image that declines to
+      # say when and from what it was built.
       args:
         BUILD_DATE: ${BUILD_DATE:-}
         VCS_REF: ${VCS_REF:-}

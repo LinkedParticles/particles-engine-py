@@ -23,7 +23,8 @@ from particles.core.schema import (
 from particles.core.scoring.confidence import CalibrationSource
 from particles.operations.lint.contestedness import (
     _histogram,
-    _report_contestedness_distribution,
+    _report_distribution,
+    compute_store_contested,
 )
 
 if TYPE_CHECKING:
@@ -92,7 +93,7 @@ async def test_no_finding_below_two_policies(db_session: AsyncSession) -> None:
     await insert_particle(db_session, _claim("A claim.", _P0, "e1"))
     await db_session.commit()
 
-    assert await _report_contestedness_distribution(db_session) == []
+    assert _report_distribution(await compute_store_contested(db_session)) == []
 
 
 @pytest.mark.asyncio
@@ -104,7 +105,7 @@ async def test_finding_reports_distribution_with_lens(db_session: AsyncSession) 
     await insert_particle(db_session, _claim("Sketchy claim.", _P0, "e1"))
     await db_session.commit()
 
-    findings = await _report_contestedness_distribution(db_session)
+    findings = _report_distribution(await compute_store_contested(db_session))
     assert len(findings) == 1
     f = findings[0]
     assert f.finding_type == "CONTESTEDNESS_DISTRIBUTION"
@@ -119,4 +120,4 @@ async def test_finding_reports_distribution_with_lens(db_session: AsyncSession) 
 async def test_finding_absent_when_no_claims(db_session: AsyncSession) -> None:
     await _adopt(db_session)
     await db_session.commit()
-    assert await _report_contestedness_distribution(db_session) == []
+    assert _report_distribution(await compute_store_contested(db_session)) == []

@@ -24,11 +24,11 @@ Claude Code page, in the section on the curation pane.
   no build step. The build also writes `test/contract.gen.ts` from the core's
   contract.
 - `.claude-plugin/marketplace.json` makes this folder its own marketplace.
-- `.claude-plugin/plugin.json` carries the release's version: the version-bump
-  PR sets it with `pyproject.toml`'s, and a pull request never edits it. Claude
-  Code caches an installed plugin by its version, so after each release
-  `claude plugin update particles-curation@particles-local` picks up the new
-  bundle; then open a new session.
+- `.claude-plugin/plugin.json` carries no version: the version is read from
+  the release tag, and the published copy gets the release's version from the
+  export. A marketplace added from a local path, such as the pinned runtime's,
+  loads the plugin's current files at each session start, so a pin advance
+  takes effect in the next new session.
 
 ## Commands
 

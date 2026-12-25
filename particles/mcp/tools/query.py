@@ -13,6 +13,7 @@ store served the query.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any, Literal
 
@@ -29,9 +30,16 @@ from particles.core.schema import (
     TimeWindow,
 )
 from particles.core.validity import window_end_of_day, window_for_day
+from particles.db import DEFAULT_STORE
 from particles.mcp.limits import admit
-from particles.mcp.observer import observer_for, scope_disclosure
+from particles.mcp.observer import (
+    bound_project,
+    bound_session,
+    observer_for,
+    scope_disclosure,
+)
 from particles.operations.query.grounding import strip_attribution_tags
+from particles.store.session_exposure_store import ServedBelief, ServedResult
 
 #: The response lists parallel to ``particles``: entry ``i`` annotates hit ``i``
 #: (or the list is empty when its feature is off). Cut with the hits.
@@ -317,7 +325,74 @@ async def query(
         out["hits_omitted"] = omitted
     if disclosure is not None:
         out["observer"] = disclosure
+    _record_served(req, resp, listed, out, all_projects=all_projects, detail=detail, hits=hits)
     return out
+
+
+def _record_served(
+    req: QueryRequest,
+    resp: QueryResponse,
+    listed: list[int],
+    out: dict[str, Any],
+    *,
+    all_projects: bool,
+    detail: str,
+    hits: int | None,
+) -> None:
+    """Report what this result lists, after the cut, and return at once.
+
+    The beliefs are the listed hits in listing order, each with its rank among
+    the retrieved hits. A refusal reports no belief. A call that neither asks a
+    question nor lists a claim (a count, a vocabulary listing) served none and
+    reports nothing. Fail-open: nothing here can change ``out``.
+    """
+    # Deferred: the api↔mcp seam, as for ``get_backend`` above.
+    from particles.api.client.served import report_later
+
+    def _build() -> ServedResult | None:
+        if not req.question and not listed:
+            return None
+        aligned = len(resp.effective_confidences) == len(resp.particles)
+        beliefs = []
+        for i in listed:
+            badge = _badge(resp, i)
+            beliefs.append(
+                ServedBelief(
+                    particle_id=resp.particles[i].id,
+                    shown_as="listed",
+                    rank=i,
+                    effective_confidence=resp.effective_confidences[i] if aligned else None,
+                    contested_bases=list(badge.bases) if badge is not None else [],
+                )
+            )
+        filters: dict[str, object] = {
+            key: value
+            for key, value in req.model_dump(
+                mode="json", exclude={"question", "observer_project"}, exclude_defaults=True
+            ).items()
+            if value not in (None, [], {}, "")
+        }
+        filters["detail"] = detail
+        if hits is not None:
+            filters["hits"] = hits
+        if all_projects:
+            filters["all_projects"] = True
+        project = bound_project()
+        return ServedResult(
+            surface="mcp:query",
+            session_id=bound_session(),
+            project_key=project or "",
+            observer_scope_applied=project is not None and not all_projects,
+            beliefs=beliefs,
+            retrieved=len(resp.particles) + resp.withheld_candidates,
+            refused=resp.answer_refused,
+            max_similarity=resp.relevance.max_similarity if resp.relevance is not None else None,
+            result_chars=len(json.dumps(out, ensure_ascii=False, default=str)),
+            question=req.question or None,
+            filters=filters,
+        )
+
+    report_later(DEFAULT_STORE, _build)
 
 
 def _listed(resp: QueryResponse, max_hits: int, *, cited: bool) -> list[int]:

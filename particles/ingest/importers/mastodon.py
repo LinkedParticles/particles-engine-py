@@ -22,12 +22,14 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.config import get_config
+from particles.corpus.fetch import FetchedSource
 from particles.extraction.mastodon import (
     SOURCE_TYPE,
     _fetch_thread,
     _parse_status_route,
     _status_api_url,
 )
+from particles.ingest.importers._author import author_id_for
 
 log = logging.getLogger(__name__)
 
@@ -73,18 +75,7 @@ class MastodonImporter:
             return None
         return url
 
-    def derive_fetch_instance(self, url: str) -> str | None:
-        """Return the host the importer would fetch ``url`` from (or ``None``).
-
-        Exposed as a public helper so tests — and operators reasoning
-        about federation routing — can confirm the importer fetches from
-        the *home* instance for the ``@user@remote`` shape rather than
-        the viewing instance.
-        """
-        parsed = _parse_status_route(url)
-        return parsed[0] if parsed else None
-
-    async def refetch(self, uri_r: str) -> bytes:
+    async def refetch(self, uri_r: str) -> FetchedSource:
         """Fetch the thread again for ``particles corpus refresh``.
 
         The URI-R is the status API URL, while the stored blob also carries the
@@ -95,7 +86,7 @@ class MastodonImporter:
         if parsed is None:
             raise ValueError(f"Not a recognised Mastodon URL: {uri_r}")
         home_instance, status_id, _handle_hint = parsed
-        return _serialise(await _fetch_payload(home_instance, status_id))
+        return _read_payload(await _fetch_payload(home_instance, status_id), home_instance)
 
     async def deposit(
         self,
@@ -120,41 +111,18 @@ class MastodonImporter:
         # public unedited status).
         canonical = _status_api_url(home_instance, status_id)
         payload = await _fetch_payload(home_instance, status_id)
-        content = _serialise(payload)
+        fetched = _read_payload(payload, home_instance)
+        content = fetched.content
         content_hash = sha256(content)
         archive_path = save_blob(content, content_hash)
-
-        # Author + published timestamp for Snapshot stamping.
-        status = payload["status"]
-        account = status.get("account") if isinstance(status, dict) else None
-        acct = ""
-        if isinstance(account, dict):
-            acct_raw = account.get("acct")
-            if isinstance(acct_raw, str):
-                acct = acct_raw
-        author_id: str | None = f"mastodon:{acct}" if acct else None
-
-        published: datetime | None = None
-        created_raw = status.get("created_at") if isinstance(status, dict) else None
-        if isinstance(created_raw, str):
-            try:
-                # Mastodon emits RFC3339 with explicit timezone (``...+00:00``);
-                # ``fromisoformat`` handles the form natively on 3.11+.
-                published = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
-            except ValueError:
-                log.warning(
-                    "Unparseable created_at on Mastodon status %s: %r",
-                    status_id,
-                    created_raw,
-                )
 
         log.info(
             "Deposited Mastodon thread %s (%d bytes, author=%s, published=%s, "
             "ancestors=%d, descendants=%d)",
             canonical,
             len(content),
-            author_id,
-            published,
+            fetched.author_id,
+            fetched.content_published_at,
             len(payload["context"]["ancestors"]),
             len(payload["context"]["descendants"]),
         )
@@ -170,8 +138,8 @@ class MastodonImporter:
             deposited_by=deposited_by,
             tags=tags,
             warc_record_type=WarcRecordType.RESPONSE,
-            author_id=author_id,
-            content_published_at=published,
+            author_id=fetched.author_id,
+            content_published_at=fetched.content_published_at,
         )
 
 
@@ -183,6 +151,27 @@ async def _fetch_payload(home_instance: str, status_id: str) -> dict[str, Any]:
         return await _fetch_thread(
             client, home_instance, status_id, get_config().mastodon.max_replies
         )
+
+
+def _read_payload(payload: dict[str, Any], instance: str) -> FetchedSource:
+    """The stored bytes, with the status's author and time."""
+    status = payload["status"]
+    account = status.get("account") if isinstance(status, dict) else None
+    author_id = author_id_for(
+        "mastodon",
+        account.get("acct") if isinstance(account, dict) else None,
+        instance=instance,
+    )
+    published: datetime | None = None
+    created_raw = status.get("created_at") if isinstance(status, dict) else None
+    if isinstance(created_raw, str):
+        try:
+            # Mastodon emits RFC3339 with explicit timezone (``...+00:00``);
+            # ``fromisoformat`` handles the form natively on 3.11+.
+            published = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+        except ValueError:
+            log.warning("Unparseable created_at on a Mastodon status: %r", created_raw)
+    return FetchedSource(_serialise(payload), author_id, published)
 
 
 def _serialise(payload: dict[str, Any]) -> bytes:

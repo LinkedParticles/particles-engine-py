@@ -78,7 +78,8 @@ as a miss, so opening the posture later restores full behaviour.
 | Wikidata entity labels | Left as their identifiers for this extraction, with a quality note, and not cached. Re-extract after the posture opens to restore them. |
 | `particles subjects fix-labels`, `particles export notion`, the memory benchmark's dataset download | Refused up front, before any partial work. |
 | An LLM purpose whose endpoint is refused | Unavailable, never rerouted to another provider. Extraction leaves snapshots PENDING without counting an attempt; lint and consolidation report their LLM checks as skipped with reason `egress`; a query returns its retrieval listing instead of an answer. |
-| The contradiction check, when `semantic_lint` is refused | Background extraction reads an unchecked pair as compatible, so contradiction detection is off for the store, and both reports say so. Agent-side extraction holds such pairs for review instead. |
+| Written group titles, when `group_title` is refused | No title is written, and the consolidation pass is skipped with reason `egress`. Groups of a graph overview show their captions, and titles already stored are still shown. The verb `particles graph titles` refuses with the same reason. |
+| The contradiction check, when `semantic_lint` is refused | Background extraction reads an unchecked pair as compatible, so contradiction detection is off for the store, and both reports say so. |
 | The sentence encoder | Loads from the local cache only, with no request to the Hub. A cold cache disables semantic features; warm it under `open`, or copy a populated `HF_HOME` onto the machine. |
 | OpenTelemetry export (OTLP) | No exporter is installed for a refused endpoint. |
 
@@ -244,7 +245,7 @@ half. They read the configuration and cannot see a firewall rule. Under the
 posture above, `particles hook doctor` prints:
 
 ```text
-  egress:         allowlist · refused: llm extraction, semantic_lint, query_response, synthesis, benchmark, benchmark_answer, abstraction, verification, subject_resolution, use_judge (anthropic), authority wikidata
+  egress:         allowlist · refused: llm extraction, semantic_lint, query_response, synthesis, benchmark, benchmark_answer, abstraction, verification, subject_resolution, use_judge, group_title (anthropic), authority wikidata
                   ⚠ extraction refused (api.anthropic.com:443): background extraction of harvested transcripts is unavailable
                   ⚠ use_judge refused (api.anthropic.com:443): SessionEnd utility mining is unavailable
 ```

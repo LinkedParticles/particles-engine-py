@@ -222,6 +222,16 @@ class TestClassify:
             ("duplicate_pair:r2|s", Outcome.ACTED),
         ]
 
+    def test_a_subject_change_records_no_outcome(self) -> None:
+        """correcting a subject settles no card, so precision ignores it."""
+        change = _event(
+            OperatorEventType.PARTICLE_SUBJECT_CHANGED,
+            refs=["p"],
+            payload={"before": ["a"], "after": []},
+        )
+        membership = {"no_subject:p": {"p"}}
+        assert classify_event(change, membership=membership, deposited_urls=()) == []
+
     def test_relink_batch_and_per_orphan(self) -> None:
         batch = _event(OperatorEventType.SUBJECTS_RELINKED, payload={"batch": True})
         single = _event(OperatorEventType.SUBJECTS_RELINKED, refs=["p1"], payload={})
@@ -230,6 +240,16 @@ class TestClassify:
         ]
         assert classify_event(single, membership={}, deposited_urls=()) == [
             ("no_subject:p1", Outcome.ACTED)
+        ]
+
+    def test_a_batch_relink_rules_on_no_card_that_holds_its_beliefs(self) -> None:
+        """A bulk CLI run is no ruling on the source and own cards its beliefs sit on."""
+        batch = _event(
+            OperatorEventType.SUBJECTS_RELINKED, refs=["p1", "p2"], payload={"batch": True}
+        )
+        membership = {"p1": {"subjectless_source:e1"}, "p2": {"no_subject:p2"}}
+        assert classify_event(batch, membership=membership, deposited_urls=()) == [
+            ("gated_subjects", Outcome.ACTED)
         ]
 
     def test_reindex_run_acts_on_the_failed_snapshots_card(self) -> None:
@@ -247,6 +267,33 @@ class TestClassify:
         membership = {"p1": {"stale:p1", "no_subject:p1"}}
         assert classify_event(ev, membership=membership, deposited_urls=()) == [
             ("no_subject:p1", Outcome.ACTED)
+        ]
+
+    def test_a_restore_rules_the_retirement_wrong_on_its_demotion_card(self) -> None:
+        # Acted on a demotion card means the replacement was affirmed as right,
+        # so a restore, and the retraction it makes of the replacement, never is.
+        restored = _event(
+            OperatorEventType.RETIREMENT_RESTORED,
+            refs=["s1", "p1", "p2"],
+            payload={
+                "retired_id": "p2",
+                "replacement_id": "p1",
+                "successor_id": "s1",
+                "ruling": "holds",
+            },
+        )
+        assert classify_event(restored, membership={}, deposited_urls=()) == [
+            ("demotion:p1|p2", Outcome.DISMISSED)
+        ]
+        retracted = _event(
+            OperatorEventType.PARTICLE_RETRACTED,
+            refs=["p1"],
+            payload={"store": "default", "operator": True},
+        )
+        membership = {"p1": {"demotion:p1|p2", "stale:p1"}}
+        assert classify_event(retracted, membership=membership, deposited_urls=()) == [
+            ("demotion:p1|p2", Outcome.DISMISSED),
+            ("stale:p1", Outcome.ACTED),
         ]
 
     def test_retraction_without_a_key_attributes_to_every_retained_card_naming_it(self) -> None:

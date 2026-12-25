@@ -39,6 +39,8 @@ const ROUTES = [
   "/particles/{particle_id}/supersede",
   "/particles/{particle_id}/retract",
   "/particles/{particle_id}/subjects",
+  "/particles/{particle_id}/subjects/change",
+  "/particles/{particle_id}/subjects/undo",
   "/subjects/search",
   "/particles/{particle_id}/subject-suggestions",
 ];
@@ -56,6 +58,12 @@ type Engine = {
   answer?: (req: Req) => { status: number; body: unknown } | undefined;
   /** The status the suggestion read answers with. */
   suggestStatus: number;
+  /** Per belief: what a row's nearby-subjects read answers. */
+  nearby: Record<string, unknown[]>;
+  nearbyReads: string[];
+  nearbyStatus: number;
+  /** The cards the queue answer says it left out, by kind. */
+  onRequest?: Record<string, number>;
 };
 
 const SUGGESTED = [
@@ -65,7 +73,7 @@ const SUGGESTED = [
 
 /** A stand-in engine: the queue holds `card`; writes are recorded. */
 function engine(on: any, card: unknown, builtAt: string | null = "2026-11-05T00:00:00Z"): Engine {
-  const state: Engine = { requests: [], all: [], suggestStatus: 200 };
+  const state: Engine = { requests: [], all: [], suggestStatus: 200, nearby: {}, nearbyReads: [], nearbyStatus: 200 };
   on("http.fetch", (_$: unknown, e: { url: string; init?: { method?: string; body?: string } }) => {
     const url = new URL(e.url);
     const path = url.pathname + url.search;
@@ -77,7 +85,13 @@ function engine(on: any, card: unknown, builtAt: string | null = "2026-11-05T00:
       value: { status, ok: status >= 200 && status < 300, headers: {}, text: JSON.stringify(value) },
     });
     if (method === "GET" && (path === "/curation" || path.startsWith("/curation?"))) {
-      return reply(200, { cards: [structuredClone(card)], count: 1, open_count: 9, built_at: builtAt });
+      return reply(200, {
+        cards: [structuredClone(card)],
+        count: 1,
+        open_count: 9,
+        built_at: builtAt,
+        ...(state.onRequest ? { on_request: state.onRequest } : {}),
+      });
     }
     if (path === "/health") return reply(200, { status: "ok", version: "9.9.9" });
     if (path === "/openapi.json") return reply(200, { paths: Object.fromEntries(ROUTES.map((r) => [r, {}])) });
@@ -85,6 +99,12 @@ function engine(on: any, card: unknown, builtAt: string | null = "2026-11-05T00:
     if (method === "GET" && path.startsWith("/subjects/search?")) {
       const q = url.searchParams.get("q") ?? "";
       return reply(200, SUBJECTS.filter((x) => x.canonical_name.toLowerCase().includes(q.toLowerCase())));
+    }
+    // So are the nearby subjects a row fetches when it is drawn.
+    if (method === "GET" && url.pathname.endsWith("/subject-suggestions") && url.searchParams.has("limit")) {
+      state.nearbyReads.push(path);
+      if (state.nearbyStatus !== 200) return reply(state.nearbyStatus, { detail: "boom" });
+      return reply(200, state.nearby[url.pathname.split("/")[2]] ?? []);
     }
     // So are a subject field's suggestions.
     if (method === "GET" && path.endsWith("/subject-suggestions")) {
@@ -96,7 +116,6 @@ function engine(on: any, card: unknown, builtAt: string | null = "2026-11-05T00:
     if (/^\/corpus\/[^/]+\/retract$/.test(path) && (body as { dry_run?: boolean })?.dry_run) {
       return reply(200, { retracted_ids: ["r-1", "r-2"] });
     }
-    if (path === "/subjects/relink-gated") return reply(200, { recoverable: 3 });
     return reply(200, {});
   });
   on("session.start", (_$: unknown, e: { cwd: string }) => ({ cwd: e.cwd }));
@@ -195,6 +214,41 @@ for (const [name, entry] of cards) {
   }
 }
 
+// A subjectless belief the store has a suggestion for shows it and offers
+// "Link suggested"; a refused accept links nothing and redraws.
+for (const [name, entry] of cards.filter(([, e]) => e.member?.refused)) {
+  const pid = entry.member.card.particle_ids[0];
+  const line = entry.view.refs.find((r: any) => r.type === "brief").brief.suggested[0];
+
+  test(`${name}: a suggested belief shows the suggestion and its button`, OPTIONS, async ($: any, on: any) => {
+    engine(on, entry.card);
+    await $.session.start({ cwd: "/", surface: "desktop", isInteractive: true });
+    const ui = await $.ui.mount({ ...PANE, surface: "desktop" });
+    await ui.redraw();
+    expect((await ui.find({ type: "Text", text: line }))?.text).toBe(line);
+    expect((await ui.find({ key: `member:${pid}:accept-subject` }))?.props.label).toBe("Link suggested");
+    await ui.press({ key: `member:${pid}:accept-subject` });
+    // Linked: the belief stays, marked, and the suggestion is answered.
+    expect(await ui.find({ key: `member:${pid}:accept-subject` })).toBeUndefined();
+    expect(await ui.find({ type: "Text", text: line })).toBeUndefined();
+    await ui.unmount();
+  });
+
+  test(`${name}: a refused accept writes nothing and drops the stale suggestion`, OPTIONS, async ($: any, on: any) => {
+    const eng = engine(on, entry.card);
+    eng.answer = (req: Req) => (req.path.endsWith("/subjects/accept") ? entry.member.refused.answer : undefined);
+    await $.session.start({ cwd: "/", surface: "desktop", isInteractive: true });
+    const ui = await $.ui.mount({ ...PANE, surface: "desktop" });
+    await ui.redraw();
+    await ui.press({ key: `member:${pid}:accept-subject` });
+    expect(eng.requests).toEqual(asThisClient(entry.member.refused.requests));
+    expect(await ui.find({ key: `brief:${entry.card.key}:${pid}` })).toBeUndefined();
+    const notice = entry.member.refused.result.notice;
+    expect((await ui.find({ type: "Text", text: notice }))?.text).toBe(notice);
+    await ui.unmount();
+  });
+}
+
 // A belief's form opens in that belief's box, so the operator sees which
 // belief it is about, with one confirm button (owner's live run, 2026-11-07).
 
@@ -233,6 +287,8 @@ for (const [name, entry] of cards.filter(([, e]) => e.member)) {
 // --- Assign subject's search (the owner's live run, 2026-11-07) -----------
 
 const SOURCE = (contract.cards as Record<string, any>)["10-subjectless_source"];
+// The card with no suggested belief: every belief it names is a row.
+const PLAIN = (contract.cards as Record<string, any>)["28-subjectless_source"];
 
 async function openAssign($: any, on: any): Promise<{ ui: any; eng: Engine; pid: string }> {
   const eng = engine(on, SOURCE.card);
@@ -273,7 +329,7 @@ test("text edited after a pick assigns by name", OPTIONS, async ($: any, on: any
   await ui.unmount();
 });
 
-test("an assigned belief stays, marked, with Edit to correct it", OPTIONS, async ($: any, on: any) => {
+test("with an engine before, an assigned belief keeps Edit to correct it", OPTIONS, async ($: any, on: any) => {
   const { ui, pid } = await openAssign($, on);
   await ui.input({ key: "input:subject", text: "partic", kind: "change" });
   await ui.redraw();
@@ -286,6 +342,61 @@ test("an assigned belief stays, marked, with Edit to correct it", OPTIONS, async
   expect(await ui.find({ key: `member:${pid}:retract` })).toBeUndefined();
   // The card stays, with its own actions, while a belief is left to handle.
   expect(await ui.find({ key: `act:${SOURCE.card.key}:next-card` })).toBeUndefined();
+  await ui.unmount();
+});
+
+/** The engine's answers once it has the change-subject routes: an assign and a change name their events. */
+function subjectWrites(eng: Engine): void {
+  eng.answer = (req) => {
+    if (req.path.endsWith("/subjects")) {
+      return { status: 200, body: { asserted_particle_id: "p", verdict: "SUBJECT_ASSIGNED", event_id: "ev-assign", subject_id: SUBJECTS[0].id } };
+    }
+    if (req.path.endsWith("/subjects/change")) {
+      return { status: 200, body: { particle_id: "p", event_id: "ev-change", before: [SUBJECTS[0].id], after: [SUBJECTS[1].id], added_subject_id: SUBJECTS[1].id, added_subject_name: "Particles spec", subjectless: false } };
+    }
+    if (req.path.endsWith("/subjects/undo")) {
+      return { status: 200, body: { particle_id: "p", event_id: "ev-undo", before: [], after: [], subjectless: true } };
+    }
+    return undefined;
+  };
+}
+
+async function assignByPick(ui: any): Promise<void> {
+  await ui.input({ key: "input:subject", text: "partic", kind: "change" });
+  await ui.redraw();
+  await ui.press({ key: `pick:subject:${SUBJECTS[0].id}` });
+  await ui.press({ key: "form:confirm" });
+}
+
+test("an assigned belief offers Change subject and Undo, and Undo returns it", OPTIONS, async ($: any, on: any) => {
+  const { ui, eng, pid } = await openAssign($, on);
+  subjectWrites(eng);
+  await assignByPick(ui);
+  expect(await ui.find({ key: `member:${pid}:change-subject` })).toBeDefined();
+  expect(await ui.find({ key: `member:${pid}:undo-subject` })).toBeDefined();
+  expect(await ui.find({ key: `member:${pid}:supersede` })).toBeUndefined();
+  await ui.press({ key: `member:${pid}:undo-subject` });
+  expect(eng.requests.at(-1)).toEqual({ method: "POST", path: `/particles/${pid}/subjects/undo`, body: { event_id: "ev-assign" } });
+  // Subjectless again: the mark goes and the belief offers Assign subject.
+  expect(await ui.find({ type: "Text", text: "✓ Subject assigned: Particles" })).toBeUndefined();
+  expect(await ui.find({ key: `member:${pid}:assign-subject` })).toBeDefined();
+  await ui.unmount();
+});
+
+test("Change subject replaces the assigned link and marks the belief changed", OPTIONS, async ($: any, on: any) => {
+  const { ui, eng, pid } = await openAssign($, on);
+  subjectWrites(eng);
+  await assignByPick(ui);
+  await ui.press({ key: `member:${pid}:change-subject` });
+  await ui.input({ key: "input:subject", text: "Particles spec", kind: "change" });
+  await ui.press({ key: "form:confirm" });
+  expect(eng.requests.at(-1)).toEqual({
+    method: "POST",
+    path: `/particles/${pid}/subjects/change`,
+    body: { from_subject_id: SUBJECTS[0].id, to_subject_name: "Particles spec" },
+  });
+  const mark = "✓ Subject changed: Particles spec";
+  expect((await ui.find({ type: "Text", text: mark }))?.text).toBe(mark);
   await ui.unmount();
 });
 
@@ -442,9 +553,9 @@ async function treeSize(ui: any): Promise<number> {
 test("Show all pages a source card's beliefs, inside the pane's size bound", OPTIONS, async ($: any, on: any) => {
   // As many beliefs as the live card held, with claims of ordinary length.
   const extra = Array.from({ length: 220 }, (_, i) => `99999999-0000-4000-8000-${String(i).padStart(12, "0")}`);
-  const card = { ...SOURCE.card, particle_ids: [...SOURCE.card.particle_ids, ...extra] };
+  const card = { ...PLAIN.card, particle_ids: [...PLAIN.card.particle_ids, ...extra] };
   const ids: string[] = card.particle_ids;
-  const briefs = SOURCE.card.particles as { particle_id: string }[];
+  const briefs = PLAIN.card.particles as { particle_id: string }[];
   const claim = (i: number) => `Belief ${i}. ${"A claim of ordinary length about the store. ".repeat(4)}`;
   const full = { ...card, particles: ids.map((id, i) => ({ ...briefs[0], particle_id: id, content: claim(i) })) };
   const eng = engine(on, card);
@@ -487,9 +598,9 @@ test("Show all pages a source card's beliefs, inside the pane's size bound", OPT
 
 test("the pager and Show all wait while a belief's form is open", OPTIONS, async ($: any, on: any) => {
   const extra = Array.from({ length: 40 }, (_, i) => `99999999-0000-4000-8000-${String(i).padStart(12, "0")}`);
-  const card = { ...SOURCE.card, particle_ids: [...SOURCE.card.particle_ids, ...extra] };
+  const card = { ...PLAIN.card, particle_ids: [...PLAIN.card.particle_ids, ...extra] };
   const ids: string[] = card.particle_ids;
-  const briefs = SOURCE.card.particles as { particle_id: string }[];
+  const briefs = PLAIN.card.particles as { particle_id: string }[];
   const full = { ...card, particles: ids.map((id, i) => ({ ...briefs[0], particle_id: id, content: `Belief ${i}` })) };
   const eng = engine(on, card);
   eng.answer = (req) =>
@@ -514,13 +625,116 @@ test("the pager and Show all wait while a belief's form is open", OPTIONS, async
   await ui.unmount();
 });
 
+// --- The beliefs the engine has a suggestion for ----------------
+
+const FOLDED = SOURCE.others;
+
+test("a card with suggestions folds the others under one line, and offers no dismiss", OPTIONS, async ($: any, on: any) => {
+  const eng = engine(on, SOURCE.card);
+  eng.answer = (req) => (req.method === "GET" && req.path === FOLDED.open.path ? { status: 200, body: FOLDED.card } : undefined);
+  await $.session.start({ cwd: "/", surface: "desktop", isInteractive: true });
+  const ui = await $.ui.mount({ ...PANE, surface: "desktop" });
+  await ui.redraw();
+  const line = SOURCE.view.refs.find((r: any) => r.type === "others").label;
+  const fold = `others:${SOURCE.card.key}`;
+  expect((await ui.find({ key: fold }))?.props.label).toBe(`▸ ${line}`);
+  const others: string[] = FOLDED.dismiss.result.dismissed;
+  let drawn = await keys(ui);
+  expect(drawn).not.toContain(`act:${SOURCE.card.key}:dismiss`);
+  expect(drawn).not.toContain(`member:${others[0]}:assign-subject`);
+
+  await ui.press({ key: fold });
+  await ui.redraw();
+  expect(eng.requests).toEqual([FOLDED.open]);
+  expect((await ui.find({ key: fold }))?.props.label).toBe(`▾ ${line}`);
+  drawn = await keys(ui);
+  expect(drawn).toContain(`act:${SOURCE.card.key}:dismiss`);
+  for (const id of others) expect(drawn).toContain(`member:${id}:assign-subject`);
+
+  // Dismiss names only the beliefs with no suggestion, and the card stays.
+  eng.requests.length = 0;
+  await ui.press({ key: `act:${SOURCE.card.key}:dismiss` });
+  await ui.redraw();
+  expect(eng.requests).toEqual(FOLDED.dismiss.requests);
+  drawn = await keys(ui);
+  expect(drawn).not.toContain(fold);
+  expect(drawn).not.toContain(`act:${SOURCE.card.key}:dismiss`);
+  expect(drawn).not.toContain(`member:${others[0]}:assign-subject`);
+  expect(drawn).toContain(`member:${SOURCE.card.particles[0].particle_id}:accept-subject`);
+  expect((await ui.find({ type: "Text", text: FOLDED.after.diagnostic }))?.text).toBe(FOLDED.after.diagnostic);
+  await ui.unmount();
+});
+
+for (const [name, entry] of cards.filter(([, e]) => e.nearby?.press)) {
+  test(`${name}: a row's subject button assigns that subject with no form`, OPTIONS, async ($: any, on: any) => {
+    const eng = engine(on, entry.card);
+    eng.nearby = entry.nearby.answers;
+    await $.session.start({ cwd: "/", surface: "desktop", isInteractive: true });
+    const ui = await $.ui.mount({ ...PANE, surface: "desktop" });
+    await ui.redraw();
+    await ui.redraw();
+    // One read per row drawn, never more than three subjects asked for.
+    expect(eng.nearbyReads.sort()).toEqual(entry.nearby.fetch.map((r: Req) => r.path).sort());
+    const row = entry.nearby.view.refs.find((r: any) => r.type === "brief" && (r.subjects ?? []).length);
+    for (const n of row.subjects) {
+      expect((await ui.find({ key: `nearby:${row.brief.particleId}:${n.subjectId}` }))?.props.label).toBe(n.label);
+    }
+    const pick = entry.nearby.pick;
+    await ui.press({ key: `nearby:${row.brief.particleId}:${pick.subjectId}` });
+    await ui.redraw();
+    expect(await keys(ui)).not.toContain("form:confirm");
+    expect(eng.requests).toEqual(entry.nearby.press.requests);
+    if (entry.card.kind === "subjectless_source") {
+      // The row stays, marked, with Change subject and Undo.
+      const mark = `✓ Subject assigned: ${pick.name}`;
+      expect((await ui.find({ type: "Text", text: mark }))?.text).toBe(mark);
+    }
+    await ui.unmount();
+  });
+}
+
+test("a failed nearby read leaves the row usable", OPTIONS, async ($: any, on: any) => {
+  const eng = engine(on, SOURCE.card);
+  eng.nearbyStatus = 500;
+  await $.session.start({ cwd: "/", surface: "desktop", isInteractive: true });
+  const ui = await $.ui.mount({ ...PANE, surface: "desktop" });
+  await ui.redraw();
+  await ui.redraw();
+  const pid = SOURCE.card.particles[0].particle_id;
+  const drawn = await keys(ui);
+  expect(drawn.filter((k: string) => k.startsWith("nearby:"))).toEqual([]);
+  expect(drawn).toContain(`member:${pid}:assign-subject`);
+  expect(drawn).toContain(`member:${pid}:accept-subject`);
+  // Each row asked once: a redraw does not ask again.
+  expect(eng.nearbyReads).toHaveLength(SOURCE.card.particles.length);
+  await ui.unmount();
+});
+
+test("the subjectless cards with no suggestion are counted in one line", OPTIONS, async ($: any, on: any) => {
+  const eng = engine(on, SOURCE.card);
+  eng.onRequest = { subjectless_source: 40, no_subject: 2 };
+  await $.session.start({ cwd: "/", surface: "desktop", isInteractive: true });
+  const ui = await $.ui.mount({ ...PANE, surface: "desktop" });
+  await ui.redraw();
+  const line =
+    "42 cards of claims with no subject and no suggestion are listed only on request. Choose the kind in the filter to list them.";
+  expect((await ui.find({ type: "Text", text: line }))?.text).toBe(line);
+  await ui.unmount();
+});
+
 // --- Assign subject's suggestions --------------------------------
+
+/** The form's "Suggested" heading; a belief's own suggestion line starts with the same word. */
+async function heading(ui: any): Promise<string | undefined> {
+  const all = await ui.findAll({ type: "Text", text: "Suggested" });
+  return all.map((t: { text: string }) => t.text).find((t: string) => t === "Suggested");
+}
 
 test("the form opens with suggestions, each saying why, and a pick assigns by id", OPTIONS, async ($: any, on: any) => {
   const { ui, eng, pid } = await openAssign($, on);
   await ui.redraw();
   expect(eng.all).toContainEqual({ method: "GET", path: `/particles/${pid}/subject-suggestions` });
-  expect((await ui.find({ type: "Text", text: "Suggested" }))?.text).toBe("Suggested");
+  expect(await heading(ui)).toBe("Suggested");
   expect((await ui.find({ key: "pick:subject:33333333-3333-4333-8333-333333333333" }))?.props.label).toBe("○ Gate checks");
   expect((await ui.find({ type: "Text", text: "concept · named in the claim" }))?.text).toBe("concept · named in the claim");
   expect((await ui.find({ type: "Text", text: "software · on 4 similar beliefs" }))?.text).toBe("software · on 4 similar beliefs");
@@ -538,12 +752,12 @@ test("typing replaces the suggestions with matches, and clearing brings them bac
   await ui.redraw();
   await ui.input({ key: "input:subject", text: "spec", kind: "change" });
   await ui.redraw();
-  expect(await ui.find({ type: "Text", text: "Suggested" })).toBeUndefined();
+  expect(await heading(ui)).toBeUndefined();
   expect((await ui.find({ key: `pick:subject:${SUBJECTS[1].id}` }))?.props.label).toBe("○ Particles spec");
   expect(await ui.find({ key: "pick:subject:33333333-3333-4333-8333-333333333333" })).toBeUndefined();
   await ui.input({ key: "input:subject", text: "", kind: "change" });
   await ui.redraw();
-  expect((await ui.find({ type: "Text", text: "Suggested" }))?.text).toBe("Suggested");
+  expect(await heading(ui)).toBe("Suggested");
   expect(await ui.find({ key: "pick:subject:33333333-3333-4333-8333-333333333333" })).toBeDefined();
   await ui.unmount();
 });
@@ -576,5 +790,43 @@ test("the form does not repeat the claim the card shows above it", OPTIONS, asyn
   const claim: string = SOURCE.card.particles[0].content;
   const texts = JSON.stringify(await ui.find({ key: "form" }));
   expect(texts.includes(claim)).toBe(false);
+  await ui.unmount();
+});
+
+// A demotion card's retirement record is rarely needed: it is one line until
+// the operator opens it, and each claim it names is one press from its page.
+const DEMOTION = (contract.cards as Record<string, any>)["21-demotion"];
+
+test("a demotion card folds its retirement record and links each claim", OPTIONS, async ($: any, on: any) => {
+  engine(on, DEMOTION.card);
+  await $.session.start({ cwd: "/", surface: "desktop", isInteractive: true });
+  const ui = await $.ui.mount({ ...PANE, surface: "desktop" });
+  await ui.redraw();
+  const key: string = DEMOTION.card.key;
+  const fold = DEMOTION.view.refs.find((r: any) => r.type === "details");
+  const lines: string[] = fold.lines.map((line: any[]) => line.map((p) => p.text).join(""));
+  const [retired, replacement]: string[] = DEMOTION.card.particle_ids;
+
+  // The card does not repeat the claims above their boxes.
+  expect(DEMOTION.view.diagnostic).toBe("");
+  expect(await ui.find({ type: "Text", text: DEMOTION.card.diagnostic })).toBeUndefined();
+  /** How many links under `node` open `pid`'s page. */
+  const linksTo = (node: unknown, pid: string): number =>
+    JSON.stringify(node).split(`/app#/browse?particle_id=${pid}"`).length - 1;
+  // Each box links to its claim's own page.
+  for (const pid of [retired, replacement]) {
+    expect(linksTo(await ui.find({ key: `brief:${key}:${pid}` }), pid)).toBe(1);
+  }
+  // Folded: the summary alone.
+  expect((await ui.find({ key: `details:${key}:toggle` }))?.props.label).toBe(`▸ ${fold.summary}`);
+  expect(await ui.find({ type: "Text", text: lines[0] })).toBeUndefined();
+  expect(linksTo(await ui.find({ key: `details:${key}` }), retired)).toBe(0);
+
+  await ui.press({ key: `details:${key}:toggle` });
+  expect((await ui.find({ key: `details:${key}:toggle` }))?.props.label).toBe(`▾ ${fold.summary}`);
+  for (const line of lines) expect((await ui.find({ type: "Text", text: line }))?.text).toBe(line);
+  for (const pid of [retired, replacement]) {
+    expect(linksTo(await ui.find({ key: `details:${key}` }), pid)).toBe(1);
+  }
   await ui.unmount();
 });

@@ -27,6 +27,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from particles.core.open_enum import is_recognised
 from particles.core.schema import (
     AsOfNote,
     AsOfSuccessor,
@@ -341,6 +342,8 @@ async def _default_filters(
     if not request.include_non_asserted:
         particles = [p for p in particles if not is_non_asserted(p.properties)]
     particles = [p for p in particles if not has_stance_marker(p)]
+    # A type this SDK does not know is no candidate.
+    particles = [p for p in particles if is_recognised(p.particle_type)]
     if request.uncertainty_nature:
         particles = [p for p in particles if p.uncertainty_nature == request.uncertainty_nature]
     if request.assertion_modality is not None:

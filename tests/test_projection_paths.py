@@ -396,3 +396,87 @@ class TestContainedWrite:
         with pytest.raises(OSError, match="symlink"):
             write_text_no_follow(tmp_path / "root" / "link", "x\n", root=tmp_path / "root")
         assert target.read_text(encoding="utf-8") == "keep\n"
+
+
+# ---------------------------------------------------------------------------
+# The repository's own git directory is out of reach (RC5)
+# ---------------------------------------------------------------------------
+
+
+def _git_dir(repo: Path, how: str) -> Path:
+    """Give ``repo`` a git directory kept ``how``, holding the owner's config; return it."""
+    where = repo / (".git" if how == "directory" else "gitdata")
+    where.mkdir()
+    (where / "config").write_text("OWNER-CONFIG\n", encoding="utf-8")
+    if how == "link":
+        (repo / ".git").symlink_to("gitdata")
+    elif how == "file":
+        (repo / ".git").write_text("gitdir: gitdata\n", encoding="utf-8")
+    return where
+
+
+#: How the git directory is kept, and a manifest path that reaches into it.
+_GIT_PATHS = [
+    ("directory", ".git/config"),
+    ("directory", ".GIT/config"),
+    ("directory", "docs/link/config"),
+    ("link", ".git/config"),
+    ("link", "gitdata/config"),
+    ("file", "gitdata/config"),
+]
+
+
+@pytest.mark.parametrize(("how", "named"), _GIT_PATHS)
+def test_a_manifest_neither_reads_nor_writes_the_git_directory(
+    layout: tuple[Path, Path], how: str, named: str
+) -> None:
+    repo, _ = layout
+    where = _git_dir(repo, how)
+    (repo / "docs").mkdir()
+    (repo / "docs" / "link").symlink_to(where)
+    (repo / "frag.md").write_text("fragment text\n", encoding="utf-8")
+    manifest = repo / "doc.yaml"
+
+    manifest.write_text(f"name: doc\noutput: {named}\nsections:\n  - block: frag.md\n")
+    said = _project(str(manifest))
+    assert "git directory" in said and named not in said
+    assert (where / "config").read_text(encoding="utf-8") == "OWNER-CONFIG\n"
+
+    manifest.write_text(f"name: doc\noutput: out.md\nsections:\n  - block: {named}\n")
+    assert "git directory" in _project(str(manifest))
+    assert not (repo / "out.md").exists()
+
+
+@pytest.mark.parametrize("named", [".git", "nested/.git/config", ".git/new/deep.md"])
+def test_a_git_path_that_does_not_exist_yet_is_refused(
+    layout: tuple[Path, Path], named: str
+) -> None:
+    """A missing ``.git``, a nested checkout's, and a directory the write would create."""
+    repo, _ = layout
+    with pytest.raises(ManifestPathError, match="git directory"):
+        resolve_manifest_path(named, against=repo, root=repo, allow_outside=False, what="output")
+    with pytest.raises(OSError, match="git directory"):
+        write_text_no_follow(repo / named, "x", root=repo)
+    assert not (repo / ".git").exists() and not (repo / "nested").exists()
+
+
+@pytest.mark.parametrize("named", [".gitignore", ".github/doc.md", "my.git/doc.md", "git/doc.md"])
+def test_names_that_only_resemble_a_git_directory_are_written(
+    layout: tuple[Path, Path], named: str
+) -> None:
+    repo, _ = layout
+    _git_dir(repo, "directory")
+    path = resolve_manifest_path(named, against=repo, root=repo, allow_outside=False, what="output")
+    write_text_no_follow(path, "text\n", root=repo)
+    assert path.read_text(encoding="utf-8") == "text\n"
+
+
+def test_a_snapshot_named_into_the_git_directory_is_refused(layout: tuple[Path, Path]) -> None:
+    """The snapshot's file name comes from the manifest's ``name:`` field."""
+    repo, _ = layout
+    where = _git_dir(repo, "directory")
+    (repo / "frag.md").write_text("fragment text\n", encoding="utf-8")
+    manifest = repo / "doc.yaml"
+    manifest.write_text("name: .git/x\noutput: out.md\nsections:\n  - block: frag.md\n")
+    _project(str(manifest))
+    assert [p.name for p in where.iterdir()] == ["config"]

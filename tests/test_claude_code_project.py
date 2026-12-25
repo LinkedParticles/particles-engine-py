@@ -588,11 +588,12 @@ class TestProjectKeyCollisions:
         assert recorded_project_roots(key) == sorted([str(one), str(two)])
 
     def test_the_record_is_owner_only(self, state: Path, tmp_path: Path) -> None:
-        from particles.api.cli._claude_code import project_roots_path, record_project_root
+        from particles.api.cli._claude_code import record_project_root
+        from particles.api.cli._project_identity import diagnostic_root_paths
 
         key = claude_project_slug(tmp_path / "repo")
         record_project_root(key, tmp_path / "repo")
-        assert project_roots_path(key).stat().st_mode & 0o777 == 0o600
+        assert diagnostic_root_paths(key)[0].stat().st_mode & 0o777 == 0o600
 
     @pytest.mark.parametrize("key", ["", "..", "../escape", "a/b"])
     def test_a_key_no_slug_can_be_is_never_written(
@@ -605,9 +606,10 @@ class TestProjectKeyCollisions:
         assert not state.exists()
 
     def test_an_unreadable_record_reads_as_none(self, state: Path) -> None:
-        from particles.api.cli._claude_code import project_roots_path, recorded_project_roots
+        from particles.api.cli._claude_code import recorded_project_roots
+        from particles.api.cli._project_identity import diagnostic_root_paths
 
-        path = project_roots_path("-x")
+        path = diagnostic_root_paths("-x")[0]
         path.parent.mkdir(parents=True)
         path.write_text("{not json")
         assert recorded_project_roots("-x") == []

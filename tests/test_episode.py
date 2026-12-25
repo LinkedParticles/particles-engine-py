@@ -32,11 +32,14 @@ from particles.core.episode import (
     episode_shadow,
     fold_entry,
     fold_stamp,
+    left_out_of_subject_cards,
     parse_reading,
     reading_of,
     reading_verdict,
+    session_bound_stamps,
     shapes,
     stamp_for,
+    subjectless_shadow,
 )
 from particles.core.ladders import CREDIT, SESSION_ANCHOR, SHAPE, episode_ladder
 from particles.core.rung_ladder import CostClass, EpisodeVerdict, QuestionKind, RungStamp, settle
@@ -216,3 +219,81 @@ class TestFold:
         rest = shadow.entries[f"rest:{REGEN}"]
         assert rest["withheld"] == {"contradiction": 1} and rest["admitted"] is False
         assert shadow.as_dict()["admitted_net"] == 0
+
+
+class TestSubjectlessShadow:
+    """What each rung reads among the subjectless cards' members (stage 1)."""
+
+    def test_each_rung_is_counted_on_its_own_and_the_union_once(self) -> None:
+        claims = {
+            # Read session-bound by the stored reading and by the shape rung.
+            "both": _claim("both", {"e1"}, SB, content="PR #1 is open"),
+            # Read by the stored reading alone.
+            "reading": _claim("reading", {"e1"}, SB),
+            # No reading: the anchor rung alone reads it.
+            "anchor": _claim("anchor", {"e2"}, None, basis="session"),
+            "standing": _claim("standing", {"e2"}, ST),
+            "quiet": _claim("quiet", {"e3"}, None),
+        }
+        count = subjectless_shadow(
+            ["both", "reading", "anchor", "standing", "quiet", "from-a-file"],
+            ["both", "from-a-file", "not-a-member"],
+            claims,
+            unread=["anchor", "quiet", "not-a-member"],
+        )
+        assert (count.members, count.asked, count.no_reading, count.suggested) == (6, 5, 2, 2)
+        assert count.rungs == {
+            REGEN: {"session_bound": 2, "suggested": 1, "unsuggested": 1},
+            str(SESSION_ANCHOR.stamp): {"session_bound": 1, "suggested": 0, "unsuggested": 1},
+            str(SHAPE.stamp): {"session_bound": 1, "suggested": 1, "unsuggested": 0},
+        }
+        assert (count.session_bound, count.session_bound_suggested) == (3, 1)
+        assert count.as_dict()["rungs"] == {k: dict(v) for k, v in count.rungs.items()}
+
+    def test_a_credited_claim_is_read_by_no_rung(self) -> None:
+        credited = _claim("c", {"e1"}, SB, content="PR #1 is open", credited=True, basis="session")
+        assert session_bound_stamps(credited.settled) == ()
+        count = subjectless_shadow(["c"], [], {"c": credited})
+        assert count.session_bound == 0 and count.rungs == {}
+
+    def test_a_standing_reading_still_shows_what_the_shadow_rungs_said(self) -> None:
+        claim = _claim("s", {"e1"}, ST, content="PR #1 is open")
+        assert session_bound_stamps(claim.settled) == (SHAPE.stamp,)
+
+
+class TestLeftOutOfSubjectCards:
+    """Which subjectless claims an admitted stamp keeps off the subject cards."""
+
+    def _claims(self) -> dict[str, EpisodeClaim]:
+        return {
+            "bound": _claim("bound", {"e1"}, SB),
+            "standing": _claim("standing", {"e1"}, ST),
+            "other-stamp": _claim(
+                "other-stamp", {"e1"}, EpisodeReading(EpisodeVerdict.SESSION_BOUND, EXTRACT)
+            ),
+            "credited": _claim("credited", {"e1"}, SB, credited=True),
+            "asserted": _claim("asserted", {"e1"}, SB, asserted=True),
+            "suggested": _claim("suggested", {"e1"}, SB),
+            "shape-only": _claim("shape-only", {"e1"}, None, content="PR #1 is open"),
+        }
+
+    def test_nothing_is_left_out_with_no_admitted_stamp(self) -> None:
+        claims = self._claims()
+        assert left_out_of_subject_cards(claims, [], claims, []) == frozenset()
+
+    def test_only_an_admitted_stamp_leaves_out_and_a_suggestion_keeps(self) -> None:
+        claims = self._claims()
+        out = left_out_of_subject_cards([*claims, "from-a-file"], ["suggested"], claims, [REGEN])
+        # A credited or asserted claim settles STANDING before the reading is
+        # read; a claim with any non-session source is not among the asked.
+        assert out == {"bound"}
+
+    def test_a_credited_claim_stays_whatever_its_reading_says(self) -> None:
+        claims = self._claims()
+        every = [REGEN, EXTRACT, str(SHAPE.stamp), str(SESSION_ANCHOR.stamp)]
+        assert "credited" not in left_out_of_subject_cards(["credited"], [], claims, every)
+
+    def test_an_admitted_shadow_rung_leaves_out_what_it_reads(self) -> None:
+        claims = self._claims()
+        out = left_out_of_subject_cards(claims, [], claims, [str(SHAPE.stamp)])
+        assert out == {"shape-only"}

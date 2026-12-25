@@ -15,6 +15,7 @@ import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from particles.corpus.fetch import FetchedSource
 from particles.extraction.nomisma import _NOMISMA_URL_RE, SOURCE_TYPE
 
 log = logging.getLogger(__name__)
@@ -26,7 +27,7 @@ class NomismaImporter:
     def accepts_url(self, url: str) -> bool:
         return bool(_NOMISMA_URL_RE.match(url))
 
-    async def refetch(self, uri_r: str) -> bytes:
+    async def refetch(self, uri_r: str) -> FetchedSource:
         """Fetch the concept again for ``particles corpus refresh``.
 
         The URI-R is the concept IRI, an identifier stored in ``http://`` form;
@@ -35,7 +36,7 @@ class NomismaImporter:
         m = _NOMISMA_URL_RE.match(uri_r)
         if m is None:
             raise ValueError(f"Not a recognised Nomisma concept URI: {uri_r}")
-        return await _fetch_jsonld(m.group(1))
+        return FetchedSource(await _fetch_jsonld(m.group(1)), None, None)
 
     async def deposit(
         self,

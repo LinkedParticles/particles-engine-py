@@ -42,11 +42,13 @@ $ particles [OPTIONS] COMMAND [ARGS]...
 * `engine`: Remote engine server.
 * `events`: Inspect the operator event log.
 * `extractor`: Manage extractor registry (Extension A).
+* `graph`: Write and clear the titles of a subject's...
 * `hook`: Machine-facing Claude Code lifecycle hooks...
 * `import`: Bulk-onboard existing knowledge bases...
 * `inbox`: Process URLs queued from an iOS Shortcut...
 * `init`: Install (or remove) an agent-harness...
 * `interchange`: Export / import portable store bundles...
+* `labels`: Record the owner's labels and read the...
 * `links`: Manage typed relations between particles...
 * `mcp`: Model Context Protocol server (read-only,...
 * `memory`: Agent-memory maintenance (ADR...
@@ -83,7 +85,7 @@ $ particles db [OPTIONS] {action} [target]
 
 **Options**:
 
-* `--force`: init: drop every particle-store table (preserving the corpus, the blob store and the session-exposure record) and rebuild from scratch. this is the upgrade path across a SCHEMA_VERSION major bump. Confirms before dropping.
+* `--force`: init: drop every particle-store table (preserving the corpus, the blob store, the session-exposure record, the history log and each subject's first placement) and rebuild from scratch. this is the upgrade path across a SCHEMA_VERSION major bump. Confirms before dropping.
 * `--origin-preview`: init: print how many file:// entries the one-time origin stamp would mark as this host's files, by class, and change nothing (no migration either). Run it before the first init that stamps, on the machine whose files the store tracks.
 * `--help`: Show this message and exit.
 
@@ -216,6 +218,7 @@ $ particles lint [OPTIONS]
 
 * `--fix / --no-fix`: Apply auto-fixable status transitions (STALENESS, RETRACTION_CASCADE, CORPUS_LINK_INTEGRITY).  [default: no-fix]
 * `--semantic / --no-semantic`: Run LLM-assisted semantic checks (slower)  [default: no-semantic]
+* `--verify / --no-verify`: With --semantic, read each contradiction flag a second time and show an unconfirmed flag as CONTRADICTION_UNCONFIRMED at WARNING. --no-verify skips the second readings and reports every flag as CONTRADICTION at ERROR.  [default: verify]
 * `--output-format <str>`: Output format: markdown or json  [default: markdown]
 * `-v, --verbose`: Show all findings in full
 * `--category <str>`: Restrict --verbose output to one finding_type (e.g. STALENESS, GRANULARITY_VIOLATION_CANDIDATE)
@@ -327,10 +330,11 @@ $ particles reconcile [OPTIONS]
 
 Show the extraction quality dashboard.
 
-Displays calibration source distribution, corpus snapshot status,
-subject coverage metrics, recorded LLM spend, and the curation queue's
-precision over the default window. No LLM calls, just an instant read
-from the DB.
+Displays particle counts by status, calibration source distribution,
+corpus snapshot status, subject coverage, recorded LLM spend, the open
+curation cards by reach, and the curation queue's precision over the
+default window. No LLM calls, just an instant read from the DB. An engine
+with observability on exports the same figures as metrics on a schedule.
 For full structural and semantic diagnostics use: particles lint
 
 **Usage**:
@@ -396,7 +400,7 @@ $ particles export [OPTIONS] {format} [output]
 * `--dry-run`: Wiki: report cache hits + regen count + token estimate without writing or calling the LLM
 * `--with-synthesis`: Obsidian/Logseq: splice LLM-synthesised prose articles into per-subject notes. Requires ANTHROPIC_API_KEY. Shares the synthesis cache with the wiki exporter, so running multiple synthesising exporters pays LLM cost once per subject.
 * `--without-synthesis`: Wiki: render every article as the deterministic structured listing: no LLM call, no ANTHROPIC_API_KEY, reproducible output. Bypasses the synthesis cache so existing LLM articles are replaced.
-* `--force`: Obsidian/Logseq: export into a directory that holds Markdown files this export did not write, such as an existing vault, and overwrite any such file whose path a note takes. Without it the first export into a populated directory is refused, and a later one skips those paths. Files the export did not write are never deleted.
+* `--force`: Obsidian/Logseq: export into a directory that holds Markdown files this export did not write, such as an existing vault, and overwrite any such file whose path a note takes, along with any exported note changed since the last export. Without it the first export into a populated directory is refused, and a later one skips those paths. Files the export did not write are never deleted.
 * `--include-non-asserted`: Include non-asserted particles: a document's rejected / superseded / deferred / counterfactual prose (polarity DECLINED / HYPOTHETICAL). Excluded from the rendered surface by default; the round-trippable `interchange` export always keeps them.
 * `--subject <str>`: Graph: render one Subject's neighbourhood, given as a subject id or an exact (case-insensitive) canonical name / alias. Scope is mandatory for the graph exporter: pass exactly one of --subject or --query; a whole-store render does not exist.
 * `--query <str>`: Graph: render one query's retrieval set, the picture of the knowledge a query consults (top graph.query_top_k hits + their subjects). Mutually exclusive with --subject.
@@ -443,7 +447,7 @@ $ particles project [OPTIONS] {MANIFEST} [output]
 * `--splice REGION`: Block-splice mode: write the rendered body *between* the `<!-- BEGIN/END PROJECTED: REGION -->` sentinels in the existing output file, preserving everything outside them, instead of overwriting the whole file. The output file must already carry the sentinel pair for REGION. On a manifest with per-section `region:` bindings, renders only that region's section, the single-region re-roll path.
 * `--splice-all`: Multi-region block-splice: render every section that declares a `region:` and splice each body into its own sentinel pair in the output file, in one pass. Every derived section must declare a region.
 * `--export-corpus`: Write the manifest's sibling `<name>.corpus.jsonl` gate bundle: exactly the particles the manifest's deterministic selection requires, encoded as interchange units the drift gate's ephemeral restore consumes. No render is performed.
-* `--allow-outside-paths`: Let the manifest's own `output:` and block paths be absolute, use `..`, or resolve outside the repository that holds the manifest. Without it they are refused, because a manifest a repository ships is data. It also lets the manifest file itself resolve outside that repository. Pass it only for a manifest you wrote.
+* `--allow-outside-paths`: Let the manifest's own `output:` and block paths be absolute, use `..`, resolve outside the repository that holds the manifest, or reach into its git directory. Without it they are refused, because a manifest a repository ships is data. It also lets the manifest file itself resolve outside that repository. Pass it only for a manifest you wrote.
 * `--verbose`: Per-section progress logging.
 * `--help`: Show this message and exit.
 
@@ -458,8 +462,9 @@ nothing, naming the last.
 Exit codes: 0 means the audit completed. 1 means the report was written
 but the audit is incomplete: a harvested file produced no beliefs because
 its extraction failed (it stays pending, and re-running the same command
-retries it), or the contradiction check was skipped (no API key, or the
-LLM became unavailable, for example an exhausted credit balance). The
+retries it), the contradiction check was skipped (no API key, or the
+LLM became unavailable, for example an exhausted credit balance), or
+``--budget-usd`` stopped extraction before every file was read. The
 findings in the report still stand. 2 means the audit did not start
 (invalid options, no API key for a harvest, a missing path, nothing to
 audit, or the cost confirmation was declined).
@@ -480,6 +485,7 @@ $ particles audit [OPTIONS] [path]
 * `--max-entries <int>`: Cap harvested entries (default: audit.transcript_max_entries for transcripts; unlimited for memory files).
 * `--estimate`: Print the cost estimate (calls, tokens, a dollar range at the configured model's list price, and the expected wall time) and exit: no deposit, no LLM call. With --format json the estimate is printed as JSON.
 * `--yes`: Skip the cost-confirmation prompt.
+* `--budget-usd <float range>`: With a harvest, stop extraction before a file whose estimate would carry its spend past this many US dollars (list price). What is left stays pending and the audit is reported incomplete. Consent up to the amount, so no --yes needed.  [x>=0.0]
 * `--judge`: LLM-judge duplicate pairs (verified duplicates) instead of REPORT-mode candidates.
 * `--scope <str>`: Semantic-finding scope (contradiction probe + duplicate scan): 'harvested' (default with PATH; headline counts only pairs touching this harvest's beliefs; the store-wide duplicate total is still disclosed) or 'store' (the whole store; the re-audit default).
 * `--output <path>`: Write the Markdown report to FILE as well.
@@ -599,6 +605,8 @@ never overwrites an operator's reading.
 No reading withholds a curation card yet: each curation build only counts,
 in shadow, the pair cards a reading would fold into one card per session.
 `--sheet` writes the sample the owner labels to admit a reading's stamp.
+Each build also counts, per stamp, the claims on subjectless cards that a
+reading says report only their session's moment. No claim leaves a card.
 
 **Usage**:
 
@@ -608,13 +616,14 @@ $ particles episode [OPTIONS]
 
 **Options**:
 
-* `--scope <str>`: Which claims to read: 'cards' (the sides of the newest curation collection's pair cards, the claims a fold acts on) or 'all' (every transcript-only active claim).  [default: cards]
+* `--scope <str>`: Which claims to read: 'cards' (the sides of the newest curation collection's pair cards, the claims a fold acts on), 'subjectless' (the transcript-only claims with no subject and no stored reading) or 'all' (every transcript-only active claim).  [default: cards]
 * `--limit <int>`: Max claims to read this run (default: curation.episode.batch_limit). Use 0 for the whole backlog; the pass commits as it goes.
 * `--rate-limit-per-minute <int>`: Max reader calls per minute (default: curation.episode.rate_limit_per_minute); 0 disables the delay.
 * `--restamp`: Rewrite every reading but an operator's under the current regeneration stamp, including readings under an admitted stamp.
 * `--dry-run`: Report the backlog, the reader calls it needs, their list-price estimate and the stored readings by stamp; write nothing and call no model.
-* `--sheet <path>`: Write the labelling sheet (JSON Lines) to this path instead of reading: per stratum and stamp combination, a sample of the pair cards it would withhold. Calls no model and writes nothing to the store.
-* `--sheet-size <int>`: Cards per stratum and stamp combination on the sheet (default: curation.episode.sheet_size).
+* `--sheet <path>`: Write the labelling sheet to this path instead of reading. Calls no model and writes nothing to the store. With the 'cards' or 'all' scope it is JSON Lines: per stratum and stamp combination, a sample of the pair cards it would withhold. With the 'subjectless' scope it is a CSV for `particles labels record --question episode`: per stamp, a sample of the subjectless claims it reads as reporting only their session's moment.
+* `--sheet-size <int>`: Cards per stratum and stamp combination on the sheet, or claims per stamp on a subjectless sheet (default: curation.episode.sheet_size).
+* `--stamp <str>`: On a subjectless sheet, sample the claims of this one stamp only.
 * `--seed <int>`: The sheet's sampling seed.  [default: 20261108]
 * `-v, --verbose`: Print per-call progress.
 * `--debug`: Debug logging.
@@ -637,6 +646,7 @@ Manage subjects (canonical real-world entities).
     particles subjects delete SUBJECT_ID [--force]
     particles subjects gc [--dry-run]          (alias: prune-empty)
     particles subjects set-class SUBJECT_ID CLASS   (e.g. nmo:NumismaticObject)
+    particles subjects fill-classes [--refresh] [--dry-run]
     particles subjects split SOURCE_ID --particle PID [--particle PID ...] \
         (--new-name "Applied Optoelectronics" | --new-external-id wikidata:Q30297735) \
         [--dry-run]
@@ -644,6 +654,9 @@ Manage subjects (canonical real-world entities).
     particles subjects rebuild-aliases [--check]
     particles subjects fold-artifacts [--repo DIR] [--namespace KEY] [--apply]
     particles subjects fold-artifacts --undo EVENT_ID
+    particles subjects fold-work-ids --namespace KEY [--repo DIR | --tags F --commits F]
+        [--retire] [--apply]
+    particles subjects fold-work-ids --undo EVENT_ID
 
 **Usage**:
 
@@ -653,13 +666,14 @@ $ particles subjects [OPTIONS] [action] [rest]...
 
 **Arguments**:
 
-* `action`: Action: list, search, show, alias, accept, confirm, unlink, merge, split, delete, gc, set-class, fix-labels, find-duplicates, relink-gated, rebuild-aliases, fold-artifacts, provisional-backfill  [default: list]
+* `action`: Action: list, search, show, alias, accept, confirm, unlink, merge, split, delete, gc, set-class, fill-classes, fix-labels, find-duplicates, relink-gated, rebuild-aliases, fold-artifacts, fold-work-ids, provisional-backfill  [default: list]
 * `rest...`: Arguments for the chosen action
 
 **Options**:
 
 * `--dry-run`: Preview merge/split/gc without committing
 * `-y, --yes`: merge only: skip the confirmation prompt
+* `--refresh`: fill-classes only: refetch every linked item's class and every class label, whatever its age, under the per-run cap
 * `--force`: delete only: remove a non-phantom subject (one with ACTIVE particles)
 * `--phantoms-only`: list only: restrict to phantom subjects (zero ACTIVE particles)
 * `--provisional`: list only: the provisional Subjects agent principals minted, oldest first, each with any confirmed Subject that holds its name
@@ -672,9 +686,12 @@ $ particles subjects [OPTIONS] [action] [rest]...
 * `--sample <int range>`: relink-gated only: print this many planned relinks, for a precision check.  [default: 0; x>=0]
 * `--seed <int>`: relink-gated only: the seed that picks the --sample relinks.  [default: 0]
 * `--check`: rebuild-aliases only: report how the alias index differs from a rebuild, change nothing, and exit 1 when it does.
-* `--namespace <str>`: fold-artifacts only: the project key to fold. Defaults to the key of the --repo checkout.
-* `--repo <path>`: fold-artifacts only: a git checkout of the project. Its file list decides which bare names, partial paths and module names fold. Without it only absolute paths fold.
-* `--undo <str>`: fold-artifacts only: reverse the fold that recorded this event id.
+* `--namespace <str>`: fold-artifacts and fold-work-ids: the project key to fold. Defaults to the key of the --repo checkout.
+* `--repo <path>`: fold-artifacts and fold-work-ids: a git checkout of the project. fold-artifacts reads its file list (without it only absolute paths fold); fold-work-ids reads its origin, tags and commits.
+* `--undo <str>`: fold-artifacts and fold-work-ids: reverse the fold step that recorded this event id.
+* `--retire`: fold-work-ids only: also list (and with --apply, delete) the commit, branch and task-id Subjects. Each deletion is undoable from its event.
+* `--tags <path>`: fold-work-ids only: a file of the repository's tags, one per line (`git tag -l`), when no --repo checkout is at hand.
+* `--commits <path>`: fold-work-ids only: a file of the repository's full commit ids, one per line (`git rev-list --all`), when no --repo checkout is at hand.
 * `--help`: Show this message and exit.
 
 ## `particles benchmark`
@@ -1603,6 +1620,10 @@ conflict takes that judgment with it. A later deposit of the same claim
 then mints it ACTIVE again instead of holding it for review. The preview
 counts these before the confirm prompt.
 
+A git clone of the store made before the delete keeps the deleted text and
+the source's name. The store serves a rewritten history from then on, and
+such a clone's next pull stops and asks for a fresh clone.
+
 **Usage**:
 
 ```console
@@ -1863,6 +1884,7 @@ Gestures applied directly by `curate apply`:
   merge           a duplicate pair is one claim; link it co-evidential
   deposit         deposit a frequently cited URL into the corpus
   assign-subject  attach an unsubjected belief (--subject ID-OR-NAME)
+  accept-subject  attach the subject the listing suggests for the belief
   supersede       replace the belief with a corrected one (--content TEXT
                   --reason TEXT --confidence F)
   accept, reject  decide on a proposed generalization
@@ -1873,6 +1895,28 @@ Gestures that name another command instead:
 from the gesture log: per kind, the share of cards acted on, dismissed,
 snoozed, and never touched, and what acted and dismissed mean for that
 kind. The same block appears in `particles quality`.
+With `curation.reach.enabled`, the queue offers only awake cards: those
+with a belief a session was shown at its start, was served by a query or
+an MCP read, or used, inside `curation.reach.window_days`, or that another
+active belief is derived from. Every other open card is dormant. It stays
+open, is counted in the queue's heading, opens with `--card`, and is
+offered again once a session reaches one of its beliefs. `--dormant`
+lists the dormant cards.
+A card that asks for no decision is listed only on request. A claim the
+engine retired as replaced is already retired, and a ruling on its card
+records whether the engine was right. The queue leaves those cards out,
+says how many there are, and `--kind demotion` lists them.
+A card of claims with no subject is in the queue only while the store has
+a suggested subject for one of them. The listing shows those claims, each
+with its suggestion, and `--card KEY` lists the others. A card with no
+suggestion is counted on its own line, and `--kind subjectless_source` or
+`--kind no_subject` lists it. `dismiss` on such a card rules only on the
+claims with no suggestion.
+A claim with no subject and no suggestion that reports only its session's
+moment, such as a test run or a commit landing, is on no card once the
+stamp that read it is listed in `curation.episode.subject_admitted`. The
+queue says how many there are, `--session-bound` lists them, and each
+still opens and takes every gesture by its `no_subject` key.
 
 **Usage**:
 
@@ -1883,14 +1927,16 @@ $ particles curate [OPTIONS] COMMAND [ARGS]...
 **Options**:
 
 * `-n, --limit <int>`: Cap the cards shown (default: curation.session_size).
-* `-k, --kind <str>`: Restrict to one card kind: stale, retraction_cascade, broken_provenance, confidence_decay, recency_decay, contradiction, contested, no_subject, gated_subjects, subjectless_source, duplicate_pair, duplicate_group, uncited_url, failed_snapshots, refused_snapshots, proposed_abstraction, stale_basis, inconsistency, demotion, rank_lift.
+* `-k, --kind <str>`: Restrict to one card kind: stale, retraction_cascade, broken_provenance, confidence_decay, recency_decay, contradiction, contested, no_subject, gated_subjects, subjectless_source, duplicate_pair, duplicate_group, uncited_url, failed_snapshots, refused_snapshots, proposed_abstraction, stale_basis, inconsistency, demotion, rank_lift, update_starved, retracted_restatement, unexamined_reliance, stranded_region.
 * `--semantic`: Run the LLM-assisted finders (semantic contradiction).
 * `--refresh`: Rebuild the card collection before showing it. Slow: the structural finders re-run store-wide. Contradiction cards carry forward from the last census unless --semantic re-probes them. Run this once on a store with no collection yet; the nightly `memory consolidate` does it for you after that.
 * `--no-snapshot`: Bypass the persisted collection entirely and run the finders for this invocation without caching the result.
 * `--precision`: Instead of the queue, report how often it was right: per card kind, the cards acted on, dismissed, snoozed and never touched over a window, with the denominator. Read from the gesture log; nothing is stored. --kind narrows the table to one kind.
 * `--since <str>`: With --precision: the start of the window, as YYYY-MM-DD or an ISO timestamp (default: curation.precision_window_days before now).
 * `--format <str>`: With --precision: table (default) or json.  [default: table]
-* `--card <str>`: Show one open card by its key, with every belief it names, each with its own key. A subjectless_source card previews five of its beliefs in the queue; this lists them all.
+* `--dormant`: List the dormant cards instead of the awake ones, highest leverage first. A card is dormant when no session has reached any of its beliefs inside curation.reach.window_days. It stays open and takes the same gestures. Lists nothing unless curation.reach.enabled is set.
+* `--session-bound`: List, in place of the queue, the claims with no subject that no card asks about because they report only their session's moment, newest first, each by its no_subject key. Each still takes every gesture. A claim is left out only under a stamp listed in curation.episode.subject_admitted, and never when it has a suggested subject.
+* `--card <str>`: Show one open card by its key, with every belief it names, each with its own key. A subjectless_source card lists its beliefs with a suggested subject in the queue; this lists them all.
 * `--verbose`
 * `--debug`
 * `--help`: Show this message and exit.
@@ -1898,6 +1944,7 @@ $ particles curate [OPTIONS] COMMAND [ARGS]...
 **Commands**:
 
 * `apply`: Apply a gesture to a card from the...
+* `stitch-undo`: Reverse one merge or link taken on a...
 
 ### `particles curate apply`
 
@@ -1910,11 +1957,17 @@ Examples:
   particles curate apply snooze KEY --days 30
   particles curate apply retract KEY --reason "Superseded upstream"
   particles curate apply assign-subject KEY --subject pre-commit
+  particles curate apply accept-subject KEY
   particles curate apply supersede KEY --content "The window is 30 days."
       --reason "Changed in 1.140" --confidence 0.85
   particles curate apply resolve KEY --action BOTH_VALID --note "Different runs"
   particles curate apply merge KEY --members all
   particles curate apply split KEY --members 1a2b3c4d,5e6f7a8b
+  particles curate apply restore KEY --replacement wrong
+  particles curate apply retire KEY --members 1a2b3c4d,5e6f7a8b --preview
+  particles curate apply retire KEY --members 1a2b3c4d,5e6f7a8b
+      --reason "One session's narration"
+  particles curate apply link-subject KEY --members mention:BELIEF:SUBJECT
 
 **Usage**:
 
@@ -1924,7 +1977,7 @@ $ particles curate apply [OPTIONS] {gesture} {card_key}
 
 **Arguments**:
 
-* `gesture`: affirm | snooze | dismiss | retract | merge | split | deposit | assign-subject | supersede | accept | reject | resolve. The queue listing says what each one does to that card.  [required]
+* `gesture`: affirm | snooze | dismiss | retract | merge | split | deposit | assign-subject | accept-subject | supersede | accept | reject | resolve | restore | retire | merge-subjects | link-subject | separate. The queue listing says what each one does to that card.  [required]
 * `card_key`: The card key shown in the queue listing.  [required]
 
 **Options**:
@@ -1938,8 +1991,32 @@ $ particles curate apply [OPTIONS] {gesture} {card_key}
 * `--corpus-entry <str>`: supersede: cite an existing corpus entry as the source instead.
 * `--action <str>`: resolve: PREFER_A, PREFER_B, BOTH_VALID, DISCARD, or DEFER. The listing names the actions this conflict offers; DEFER records a note and leaves it open.
 * `--note <str>`: resolve: a note recorded on the review.
-* `--members <str>`: merge / split on a duplicate group: the members to rule on, as ids or id prefixes from the listing, comma-separated or repeated. `all` names every member of a group of ten or fewer.
+* `--members <str>`: merge / split on a duplicate group, or affirm / retire / supersede / retract on an unexamined_reliance card: the members to rule on, as ids or id prefixes from the listing, comma-separated or repeated. `all` names every member of a duplicate group of ten or fewer; an unexamined_reliance card has no such default. merge-subjects / link-subject on a stranded_region card: the one candidate id from the listing.
 * `--keep <str>`: merge on a duplicate group: the member the others are linked to. Defaults to the elected survivor among those named.
+* `--replacement <str>`: restore on a demotion card: your ruling on the replacing claim. `wrong` retracts it; `holds` keeps both claims active. Required, with no default.
+* `--preview`: retire on an unexamined_reliance card: list the members it would retract and the grounds for each, and write nothing.
+* `--help`: Show this message and exit.
+
+### `particles curate stitch-undo`
+
+Reverse one merge or link taken on a stitch card.
+
+A merge is reversed by recreating the stranded subject and moving its
+beliefs back; a link is removed again. Refused when the event is not a
+stitch card's, was already undone, or the store has moved past it.
+
+**Usage**:
+
+```console
+$ particles curate stitch-undo [OPTIONS] {event_id}
+```
+
+**Arguments**:
+
+* `event_id`: The event id a stitch card's merge-subjects or link-subject printed.  [required]
+
+**Options**:
+
 * `--help`: Show this message and exit.
 
 ## `particles engine`
@@ -2543,6 +2620,58 @@ $ particles extractor calibration-forget [OPTIONS] {extractor_id} {provider_mode
 **Options**:
 
 * `-y, --yes`: Skip the confirmation prompt (for scripted use)
+* `--help`: Show this message and exit.
+
+## `particles graph`
+
+Write and clear the titles of a subject's graph overview.
+
+**Usage**:
+
+```console
+$ particles graph [OPTIONS] COMMAND [ARGS]...
+```
+
+**Options**:
+
+* `--help`: Show this message and exit.
+
+**Commands**:
+
+* `titles`: Write a title for each group of a...
+
+### `particles graph titles`
+
+Write a title for each group of a subject's overview that has none.
+
+An overview divides a subject's neighbours into groups and captions each
+by its three most-linked members. A title is one line a model writes from
+the store's claims about a group's members. It is a caption the engine
+composed, not a belief the store holds, and the caption stays beneath it.
+
+One request covers every group of the subject that lacks a title. A group
+that already has one is left alone, so a second run sends nothing. The
+command prints its estimate and asks before it sends.
+
+A group with many lines between the groups inside it opens as those groups
+(graph.part_groups_min_crossing_lines). Each such group gets one further
+request, for the titles of the groups inside it. The estimate covers both.
+
+**Usage**:
+
+```console
+$ particles graph titles [OPTIONS] {subject}
+```
+
+**Arguments**:
+
+* `subject`: Subject id, or its exact name or alias  [required]
+
+**Options**:
+
+* `--dry-run`: Print the request count and the list-price estimate, and send nothing
+* `--clear`: Delete every stored title of the subject, and write none
+* `-y, --yes`: Skip the confirmation prompt
 * `--help`: Show this message and exit.
 
 ## `particles hook`
@@ -3171,6 +3300,95 @@ $ particles interchange restore [OPTIONS] {bundle}
 * `--trust-bundle`: Restore the server identities, the migration tag and the calibration sources as written. Only for a bundle you exported from your own store.
 * `--help`: Show this message and exit.
 
+## `particles labels`
+
+Record the owner's labels and read the admission bars.
+
+**Usage**:
+
+```console
+$ particles labels [OPTIONS] COMMAND [ARGS]...
+```
+
+**Options**:
+
+* `--help`: Show this message and exit.
+
+**Commands**:
+
+* `record`: Record a sheet's labels, taken from the...
+* `standings`: Read every label set and shadow rung on...
+* `sheet`: Draw a labelling sheet of one rung's...
+
+### `particles labels record`
+
+Record a sheet's labels, taken from the top to the first unlabelled row.
+
+**Usage**:
+
+```console
+$ particles labels record [OPTIONS] {sheet}
+```
+
+**Arguments**:
+
+* `sheet`: CSV sheet with a label column and two claim columns, or one for the episode question  [required]
+
+**Options**:
+
+* `--question <str>`: The question the labels answer: contradiction, duplicate, update, entailment, episode, told, stated, subject_identity, subject_mention  [required]
+* `--subject <str>`: The population the sheet was drawn from: a rung stamp or an admission and stratum  [required]
+* `--audits <str>`: The verdict the population holds, such as same, different or session_bound  [required]
+* `--bar <str>`: The bar the labels are read on: write@1, withhold@1  [required]
+* `--stratum <str>`: Read only the rows whose stratum column matches
+* `--help`: Show this message and exit.
+
+### `particles labels standings`
+
+Read every label set and shadow rung on its bar: admit, keep watching or rejected.
+
+**Usage**:
+
+```console
+$ particles labels standings [OPTIONS]
+```
+
+**Options**:
+
+* `--help`: Show this message and exit.
+
+### `particles labels sheet`
+
+Draw a labelling sheet of one rung's verdicts; the label column is left empty.
+
+A told rung's sheet holds its shadow pairs: label each row told or
+not_told. The still_stated rung's sheet holds each claim it
+found stated beside the passage it matched: label each row yes or no, and
+a row that cannot be told from the passage no. A stitch rung's
+sheet holds its newest yes, or no,
+answers on the current graph: label each row yes or no. Label
+from the top, then record the sheet with the ``labels record`` command
+this prints.
+
+**Usage**:
+
+```console
+$ particles labels sheet [OPTIONS] {out}
+```
+
+**Arguments**:
+
+* `out`: CSV file to write the sheet to  [required]
+
+**Options**:
+
+* `--rung <str>`: The rung to sample: a told rung's stamp, such as told-exact@1, the still_stated rung, or a stitch rung's name: alias_collision, external_ref_conflict, verbatim_identifier, identity_judge or mention_judge  [required]
+* `--question <str>`: The rung's question: told, stated, subject_identity or subject_mention. Read from the rung when left out
+* `--size <int range>`: Rows to draw  [default: 50; x>=1]
+* `--seed <int>`: Seed for a repeatable draw
+* `--verdict <str>`: A stitch rung's verdict to sample: yes (the default) or no
+* `--help`: Show this message and exit.
+
 ## `particles links`
 
 Manage typed relations between particles (e.g. co-evidential links).
@@ -3266,11 +3484,11 @@ $ particles links suggest [OPTIONS]
 
 **Options**:
 
-* `--subject <str>`: Restrict to one Subject (ID, ID prefix, or name).
-* `--all`: Scan every Subject. Mutually exclusive with --subject.
+* `--subject <str>`: Keep the pairs with a claim linked to this Subject (ID, ID prefix, or name).
+* `--all`: Scan the whole store. Mutually exclusive with --subject.
 * `--threshold <float range>`: Cosine-similarity floor (default: links_suggest.candidate_threshold).  [0.0<=x<=1.0]
-* `--llm-judge`: Send each Subject's candidate cluster to the LLM for per-pair verdicts.
-* `--apply`: Implies --llm-judge; auto-link PARAPHRASE pairs (needs --yes past the cap).
+* `--llm-judge`: Send the candidate pairs to the LLM for per-pair verdicts.
+* `--apply`: Implies --llm-judge; auto-link PARAPHRASE pairs that share a Subject (needs --yes past the cap).
 * `--yes`: Confirm --apply when it would link more than apply_confirm_threshold pairs.
 * `--output-format <str>`: Output format: markdown or json  [default: markdown]
 * `--help`: Show this message and exit.
@@ -3450,6 +3668,7 @@ $ particles memory [OPTIONS] COMMAND [ARGS]...
 * `serve`: Serve the reference memory-server...
 * `tools`: Print the façade's tool surface: name,...
 * `sweep-owner-lift`: Sweep the owner-relevance rank-lift and...
+* `purge-questions`: Remove kept question text from the...
 
 ### `particles memory rebuild-utility`
 
@@ -3486,9 +3705,9 @@ Mark a belief useful: the explicit utility gesture.
 
 Use this for the beliefs the transcript miner cannot see: prohibitions
 ("never do X") and design stances, which you comply with by *not* acting and
-which therefore leave no tool-call trace. One press is worth
-`utility.explicit_weight` mined events, because the miner fires once per
-session while you fire once. It is capped at one credit per belief per
+which therefore leave no tool-call trace. One press lifts a belief with no
+other use by `utility.explicit_target_lift` in the ranking, whatever the
+rank-lift is set to. It is capped at one credit per belief per
 day, so pressing twice is recorded but not double-counted.
 
 This lifts the belief in the projection and digest **ranking only**. It never
@@ -3711,6 +3930,10 @@ is inside it.
 consolidation monitor does, so a verdict it recorded reproduces
 by hand.
 
+`--press` simulates one `memory useful` press on each named belief and
+reports where it would land at every grid value. Use it to
+calibrate `utility.explicit_target_lift` against your own head.
+
 **Usage**:
 
 ```console
@@ -3726,6 +3949,8 @@ $ particles memory sweep-rank-lift [OPTIONS]
 * `--grid-steps <int>`: Non-zero grid points; band edges resolve to one step.  [default: 120]
 * `--distinct-ratio <float>`: Fraction of head slots that must hold distinct content. Not 1.0; that is unsatisfiable at large N on any store with over-extraction.  [default: 0.95]
 * `--project KEY`: Rank the head a session in this project sees: global beliefs plus the project's own (gate B). `.` means the current directory's project.
+* `--press <str>`: Particle id of a belief to press once in simulation; repeatable, resolved as --target is. Reports the rank each would take after one fresh `memory useful` press at every lambda on the grid, in the plain view and, with an owner lens, the owner view, plus a probe at the highest effective confidence. Nothing is written.
+* `--press-lift <float>`: With --press: the lift to hold the simulated press at, instead of utility.explicit_target_lift (or a pinned utility.explicit_weight).
 * `--off-head-cohort`: Judge the configured lambda the way the nightly monitor does, with no targets to name: the head must hold the beliefs applied outside it, and keep room for beliefs with no use yet. Prints the verdict and both bands for the view.
 * `--min-sessions <int>`: With --off-head-cohort: sessions a belief must have been applied in, outside the head, to join the cohort. Default utility.monitor.min_sessions.
 * `--capture <float>`: With --off-head-cohort: the share of the cohort the head must hold. Default utility.monitor.capture.
@@ -3875,6 +4100,31 @@ $ particles memory sweep-owner-lift [OPTIONS]
 * `--progress / --no-progress`: Liveness on stderr. Default: auto (on when stderr is a terminal).
 * `--help`: Show this message and exit.
 
+### `particles memory purge-questions`
+
+Remove kept question text from the served-results record.
+
+Under `served_results.questions: text` the store keeps the question behind
+each recorded query result, with credentials masked. Names of people or
+clients are not masked. This command deletes the question text of results
+served before DATE and records one event with the date and the count. The
+served rows stay whole: which beliefs were served, when, and to which
+project is not removed. The deletion cannot be undone.
+
+**Usage**:
+
+```console
+$ particles memory purge-questions [OPTIONS]
+```
+
+**Options**:
+
+* `--before DATE`: Remove the question text of every result served before this ISO-8601 date or datetime (a bare date means the start of that day, UTC).  [required]
+* `--dry-run`: Report how many questions would go; remove nothing.
+* `--yes`: Remove without asking.
+* `--store <str>`: Store handle.  [default: default]
+* `--help`: Show this message and exit.
+
 ## `particles particle`
 
 Inspect individual extracted particles.
@@ -3897,6 +4147,8 @@ $ particles particle [OPTIONS] COMMAND [ARGS]...
 * `tag`: Add taxonomy tags to a particle.
 * `untag`: Remove taxonomy tags from a particle (ADR...
 * `retract`: Retract one belief under operator...
+* `change-subject`: Swap or remove one subject link of a...
+* `undo-subject`: Undo one subject write on a belief (ADR...
 * `restore`: Return a claim an automatic rung retired...
 * `reclassify`: Set one claim's adjudicability default by...
 * `date`: Set one claim's world-time start by...
@@ -4042,6 +4294,57 @@ $ particles particle retract [OPTIONS] {particle_id}
 * `--reason <str>`: Why this belief is being retired; recorded in the event log  [required]
 * `--dry-run`: Show the plan without writing
 * `-y, --yes`: Skip the confirmation prompt
+* `--help`: Show this message and exit.
+
+### `particles particle change-subject`
+
+Swap or remove one subject link of a belief, in place.
+
+The belief keeps its id, confidence, provenance and utility evidence; only
+the one link changes, and the change is recorded as a
+``PARTICLE_SUBJECT_CHANGED`` event with the subjects before and after. A
+subject the removal leaves with no beliefs is kept. Removing the last
+subject returns the belief to the subjectless queue. Undo the write with
+``particles particle undo-subject``.
+
+**Usage**:
+
+```console
+$ particles particle change-subject [OPTIONS] {particle_id}
+```
+
+**Arguments**:
+
+* `particle_id`: Particle ID (prefix OK, first 8 chars)  [required]
+
+**Options**:
+
+* `--from <str>`: The linked subject to change: its id, an id prefix or its name, matched against this belief's own subjects only  [required]
+* `--to <str>`: The new subject: an existing subject id, or a name to resolve
+* `--remove`: Remove the link instead of replacing it
+* `--help`: Show this message and exit.
+
+### `particles particle undo-subject`
+
+Undo one subject write on a belief.
+
+Applies the inverse of a change-subject or assign-subject event, only while
+the belief's subjects are still what that write left, and only once. The
+Undo is itself recorded as a ``PARTICLE_SUBJECT_CHANGED`` event.
+
+**Usage**:
+
+```console
+$ particles particle undo-subject [OPTIONS] {particle_id} {event_id}
+```
+
+**Arguments**:
+
+* `particle_id`: Particle ID (prefix OK, first 8 chars)  [required]
+* `event_id`: The subject write to undo: a change-subject or assign-subject event id  [required]
+
+**Options**:
+
 * `--help`: Show this message and exit.
 
 ### `particles particle restore`

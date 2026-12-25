@@ -28,6 +28,7 @@ from particles.benchmark.modality.schema import (
     ModalityLabel,
     ModalitySuite,
 )
+from particles.core.open_enum import decode_known
 from particles.core.schema import AssertionModality
 
 log = logging.getLogger(__name__)
@@ -65,7 +66,7 @@ def _parse_label(raw: dict[str, Any], path: str) -> ModalityLabel:
         raise ModalitySuiteLoadError(f"{path}: unknown ModalityLabel field(s): {sorted(extra)}")
     modality_raw = _require(raw, "modality", path)
     try:
-        modality = AssertionModality(str(modality_raw).strip().upper())
+        modality = decode_known(AssertionModality, str(modality_raw).strip().upper())
     except ValueError as exc:
         raise ModalitySuiteLoadError(
             f"{path}: modality {modality_raw!r} is not a valid AssertionModality"

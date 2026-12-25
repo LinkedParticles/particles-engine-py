@@ -16,6 +16,7 @@ import json
 import pytest
 
 from particles.core.rung_ladder import (
+    WRITE_BAR,
     Availability,
     ContradictionVerdict,
     CostClass,
@@ -53,6 +54,7 @@ def _rung(
         cost=cost,
         decide=decide,
         shadow=shadow,
+        bar=WRITE_BAR if shadow else None,
         confirms=confirms,
         endpoint=endpoint,
     )
@@ -314,7 +316,14 @@ class TestStamps:
                 endpoint=("example.org", 443),
                 content_keyed=False,
             ),
-            Rung(name="watcher", version="4", cost=CostClass.LOCAL, decide=decide, shadow=True),
+            Rung(
+                name="watcher",
+                version="4",
+                cost=CostClass.LOCAL,
+                decide=decide,
+                shadow=True,
+                bar=WRITE_BAR,
+            ),
         ):
             guarded = stamp_guarded(
                 inner, abstain=V.ABSTAIN, stamp_of=lambda _: "structurer@2", current="structurer@2"
@@ -349,3 +358,86 @@ async def test_the_update_probe_port_reproduces_the_code_before_it() -> None:
     assert len(before) == len(after) > 700
     differences = {k: (before[k], after.get(k)) for k in before if before[k] != after.get(k)}
     assert differences == {}
+
+
+class TestBar:
+    """an admission bar is a truncated sequential test, read after any label."""
+
+    def test_a_perfect_rung_needs_87_or_43_straight_correct_labels(self) -> None:
+        from particles.core.rung_ladder import WITHHOLD_BAR, BarOutcome, read_bar
+
+        assert read_bar(WRITE_BAR, 0, 0).to_admit == 87
+        assert read_bar(WITHHOLD_BAR, 0, 0).to_admit == 43
+        assert read_bar(WRITE_BAR, 87, 87).outcome is BarOutcome.ADMIT
+        assert read_bar(WRITE_BAR, 87, 87).to_admit == 0
+        assert read_bar(WRITE_BAR, 86, 86).outcome is BarOutcome.KEEP_WATCHING
+
+    def test_the_admissions_in_force_read_as_the_record_says(self) -> None:
+        from particles.core.rung_ladder import WITHHOLD_BAR, BarOutcome, read_bar
+
+        reread = read_bar(WRITE_BAR, 170, 173)
+        assert (reread.outcome, reread.to_admit) == (BarOutcome.KEEP_WATCHING, 34)
+        assert read_bar(WRITE_BAR, 110, 110).outcome is BarOutcome.ADMIT
+        crossed = read_bar(WITHHOLD_BAR, 30, 30)
+        assert (crossed.outcome, crossed.to_admit) == (BarOutcome.KEEP_WATCHING, 13)
+
+    def test_early_misses_reject_and_the_cap_rejects_an_undecided_rung(self) -> None:
+        from particles.core.rung_ladder import WITHHOLD_BAR, BarOutcome, read_bar
+
+        assert read_bar(WRITE_BAR, 0, 2).outcome is BarOutcome.REJECT
+        assert read_bar(WRITE_BAR, 0, 2).to_admit is None
+        assert read_bar(WRITE_BAR, 1, 1).outcome is BarOutcome.KEEP_WATCHING
+        assert read_bar(WITHHOLD_BAR, 190, 199).outcome is BarOutcome.KEEP_WATCHING
+        assert read_bar(WITHHOLD_BAR, 190, WITHHOLD_BAR.cap).outcome is BarOutcome.REJECT
+
+    def test_to_admit_is_none_when_the_cap_comes_first(self) -> None:
+        from particles.core.rung_ladder import WITHHOLD_BAR, BarOutcome, read_bar
+
+        reading = read_bar(WITHHOLD_BAR, 185, 195)
+        assert (reading.outcome, reading.to_admit) == (BarOutcome.KEEP_WATCHING, None)
+
+    def test_an_impossible_tally_or_setting_is_refused(self) -> None:
+        from particles.core.rung_ladder import Bar, read_bar
+
+        for correct, labelled in ((3, 2), (-1, 2), (0, -1)):
+            with pytest.raises(ValueError, match="not a tally"):
+                read_bar(WRITE_BAR, correct, labelled)
+        with pytest.raises(ValueError, match="floor < target"):
+            Bar("bad@1", floor=0.99, target=0.95, alpha=0.025, beta=0.1, cap=10)
+        with pytest.raises(ValueError, match="alpha and beta"):
+            Bar("bad@1", floor=0.9, target=0.95, alpha=0.6, beta=0.1, cap=10)
+        with pytest.raises(ValueError, match="cap"):
+            Bar("bad@1", floor=0.9, target=0.95, alpha=0.025, beta=0.1, cap=0)
+
+    def test_the_bars_are_named_and_found_by_name(self) -> None:
+        from particles.core.rung_ladder import BARS, WITHHOLD_BAR, bar_named
+
+        assert set(BARS) == {"write@1", "withhold@1"}
+        assert bar_named("withhold@1") is WITHHOLD_BAR
+        with pytest.raises(KeyError):
+            bar_named("write@2")
+
+    def test_a_shadow_rung_names_its_bar(self) -> None:
+        with pytest.raises(ValueError, match="names the bar"):
+            Rung(name="w", version="1", cost=CostClass.PURE, decide=lambda i: V.NO, shadow=True)
+
+    def test_every_declared_shadow_rung_and_held_judge_has_a_bar(self) -> None:
+        from particles.core.ladders import IDENTIFIER_CROSS, SESSION_ANCHOR, SHAPE
+        from particles.core.ladders import restatement_ladder as restatement
+        from particles.core.rung_ladder import WITHHOLD_BAR
+
+        assert SESSION_ANCHOR.bar is WITHHOLD_BAR and SHAPE.bar is WITHHOLD_BAR
+        assert IDENTIFIER_CROSS.bar is WITHHOLD_BAR
+        assert restatement("abc").rung("duplicate_judge").bar is WRITE_BAR
+
+    def test_a_stamp_guard_keeps_the_rungs_bar(self) -> None:
+        inner = Rung(
+            name="w",
+            version="1",
+            cost=CostClass.PURE,
+            decide=lambda i: V.NO,
+            shadow=True,
+            bar=WRITE_BAR,
+        )
+        guarded = stamp_guarded(inner, abstain=V.ABSTAIN, stamp_of=lambda _: "s@1", current="s@1")
+        assert guarded.bar is WRITE_BAR

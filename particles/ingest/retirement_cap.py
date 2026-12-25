@@ -33,12 +33,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.config import get_config
+from particles.core.open_enum import is_unrecognised
+from particles.core.scoring.confidence import CalibrationSource
 from particles.store.event_store import (
     EventRefKind,
     OperatorEventRefRow,
     OperatorEventRow,
     OperatorEventType,
 )
+from particles.store.particle_store import get_particles_by_ids
 
 log = logging.getLogger(__name__)
 
@@ -131,8 +134,9 @@ async def admits_retirement(
 
     No, when the claim it would retire (``retired_id``; ``None`` for a
     candidate not stored yet) was restored under a ``holds`` ruling
-    (:func:`restored_to_hold`), and no when ``winner_entry_id`` has already won
-    its bound of update retirements in the last 24 hours.
+    (:func:`restored_to_hold`) or is one the operator asserted, and no when
+    ``winner_entry_id`` has already won its bound of update retirements in the
+    last 24 hours.
 
     ``pending`` adds retirements a pass decided but has not recorded (a dry
     run writes no event). A refusal of ``pair`` (the two claims, as the caller
@@ -146,6 +150,18 @@ async def admits_retirement(
             retired_id[:8],
         )
         return False
+    if retired_id is not None:
+        found = await get_particles_by_ids(session, [retired_id])
+        retired = found.get(retired_id)
+        source = retired.confidence.calibration_source if retired is not None else None
+        if source is CalibrationSource.HUMAN_REVIEW or (
+            source is not None and is_unrecognised(source)
+        ):
+            # Every update route asks here, so one that forgets the asserter
+            # check still cannot retire the operator's own claim (RC15). A
+            # calibration this version cannot read is protected the same way.
+            log.info("Claim %s is not an update's to retire", retired_id[:8])
+            return False
     if winner_entry_id is None:
         return True
     limit = get_config().reconciliation.update_supersession.max_retirements_per_entry

@@ -113,6 +113,16 @@ def audit_cmd(
         ),
     ),
     yes: bool = typer.Option(False, "--yes", help="Skip the cost-confirmation prompt."),
+    budget_usd: float | None = typer.Option(
+        None,
+        "--budget-usd",
+        min=0.0,
+        help=(
+            "With a harvest, stop extraction before a file whose estimate would carry its "
+            "spend past this many US dollars (list price). What is left stays pending and "
+            "the audit is reported incomplete. Consent up to the amount, so no --yes needed."
+        ),
+    ),
     judge: bool = typer.Option(
         False,
         "--judge",
@@ -149,8 +159,9 @@ def audit_cmd(
     Exit codes: 0 means the audit completed. 1 means the report was written
     but the audit is incomplete: a harvested file produced no beliefs because
     its extraction failed (it stays pending, and re-running the same command
-    retries it), or the contradiction check was skipped (no API key, or the
-    LLM became unavailable, for example an exhausted credit balance). The
+    retries it), the contradiction check was skipped (no API key, or the
+    LLM became unavailable, for example an exhausted credit balance), or
+    ``--budget-usd`` stopped extraction before every file was read. The
     findings in the report still stand. 2 means the audit did not start
     (invalid options, no API key for a harvest, a missing path, nothing to
     audit, or the cost confirmation was declined).
@@ -171,6 +182,13 @@ def audit_cmd(
             err=True,
         )
         raise typer.Exit(EXIT_NOT_STARTED)
+    if budget_usd is not None and not harvesting:
+        typer.echo(
+            "Error: --budget-usd bounds a harvest's extraction (PATH or --transcripts); "
+            "a re-audit extracts nothing.",
+            err=True,
+        )
+        raise typer.Exit(EXIT_NOT_STARTED)
     report = run(
         _audit_impl(
             paths=[path] if path is not None else [],
@@ -183,6 +201,7 @@ def audit_cmd(
             output=output,
             fmt=format_,
             store=store,
+            budget_usd=budget_usd,
         )
     )
     if report is not None and not report.complete:
@@ -208,6 +227,20 @@ def _incomplete_notice(report: AuditReport, paths: list[Path] | None = None) -> 
             f"audit incomplete: extraction stopped, the LLM account is unavailable "
             f"({report.extraction_stopped_reason}). {n} {noun} were not tried and are still "
             f"pending. Run `{rerun}` (or `{drain}`) once the account works."
+        )
+    if report.extraction_budget_left:
+        n = report.extraction_budget_left
+        noun = "file" if n == 1 else "files"
+        rerun = (
+            "particles audit"
+            + "".join(f" {p}" for p in paths or [])
+            + store_flag
+            + " --budget-usd <dollars>"
+        )
+        notices.append(
+            f"audit incomplete: the budget was reached, so {n} {noun} "
+            f"{'was' if n == 1 else 'were'} not tried and {'is' if n == 1 else 'are'} still "
+            f"pending. Run `{rerun}` to read more of them."
         )
     if report.extraction_failures:
         n = report.extraction_failures
@@ -613,6 +646,7 @@ async def _audit_impl(
     output: Path | None,
     fmt: str,
     store: str,
+    budget_usd: float | None = None,
 ) -> AuditReport | None:
     """Run the flow and print the report; returns it, or None when nothing was audited."""
     from particles.api.client import get_backend
@@ -664,19 +698,31 @@ async def _audit_impl(
         # §4: estimate ALWAYS printed before extraction. Only what the run will
         # extract is priced: an unchanged file already extracted is skipped.
         async with session_scope(store) as session:
-            sized = await plan_extraction(session, [(d.uri_r, d.text) for d in plan.deposits])
-        cost = estimate_extraction(sized.char_counts, already_captured=sized.already_captured)
+            sized = await plan_extraction(
+                session,
+                [(d.uri_r, d.text) for d in plan.deposits],
+                [d.source_type for d in plan.deposits],
+            )
+        cost = estimate_extraction(
+            sized.char_counts, already_captured=sized.already_captured, resolves=sized.resolves
+        )
         if estimate_only and fmt == "json":
             # stdout stays one parseable document; the note goes to stderr.
             typer.echo(cost.model_dump_json(indent=2))
             typer.echo("--estimate: nothing was deposited.", err=True)
             return None
         typer.echo(render_estimate(cost))
+        if budget_usd is not None:
+            typer.echo(
+                f"Budget: US${budget_usd:,.2f}. Extraction stops before a file whose estimate "
+                "would pass it, and what is left stays pending."
+            )
         if estimate_only:
             typer.echo("--estimate: nothing was deposited.")
             return None
         threshold = get_config().audit.confirm_call_threshold
-        if cost.estimated_llm_calls > threshold and not yes:
+        # A budget is consent up to its amount, as on extract.
+        if cost.estimated_llm_calls > threshold and not yes and budget_usd is None:
             if not sys.stdin.isatty():
                 typer.echo(
                     f"Estimated LLM calls ({cost.estimated_llm_calls}) exceed "
@@ -713,6 +759,7 @@ async def _audit_impl(
                 judge=judge,
                 estimate=cost,
                 on_progress=on_progress,
+                budget_usd=budget_usd,
                 # Proposed: a harvest run probes this harvest's beliefs
                 # by default; --scope store opts into the store-wide set.
                 contradiction_scope="store" if scope == "store" else "harvested",

@@ -328,11 +328,13 @@ def _refuse_cwd_relative_default_store(*, local_store: bool = False) -> None:
     db_file = sqlite_file_path(cfg.storage.database_url)
     if db_file is None or Path(db_file).is_absolute():
         return
+    from particles.url_safety import shown_url
+
     typer.echo(
-        f"Error: the default store ({cfg.storage.database_url}) resolves against the working "
-        "directory, so this server would read whatever particles.db the session's directory "
-        "holds. Set DATABASE_URL to an absolute DSN in the MCP registration, or re-run "
-        "`particles init claude-code` to pin it.",
+        f"Error: the default store ({shown_url(cfg.storage.database_url)}) resolves "
+        "against the working directory, so this server would read whatever particles.db the "
+        "session's directory holds. Set DATABASE_URL to an absolute DSN in the MCP "
+        "registration, or re-run `particles init claude-code` to pin it.",
         err=True,
     )
     raise typer.Exit(1)
@@ -498,7 +500,7 @@ def _version_callback(value: bool) -> None:
     from particles import __version__
     from particles.config import get_config
     from particles.egress import EgressRefused, UncoveredEventLoop, ensure_backstop, run_armed
-    from particles.url_safety import url_without_userinfo
+    from particles.url_safety import shown_url
 
     # The eager callback runs before ``run()`` arms the backstop, and the
     # remote branch below connects (security review 2026-10-26-1, E7).
@@ -514,9 +516,9 @@ def _version_callback(value: bool) -> None:
     typer.echo(f"particles {__version__} (client)")
     try:
         engine_version = run_armed(HttpBackend().health())
-        typer.echo(f"engine {engine_version} ({url_without_userinfo(base_url)})")
+        typer.echo(f"engine {engine_version} ({shown_url(base_url)})")
     except (EngineHttpError, EgressRefused, UncoveredEventLoop) as exc:
-        typer.echo(f"engine unreachable ({url_without_userinfo(base_url)}): {exc}", err=True)
+        typer.echo(f"engine unreachable ({shown_url(base_url)}): {exc}", err=True)
     raise typer.Exit()
 
 
@@ -582,12 +584,14 @@ from particles.api.cli import (  # noqa: E402, F401, I001
     engine,
     events,
     extractor,
+    graph,
     hook,
     import_vault,
     inbox,
     init,
     codex,
     interchange,
+    labels,
     links,
     mcp,
     memory,

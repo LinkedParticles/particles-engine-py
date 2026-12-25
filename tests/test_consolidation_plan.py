@@ -148,7 +148,19 @@ async def test_the_dry_run_makes_no_call_and_writes_nothing(
 
     passes = _by_name(plan)
     # The passes in the cycle's own order, each with a position.
-    assert [p.name for p in plan.passes][:4] == ["refresh", "extract", "embed", "reconcile"]
+    assert [p.name for p in plan.passes][:5] == [
+        "refresh",
+        "extract",
+        "embed",
+        "validity",
+        "reconcile",
+    ]
+    # the validity pass is local and free, and the dry run reads it
+    # without writing (the state check above).
+    validity = passes["validity"]
+    assert validity.action == "run"
+    assert validity.detail.startswith("would date ")
+    assert not validity.llm_priced and validity.calls == 0
     # the seed's beliefs carry no vector; the embed pass is local and free.
     embed = passes["embed"]
     assert embed.action == "run"

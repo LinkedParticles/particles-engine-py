@@ -36,6 +36,7 @@ when the alert is set.
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -54,6 +55,8 @@ from particles.core.scoring.utility import (
     LiftRanker,
     MonitorHead,
     MonitorThresholds,
+    PressSimulator,
+    PressWeight,
     RankLiftBand,
     SweepRow,
     evaluate_rank_lift_monitor,
@@ -72,7 +75,13 @@ from particles.store.event_store import OperatorEventType, list_events
 from particles.store.observer_scope_join import lens_may_engage, load_scopes
 from particles.store.particle_store import ParticleRow, get_particles_by_status
 from particles.store.session_exposure_store import SessionExposureRow, recorded_by_one_of
-from particles.store.utility_store import SOURCE_EXPLICIT, SOURCE_MINED, UtilityEventRow
+from particles.store.utility_store import (
+    SOURCE_EXPLICIT,
+    SOURCE_MINED,
+    UtilityEventRow,
+    configured_explicit_weight,
+    configured_press_weight,
+)
 
 #: The run record key the report is stored under.
 PAYLOAD_KEY = "rank_lift"
@@ -161,6 +170,24 @@ class CohortMember(BaseModel):
     reinforcement: float
 
 
+class PressLine(BaseModel):
+    """Where one fresh press would land a belief at the cap, at the configured ``λ``.
+
+    Reported, never judged, like the retention figure: it makes a change in the
+    head visible between re-measurements of ``utility.explicit_target_lift``.
+    """
+
+    target_lift: float | None = Field(
+        default=None, description="The held lift; None when the weight is pinned."
+    )
+    weight: float
+    lift: float = Field(description="What one press buys a belief with no other use.")
+    probe_confidence: float = Field(description="The store-wide highest effective confidence.")
+    probe_rank: int
+    in_heads: list[int] = Field(default_factory=list)
+    pressed: int = Field(description="Beliefs whose use includes any press.")
+
+
 class OwnerLensLine(BaseModel):
     """Whether the configured ``ω`` still sits in its band at the configured ``λ``."""
 
@@ -193,6 +220,7 @@ class RankLiftMonitorReport(BaseModel):
         ),
     )
     owner_lens: OwnerLensLine | None = None
+    press: PressLine | None = None
     alert: str | None = None
     alert_new: bool = False
     baseline: bool = Field(
@@ -401,12 +429,16 @@ async def project_views(
 
 
 def _target_reading(
-    rows: Sequence[SweepRow], pid: str, lam: float, head_sizes: Sequence[int]
+    rows: Sequence[SweepRow],
+    pid: str,
+    lam: float,
+    head_sizes: Sequence[int],
+    press_weight: PressWeight | None = None,
 ) -> TargetReading:
     by_id = {r.particle_id: r for r in rows}
     if pid not in by_id:
         return TargetReading(particle_id=pid, rank=0, reinforcement=0.0)
-    order = LiftRanker(rows).ordered(lam)
+    order = LiftRanker(rows, press_weight).ordered(lam)
     rank = next(i for i, r in enumerate(order, start=1) if r.particle_id == pid)
     return TargetReading(
         particle_id=pid,
@@ -450,8 +482,12 @@ def read_view(
     lam: float,
     thresholds: MonitorThresholds,
     targets: Sequence[str] = (),
+    press_weight: PressWeight | None = None,
 ) -> ViewReading:
-    """Judge one view's rows (pure apart from the model construction)."""
+    """Judge one view's rows (pure apart from the model construction).
+
+    ``press_weight`` holds presses at their target lift across the grid.
+    """
     heads = evaluate_rank_lift_monitor(
         rows,
         cohort_ids=cohort_ids,
@@ -459,12 +495,35 @@ def read_view(
         head_sizes=head_sizes,
         configured_rank_lift=lam,
         thresholds=thresholds,
+        press_weight=press_weight,
     )
     return ViewReading(
         view=label,
         scored=len(rows),
         heads=[HeadReading.of(h) for h in heads],
-        targets=[_target_reading(rows, pid, lam, head_sizes) for pid in targets],
+        targets=[_target_reading(rows, pid, lam, head_sizes, press_weight) for pid in targets],
+    )
+
+
+def press_line(
+    rows: Sequence[SweepRow],
+    *,
+    lam: float,
+    weight: float,
+    target_lift: float | None,
+    head_sizes: Sequence[int],
+) -> PressLine:
+    """The rank one fresh press would give a belief at the store's highest confidence."""
+    probe = max((r.effective_confidence for r in rows), default=0.0)
+    rank = PressSimulator(rows).probe_rank(probe, lam, weight)
+    return PressLine(
+        target_lift=target_lift,
+        weight=round(weight, 4),
+        lift=round(lam * math.log1p(weight), 4),
+        probe_confidence=round(probe, 4),
+        probe_rank=rank,
+        in_heads=[n for n in head_sizes if rank <= n],
+        pressed=sum(1 for r in rows if r.explicit > 0.0),
     )
 
 
@@ -579,6 +638,15 @@ async def run_rank_lift_monitor(
     credit = await retained_credit(session, since)
     report.retained_credit = round(credit, 4) if credit is not None else None
 
+    press_weight = configured_press_weight()
+    report.press = press_line(
+        rows,
+        lam=lam,
+        weight=configured_explicit_weight(),
+        target_lift=cfg.utility.explicit_target_lift if press_weight is not None else None,
+        head_sizes=head_sizes,
+    )
+
     def judge(label: str, view_rows: Sequence[SweepRow]) -> ViewReading:
         return read_view(
             label,
@@ -588,6 +656,7 @@ async def run_rank_lift_monitor(
             lam=lam,
             thresholds=thresholds,
             targets=targets,
+            press_weight=press_weight,
         )
 
     if only is not False:
@@ -680,6 +749,25 @@ def reproduce_command(view: str, report: RankLiftMonitorReport) -> str:
     return " ".join(parts)
 
 
+def press_sentence(press: PressLine) -> str:
+    """One line on what a useful press buys and where it would land."""
+    form = (
+        f"held at a lift of {press.target_lift:g}"
+        if press.target_lift is not None
+        else f"pinned at weight {press.weight:g}, lift {press.lift:.3f} at this λ"
+    )
+    line = (
+        f"Useful press: {form}; one press would put a belief at "
+        f"{press.probe_confidence:.3f} at rank {press.probe_rank}."
+    )
+    if press.pressed and press.target_lift is not None:
+        line += (
+            f" {press.pressed} pressed belief(s) are ranked with their presses held "
+            "at that lift across the grid."
+        )
+    return line
+
+
 def render_rank_lift_lines(report: RankLiftMonitorReport) -> list[str]:
     """The consolidation report's rank-lift line, and the reproducing command when out of band."""
     lam = report.configured_rank_lift
@@ -697,7 +785,7 @@ def render_rank_lift_lines(report: RankLiftMonitorReport) -> list[str]:
             line = f"  rank-lift        λ {lam} in band in {len(judged)} view(s)"
             if cold:
                 line += f", {len(cold)} cold"
-        return [line]
+        return [line, *_press_lines(report)]
     view, head = out[0]
     views_out = list(dict.fromkeys(v for v, _h in out))
     what = {
@@ -712,7 +800,146 @@ def render_rank_lift_lines(report: RankLiftMonitorReport) -> list[str]:
     )
     if report.alert_new:
         line += " [new]"
-    return [line, f"                   reproduce: {reproduce_command(view, report)}"]
+    return [
+        line,
+        f"                   reproduce: {reproduce_command(view, report)}",
+        *_press_lines(report),
+    ]
+
+
+def _heads(sizes: Sequence[int]) -> str:
+    """``60-belief head`` or ``120 and 200-belief heads``."""
+    names = [str(n) for n in sorted(set(sizes))]
+    joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    return f"{joined}-belief head" + ("s" if len(names) > 1 else "")
+
+
+def _choices(report: RankLiftMonitorReport, keep: str) -> list[str]:
+    """The values to choose from, read off this run's judged heads.
+
+    Carried views (the max_views rotation) hold another night's bands and are
+    left out. Nothing is proposed from a band with a hole in it, since the
+    monitor assumes no monotonicity: the sweep is the tool then.
+    """
+    lam = report.configured_rank_lift
+    judged = [h for v in report.views if not v.carried for h in v.heads if h.verdict != "cold"]
+    if not judged:
+        return []
+    if all(h.band.low is not None and h.band.contiguous for h in judged):
+        lo = max(h.band.low for h in judged if h.band.low is not None)
+        hi = min(h.band.high for h in judged if h.band.high is not None)
+        if lo <= hi:
+            pick = round(math.sqrt(lo * hi) if lo > 0 else hi / 2, 3)
+            return [
+                f"Every head accepts {_fmt(lo)} to {_fmt(hi)}: set λ to {pick:g} to fit "
+                f"them all, or snooze to keep {lam:g} for now."
+            ]
+    floors, ceilings = [h.floor for h in judged], [h.ceiling for h in judged]
+    if any(b.low is None or b.high is None or not b.contiguous for b in floors + ceilings):
+        return ["No single value fits every head, and a band has a gap: use the sweep below."]
+    room_lo = max(b.low for b in ceilings if b.low is not None)
+    room_hi = min(b.high for b in ceilings if b.high is not None)
+    hold_lo = max(b.low for b in floors if b.low is not None)
+    hold_hi = min(b.high for b in floors if b.high is not None)
+    if room_lo > room_hi or hold_lo > hold_hi:
+        return ["No single value fits every head: use the sweep below."]
+    short = [h.head_size for h in judged if _misses(h.floor, room_lo, room_hi)]
+    full = [h.head_size for h in judged if _misses(h.ceiling, hold_lo, hold_hi)]
+    entry = float(report.thresholds["entry_share"])
+    out = [
+        "No single value fits every head. Two choices: "
+        f"λ {_span(room_lo, room_hi)} keeps room for new beliefs in every head"
+        + (f", and the {_heads(short)} {_verb(short, 'hold')} fewer than {keep}" if short else "")
+        + f"; λ {_span(hold_lo, hold_hi)} holds those beliefs in every head"
+        + (
+            f", and the {_heads(full)} {_verb(full, 'keep')} less than {entry:.0%} "
+            "of its slots for new ones"
+            if full
+            else ""
+        )
+        + "."
+    ]
+    if hold_lo <= lam <= hold_hi:
+        out.append(f"The current {lam:g} is the second choice: snooze to keep it.")
+    elif room_lo <= lam <= room_hi:
+        out.append(f"The current {lam:g} is the first choice: snooze to keep it.")
+    return out
+
+
+def _misses(band: Band, lo: float, hi: float) -> bool:
+    """Whether a contiguous band shares no value with ``lo`` to ``hi``."""
+    return band.low is None or band.high is None or band.high < lo or hi < band.low
+
+
+def _verb(sizes: Sequence[int], verb: str) -> str:
+    """The verb agreeing with ``_heads(sizes)``."""
+    return verb + "s" if len(set(sizes)) == 1 else verb
+
+
+def _span(lo: float, hi: float) -> str:
+    return f"{_fmt(hi)} or less" if lo <= 0 else f"from {_fmt(lo)} to {_fmt(hi)}"
+
+
+def rank_lift_decision(report: RankLiftMonitorReport) -> str:
+    """What an out-of-band reading asks the operator to decide, and the values to choose.
+
+    The curation card's body. The monitor never changes ``λ``
+    (§5), so the card states the choice the operator makes in config: the
+    value every judged head accepts when one exists, else the two values that
+    each satisfy one test everywhere and what each costs. Pure over the run
+    record; the reproducing sweep closes it.
+    """
+    lam = report.configured_rank_lift
+    out = report.out_of_band()
+    if not out:
+        return f"λ {lam:g} is in band in every judged view."
+    t = report.thresholds
+    keep = f"{float(t['capture']):.0%} of the beliefs used outside the head"
+    room = f"{float(t['entry_share']):.0%} of its slots for beliefs not yet used"
+    view, worst = out[0]
+    where = "" if view == STORE_WIDE else f" of the {view} view"
+    head = f"the {worst.head_size}-belief head{where}"
+    floor, ceiling = worst.floor.low, worst.ceiling.high
+    needs_floor = (
+        f"needs λ of at least {_fmt(floor)}"
+        if floor is not None
+        else "needs more than any λ the monitor tries"
+    )
+    needs_ceiling = f"needs at most {_fmt(ceiling)}" if ceiling is not None else "fails at every λ"
+    match worst.verdict:
+        case "no_band":
+            found = (
+                f"In {head} no value passes both tests: holding {keep} {needs_floor}, "
+                f"and keeping {room} {needs_ceiling}."
+            )
+        case "above_ceiling":
+            found = f"In {head}, λ {lam:g} is too high: keeping {room} {needs_ceiling}."
+        case _:
+            found = f"In {head}, λ {lam:g} is too low: holding {keep} {needs_floor}."
+    parts = [f"λ is {lam:g}. {found}"]
+    same_view = next((v for v in report.views if v.view == view), None)
+    fine = [h.head_size for h in (same_view.heads if same_view else []) if h.verdict == "in_band"]
+    if fine:
+        verb = "is" if len(set(fine)) == 1 else "are"
+        parts.append(f"The {_heads(fine)} {verb} in band at {lam:g}.")
+    others = [v for v in dict.fromkeys(name for name, _h in out) if v != view]
+    if others:
+        parts.append(f"Also out of band in the view(s): {', '.join(others)}.")
+    parts.extend(_choices(report, keep))
+    if report.press is not None and report.press.pressed:
+        parts.append(press_sentence(report.press))
+    parts.append(
+        "Set the value as utility.default.rank_lift in the config the engine reads, then "
+        f"restart the engine. To try other thresholds: {reproduce_command(view, report)}"
+    )
+    return " ".join(parts)
+
+
+def _press_lines(report: RankLiftMonitorReport) -> list[str]:
+    """The report line on presses, only when the store holds any."""
+    if report.press is None or not report.press.pressed:
+        return []
+    return [f"                   {press_sentence(report.press)}"]
 
 
 def render_rank_lift_monitor(report: RankLiftMonitorReport) -> str:
@@ -758,4 +985,6 @@ def render_rank_lift_monitor(report: RankLiftMonitorReport) -> str:
                 f"{_fmt(o.band.low)} – {_fmt(o.band.high)} at this λ.",
             ]
         )
+    if report.press is not None:
+        lines.extend(["", press_sentence(report.press)])
     return "\n".join(lines) + "\n"

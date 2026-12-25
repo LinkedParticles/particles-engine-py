@@ -91,7 +91,7 @@ reads a projection manifest only by a relative name under
 the setting is unset (the default) or names a broad root such as the home
 directory. The in-process `graph_view` MCP tool applies the same rule.
 
-**Three high-value reads always require a key once any key exists**,
+**Four high-value reads always require a key once any key exists**,
 regardless of the knob below. A key of any role passes, a reader's included,
 and so do the graph, curation and review reads, the synthesized narrative and
 the memory projection. On a keyless engine they are served to loopback
@@ -103,6 +103,10 @@ clients like every other read.
   retractions, subject splits and merges, trust changes, reviews. A key that
   is not an operator's reads no other key's id there; every event still names
   its principal to any key that reads the log.
+- **`GET /history`** and `GET /history/records` serve every change to the
+  store in order, the audit log's events among them. A read with an agent or
+  operator key is recorded in the store; a reader key and a keyless engine
+  record nothing.
 - **`GET /digest/{store}`** is the provenance-ranked roll-up of the full belief
   store, including which beliefs are contested.
 
@@ -180,6 +184,15 @@ host's other accounts back: give it a directory only that uid can write, or
 any account that can write it can change the store, the key file and the
 blobs under the engine.
 
+Particles creates a SQLite store's database, write-ahead log and lock files, its
+blobs, and any directory it makes for them with access for its own account only,
+whatever the umask, and closes the ones an older version left readable: the
+database and its log when it next connects, a lock when it is next taken, and
+the blob directories on a process's first blob access. It does not change the
+mode of a directory that was already there, so other accounts may still list
+the file names in one. A store file that is a link, a copy you make yourself,
+an export, and a file another account owns keep the modes they have.
+
 **Closing the read surface.** Set `api.require_auth_for_reads: true` (config
 field, env `PARTICLES_API_REQUIRE_AUTH_FOR_READS`; default `false`) to require
 a key on every read route. A key of any role passes, so a `reader` key is how
@@ -235,9 +248,10 @@ every key that shares a principal shares its beliefs.
 harvester principal (`claude-code-hook` or `audit`, with
 `--reserved-principal`) may name only URIs of the harvest's shapes (a session
 transcript, a memory file under a `projects/<project>/memory/` directory, a
-project's memory archive), and a memory file or archive only under a
-directory the key recorded when it was minted (`--memory-root`,
-`--archive-root`), compared segment for segment with no link resolved on the
+project's memory archive, and, when it was minted with `--rule-root` or
+`--global-rule-root`, an `AGENTS.md` or `CLAUDE.md` rule file). A file must lie
+under a directory the key recorded when it was minted (`--memory-root`,
+`--archive-root`, `--rule-root`, `--global-rule-root`), compared segment for segment with no link resolved on the
 engine. A `file://` URI must be spelt as the hook spells the path, and may
 hold no percent-encoded control character and no raw tab or line break. `particles init claude-code`
 prints the mint command with the client's resolved directories filled in when
@@ -301,7 +315,7 @@ below).
 per-client operator key, holds the operator's authority, by design:
 it can give a deposit any attribution, file text under an
 `http(s)` URL the engine never fetched (which takes that domain's trust rule
-and joins that host's update lineage), place a document in the collection of
+and can join that host's update lineage), place a document in the collection of
 your decision records, name a Subject over another's alias, and append to,
 join, retype or re-key an entry another principal deposited. On the agent
 routes an operator key acts as `mcp.write.asserter_identity`. Give it only to
@@ -320,7 +334,11 @@ sniffed for a self-declared policy type (taxonomy, trust lens, vocabulary
 document) only when it is at most 1 MiB, off the event loop and before the
 writer lock, whichever key sent it; a larger policy file is
 deposited as an ordinary file unless the operator names its type with
-`--source-type`. `POST /session-exposures` needs its store write-enabled,
+`--source-type`. A trust lens or vocabulary document takes effect only when the
+operator adopts its name, and while a name is adopted a file from another
+source that claims it is archived and not used. A lens you adopted from a URL
+follows what that URL serves. A taxonomy has no adoption step: its tag
+hierarchy applies once it is extracted. `POST /session-exposures` needs its store write-enabled,
 bounds the beliefs one request names, records the engine's own receipt time
 and the key's principal, refuses a bound key's exposure for another project
 and an unbound key's project key that names no project or reads as another
@@ -355,12 +373,21 @@ the answer. The CLI and MCP clients send neither header. `api.allowed_origins`
 lists any other browser origin you trust. CORS is not enabled. Raw deposited
 bytes are served with `X-Content-Type-Options: nosniff`.
 
+Another site can also link to, or open, an address in the web UI, which holds
+the saved key. Such an address can make the app read and show what it names (a
+subject, a card, a particle), and the other site cannot see the result. A
+question or a retrieval scope in the address is filled in and waits for a
+press, so the link alone starts no model call. The app is served with
+`Cross-Origin-Opener-Policy: same-origin`, so a page that opened it keeps no
+handle on its window.
+
 **A refused request takes no writer lock, and model calls run outside it.**
 Every write gate (key, role, origin, `Host`) is checked before a route takes
 the store's writer lock, and the belief-write and deposit routes make the
 refusals that depend only on the request (its body, its key's binding, a store
-with belief writes disabled) before it too. A refusal that depends on what the
-store holds comes under the lock. The store's belief writers run model probes
+with belief writes disabled) before it too, except that the retract, link and
+unlink routes check an empty reason or an unknown relation type under it. A
+refusal that depends on what the store holds comes under the lock. The store's belief writers run model probes
 before they take the lock and search the store again under it for a
 conflicting claim, and a conflicting claim found only there keeps the belief
 from being written ACTIVE beside it: the belief is held for review, or left
@@ -375,7 +402,10 @@ search again under it, or keep to that bound.
 policy sets `default-src 'self'` and `connect-src 'self'`, so it sends
 requests, and its key, only to the engine that served it. It keeps its key in
 the browser's `localStorage` for its origin, where a later server on the same
-host and port could read it. The policy covers `/app` only.
+host and port could read it. Its settings screen copies the saved key to the
+system clipboard when the operator taps Copy key, and only then; from there
+other apps and clipboard sync can read it until something else is copied. The
+policy covers `/app` only.
 
 ## Trust model and known limitations
 
@@ -413,14 +443,18 @@ config, with one exception: a relative `agent_memory.projection.manifest`,
 the directory a hook runs in, so a repository you open a session in can supply
 the projection manifest and receive the hook state. Keep those paths
 absolute; their defaults are. A `particles project` manifest may read and write only inside the
-repository that holds it (or its own directory, outside a repository), and
-never through a link, a hard link or anything but a regular file at the
-output, unless you pass `--allow-outside-paths`. The root is opened from `/`
+repository that holds it (or its own directory, outside a repository), never
+in a git directory there (a `.git` under any spelling of its name, or the
+directory a `.git` file names), and never through a link, a hard link or anything but a regular file at the
+output, unless you pass `--allow-outside-paths`. The record of sources beside a
+manifest, which `project --check` reads, is held to the same rules always. The root is opened from `/`
 one component at a time without following a link, the output's parent
 directories are opened the same way and checked against the root before the
 write, and a manifest kept directly in the home directory gets no root at all.
-A manifest that fails validation is reported by location and error type, with
-none of its values. On a platform whose `open` takes no directory descriptor,
+A manifest that does not load is reported by location and error type, with
+none of its values, wherever Particles reads one. A manifest you name yourself
+in `curation.projection_manifests` or the memory projection's configuration is
+read where that path leads, through a link too. On a platform whose `open` takes no directory descriptor,
 only the output's last component is checked (an accepted limit). A manifest's
 framing and direction text reach the synthesis model's instructions as
 written, so project only with manifests you trust.
@@ -433,7 +467,8 @@ validate` and `particles hook doctor` list the overrides a process has, flag
 each one that sends a key, the prompts or telemetry somewhere other than the
 file says, and flag the proxy variables spelled in upper or lower case, the CA
 variables and a system proxy, each credential variable by name only, never by
-value. A proxy variable spelled in mixed case (`Https_Proxy`) is honoured by
+value. A store address they print has its user name, password and query
+removed. A proxy variable spelled in mixed case (`Https_Proxy`) is honoured by
 the clients below but flagged nowhere, and it also hides the system-proxy note.
 They also flag a fixed list
 of variables third-party SDKs read themselves (the OpenTelemetry SDK's header,
@@ -457,6 +492,11 @@ clients and the OTLP exporter's sessions write no TLS key log, so an inherited
 Anthropic client's own telemetry is set to metadata only, with no trace
 propagation, so the SDK's variables cannot put prompt content on exported
 spans.
+
+A client sends its engine token only to the engine it is set up for: the one in
+`engine.base_url`, or the one an installer recorded. With neither, the git
+remote helper sends it only to this machine, to whichever process answers there.
+A `particles::` address that names any other engine is read without the token.
 
 The client refuses to send the engine token over `http://` to a non-loopback
 host unless `engine.allow_plaintext_token` is set. The same rule covers an
@@ -663,10 +703,24 @@ finds it on a trusted `PATH`, and a program it finds that way runs with that
 `PATH` too. The trusted `PATH` keeps only absolute entries that exist, that
 you or root own, and that no other user may write, judged with every link an
 entry resolves through and the directories above each, and falls back to the
-trusted default path when every entry is dropped. Two limits are accepted: an
+trusted default path when every entry is dropped. Three limits are accepted: an
 entry that an administrative group (`root`, `wheel`, `admin`, `sudo`) may
-write is kept, and the hook command you installed runs as you installed it,
-with only its relative `PATH` entries removed.
+write is kept; a write grant held only in a macOS access control list is not
+seen, since the check reads owners and mode bits; and the hook command you
+installed runs as you installed it, with only its relative `PATH` entries
+removed.
+
+A `particles` command adds no import path of its own, so working inside a
+cloned repository imports none of that repository's Python modules, and the
+embedding model is never loaded from the working directory: a Hugging Face
+cache placed by a relative path (`HF_HOME`, `HF_HUB_CACHE` or
+`XDG_CACHE_HOME`) is refused, and semantic search is off until the path is
+absolute. Three limits are
+accepted. A relative or empty entry in your own `PYTHONPATH` still applies.
+`uvicorn particles.api.app:app` and `python -m` put the working directory on
+the import path themselves, so start the engine with `particles engine serve`,
+or from a directory you trust. A benchmark run imports the adapter its operator
+names.
 
 Telemetry is off by default. With it on, spans describe outbound
 work, so an exporter pointed at a third-party collector ships that metadata
@@ -723,6 +777,41 @@ command-line verbs, and some print a stored line break as a new line, with
 known exceptions. JSON the `corpus`, `reindex` and
 `query` verbs print escapes every character outside ASCII. The `audit`
 report, which is Markdown, prints stored text as written, controls included.
+
+A claim, name or value written into an exported vault, article page or card is
+escaped for that format, and so is the prose a model writes from claims. In
+Markdown it adds no HTML, image, embed, Dataview field or tag, adds no link
+except a `[[wikilink]]` the text itself holds, and opens no code span that
+takes in the text after it; on an Anki card it renders no LaTeX or MathJax and
+plays no sound. The guarantee covers what
+these exporters write, read by CommonMark, Obsidian, Dataview, Logseq and Anki's
+own field syntax. Another plugin that gives ordinary characters a meaning of its
+own is outside it.
+
+An export writes nothing through a link it finds in its target. A note, the
+export's own manifest and journal, and each member of an interchange bundle
+replace a link at their name, and a note or a `pages` directory that leads
+outside the target is refused or skipped. An Obsidian or Logseq export also
+keeps a note changed since the last export unless you pass `--force`. A file
+you name yourself as the output of a single-file export is written where that
+name leads.
+
+An importer records who wrote a source only when the site it fetched vouches for
+that. A GitHub file's author is its last commit's, when GitHub verified that
+commit's signature, and otherwise the repository's owner when the address names
+one of its branches, never for a commit id or a pull request; a gist read by `git
+clone` has none, since only the address names one. A Mastodon author is recorded
+with the instance that served the post. An `AUTHOR` trust statement therefore
+rests only on a name the serving site confirmed, and is only as good as that
+site. The importers that read an author from a site's API (GitHub, Hacker News,
+Mastodon and Reddit) refuse an answer that a redirect fetched from another host.
+A GitHub Pages address may redirect to the account's own domain; the page is
+then stored with no author, because GitHub did not serve it. A refresh records
+the author the site names at that time, as a deposit does. The importer for a
+single site accepts only addresses on that site's own hosts, and the Wikidata,
+Nomisma and Numista listing importers follow a redirect the site sends to
+another public host. The Mastodon importer reads a post on whichever instance
+the address names.
 
 The folder importers do not follow a symlinked file: `particles import vault`,
 `particles import web-clipper` (including the daemon's captures watcher),
@@ -791,15 +880,23 @@ rewrite's rename can still be lost, since whatever appends to the inbox takes
 no lock (an accepted limit). After a pass that raised, `inbox watch` stops and
 the daemon waits for the next share before it tries again.
 
-An imported unit's provenance that names an entry or a belief the target
-store already holds, and a `supersedes` that names a belief it holds, are kept
-only as origin metadata, so a bundle cannot choose which of your entries
+An imported unit's provenance that names an entry, a snapshot or a belief the
+target store already holds, and a `supersedes` that names a belief it holds, are kept
+only as origin metadata, so a bundle cannot choose which of your sources
 attest its claims, widen a belief into another project's view or become your
 belief's successor. Every imported particle is asserted by the import, with
-the asserter the bundle claimed kept as an author. An import, and a restore
+the asserter the bundle claimed kept as an author, and so is every Subject it
+creates. An import is your act, so a Subject it creates is confirmed: its name,
+its aliases and its external references, as the bundle wrote them, decide which
+Subject a later claim from any source is filed under, where no Subject you
+already have holds that name as its own. Import only a bundle whose names you
+would accept, and read `particles subjects list` after one you are unsure of
+(an accepted limit). An import, and a restore
 without `--trust-bundle`, stores each belief as falsifiable and keeps a
-declared assertion modality, scope or polarity that would take the claim off
-the conflict surface only as the bundle's claim. An import admits ACTIVE
+declared assertion modality, scope, polarity or stance holder that would take
+the claim off the conflict surface only as the bundle's claim, so a bundle
+cannot carry a claim past arbitration or an explicit retraction of the same
+text. An import admits ACTIVE
 units only: it sets aside every unit with another lifecycle status, writing
 nothing for it and naming how many per status, and stores an admitted unit
 with no status reason, so its lifecycle here is what this store's
@@ -859,7 +956,10 @@ operator applies `links suggest` (`--apply`, or mode `APPLY` over HTTP with an
 operator key), each pair the duplicate judge reads as a paraphrase is linked as
 co-evidential, and a query then shows the higher-ranked claim of the pair with
 their pooled confidence. Each such link is recorded in the operator event log
-with the judge that decided it, and `links remove` undoes it.
+with the judge that decided it, and `links remove` undoes it. An agent with
+write access can link its own beliefs the same way. One agent's beliefs count
+as one witness, so however it links them they never show more confidence than
+the highest of them has alone.
 
 Each prompt fences the claims it reads, so a claim cannot answer the probe for
 the model. The re-anchor and release passes are belief writers, so a claim
@@ -870,9 +970,17 @@ and so is each retirement made by the abstraction pass, `lint --fix`,
 `reindex`, the generation cascade and the trust cascade. The update and
 re-anchor passes retire only extracted claims, and an agent's own earlier
 claim when the same agent later states a new value; neither retires a claim
-the operator asserted. A retired claim stays in the store with its history and
-stays retired: the one status change back to active undoes a duplicate merge,
-and a review can admit a held restatement of a retired value as a new claim.
+the operator asserted. Two different entries count as one source only when both
+record the same author or contributors, or both are your own harvests: two
+unattributed pages of one site never retire each other's claims. When a source
+that can change is read again and no longer states a claim, every claim that
+rests on it alone is retired, one you asserted from it included, and the record
+says the source moved on, never that a newer claim replaced yours. A retired
+claim stays in the store with its history and stays retired: the one status
+change back to active undoes a duplicate merge, and a review can admit a held
+restatement of a retired value as a new claim. A claim held for review can
+return to active when the nightly disclosure pass withdraws the conflict it was
+held for (`consolidation.contradiction_disclosure.enabled`).
 
 Part of the 2026-10-23 review's finding on the update pass is still open.
 A rule file (`AGENTS.md`, `CLAUDE.md`) retires only its own
@@ -884,8 +992,8 @@ retire an older claim from another, and a harvester key's deposit can retire a
 belief another harvest deposited. The confirming second reading asks the model
 the same question again rather than re-reading the source passages, and
 automatic retirements are not summarised at session start. An operator key's
-text deposit that names a URL shares that host's update lineage with your
-dated, unattributed captures from it. The session-date repair
+text deposit shares an update lineage with your dated captures from the same
+host only when both record the same author or contributors. The session-date repair
 (`particles memory redate`) repairs only the harness's own session deposits,
 holds the date it writes to the first capture, and reads a transcript only
 when the session id has a session id's shape and the transcript lies inside
@@ -1022,8 +1130,17 @@ skipped when the repository's own config sets any `gpg.*` key,
 `user.signingKey`, `commit.gpgSign` or `tag.gpgSign`, so signing follows only
 your global choice. That commit's `git` runs without an inherited
 `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` or `GIT_ATTR_SOURCE`, but it still
-reads the global config an inherited `HOME` or `XDG_CONFIG_HOME` names, and a
-filter driver that config sets runs when `MEMORY.md` is staged.
+reads the global config an inherited `HOME` or `XDG_CONFIG_HOME` names.
+The commit starts no filter, textconv or merge program, and no hook except one
+your own global config defines. It is skipped
+when the repository's own config names one, and when a filter from any config,
+Git LFS included, applies to a file in the memory directory. A git repository
+nested under the memory directory is left out of the commit.
+
+A `git` command Particles runs over a checkout already on your machine fetches
+nothing: every git transport is refused there, so the checkout's own config
+cannot have one start a program. On a partial clone, a command that needs an
+object the checkout lacks fails.
 
 ### The MCP write surface is a local-process trust boundary, not a network one
 
@@ -1072,7 +1189,10 @@ cannot change each other's beliefs, and it admits only a belief asserted as an
 agent's, or, for the memory-server facade's identity, one migrated from a
 memory-server export, unless `mcp.write.allow_cross_asserter` is set; no agent
 key can change what an extractor, the interchange import or a maintenance pass
-asserted, and none may change an operator-asserted belief. Keys that share a
+asserted, and none may change an operator-asserted belief. A restatement
+follows the same rule: asserting text the store already holds adds a source to
+that belief only when the agent may change it, and otherwise stores the agent's
+own copy beside it. Keys that share a
 principal share ownership: an HTTP MCP server's key under `mcp:claude-code`
 owns what the stdio server asserted, by design. An agent's belief cites a
 source the agent deposited itself, or one that reads exactly as such a deposit

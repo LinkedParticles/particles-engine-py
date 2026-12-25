@@ -23,8 +23,17 @@ from .duplicate_groups import GroupRulings
 #: The key prefix whose permanent dismissal is member-scoped.
 _SOURCE_PREFIX = f"{CardKind.SUBJECTLESS_SOURCE.value}:"
 
+#: The key prefix whose affirmations are member-scoped.
+_UNEXAMINED_PREFIX = f"{CardKind.UNEXAMINED_RELIANCE.value}:"
+
 #: The key prefix whose permanent rulings are partitions of their members.
 _GROUP_PREFIX = f"{CardKind.DUPLICATE_GROUP.value}:"
+
+#: The key prefix whose ``separate`` rulings name subjects.
+_REGION_PREFIX = f"{CardKind.STRANDED_REGION.value}:"
+
+#: The ruling a stitch card's ``separate`` records.
+SEPARATE_RULING = "separate"
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -47,6 +56,23 @@ def _is_group_ruling(payload: dict[str, object]) -> bool:
     )
 
 
+def _is_separate_ruling(payload: dict[str, object]) -> bool:
+    """A stitch card's ``separate``: a permanent ruling on the subjects it names."""
+    key = payload.get("card_key")
+    return (
+        isinstance(key, str)
+        and key.startswith(_REGION_PREFIX)
+        and payload.get("snoozed_until") is None
+        and payload.get("ruling") == SEPARATE_RULING
+    )
+
+
+def _member_scoped(payload: dict[str, object]) -> bool:
+    return (
+        _is_source_dismissal(payload) or _is_group_ruling(payload) or _is_separate_ruling(payload)
+    )
+
+
 def _is_source_dismissal(payload: dict[str, object]) -> bool:
     key = payload.get("card_key")
     return (
@@ -64,7 +90,11 @@ async def suppressed_keys(session: AsyncSession) -> set[str]:
     a later subjectless belief from the same source raises the card again.
     A permanent ``split`` or ``dismiss`` of a ``duplicate_group``
     card hides no key either: it partitions the claims it named, which
-    :func:`group_rulings` reports.
+    :func:`group_rulings` reports. An affirmation on an
+    ``unexamined_reliance`` card hides no key: it rules on the beliefs it
+    named, which :func:`affirmed_particles` reports. A stitch
+    card's ``separate`` rules on the subjects it named, which
+    :func:`separate_subjects` reports.
     """
     now = datetime.now(UTC)
     suppressed: set[str] = set()
@@ -78,7 +108,7 @@ async def suppressed_keys(session: AsyncSession) -> set[str]:
             continue
         until_raw = payload.get("snoozed_until")
         if until_raw is None:  # permanent dismiss
-            if not _is_source_dismissal(payload) and not _is_group_ruling(payload):
+            if not _member_scoped(payload):
                 suppressed.add(key)
             continue
         try:
@@ -92,10 +122,46 @@ async def suppressed_keys(session: AsyncSession) -> set[str]:
         session, event_type=OperatorEventType.BELIEF_AFFIRMED, limit=10_000
     ):
         key = (ev.payload or {}).get("card_key")
-        if isinstance(key, str):
+        if isinstance(key, str) and not key.startswith(_UNEXAMINED_PREFIX):
             suppressed.add(key)
 
     return suppressed
+
+
+async def affirmed_particles(session: AsyncSession) -> set[str]:
+    """Every belief a ``BELIEF_AFFIRMED`` event names, on any card.
+
+    An operator who affirmed a belief has examined it, so it is never a member
+    of an ``unexamined_reliance`` card again (an affirmation is permanent).
+    """
+    out: set[str] = set()
+    for ev in await list_events(
+        session, event_type=OperatorEventType.BELIEF_AFFIRMED, limit=100_000
+    ):
+        out.update(r.ref_id for r in ev.refs if r.ref_kind is EventRefKind.PARTICLE)
+    return out
+
+
+async def dismissed_card_keys(session: AsyncSession) -> set[str]:
+    """The keys a standing permanent dismissal hides.
+
+    The member rule does not count a card so hidden as the belief's other card:
+    the dismissal ruled that card's question, not whether the belief is right.
+    Source dismissals and group rulings are member-scoped and hide no key.
+    """
+    out: set[str] = set()
+    for ev in await list_events(
+        session, event_type=OperatorEventType.CURATION_CARD_SNOOZED, limit=10_000
+    ):
+        payload = ev.payload or {}
+        key = payload.get("card_key")
+        if (
+            isinstance(key, str)
+            and payload.get("snoozed_until") is None
+            and not _member_scoped(payload)
+        ):
+            out.add(key)
+    return out
 
 
 async def dismissed_members(session: AsyncSession) -> set[str]:
@@ -111,6 +177,17 @@ async def dismissed_members(session: AsyncSession) -> set[str]:
         if _is_source_dismissal(ev.payload or {}):
             members.update(r.ref_id for r in ev.refs if r.ref_kind is EventRefKind.PARTICLE)
     return members
+
+
+async def separate_subjects(session: AsyncSession) -> set[str]:
+    """The subjects a standing stitch ``separate`` ruling names."""
+    out: set[str] = set()
+    for ev in await list_events(
+        session, event_type=OperatorEventType.CURATION_CARD_SNOOZED, limit=10_000
+    ):
+        if _is_separate_ruling(ev.payload or {}):
+            out.update(r.ref_id for r in ev.refs if r.ref_kind is EventRefKind.SUBJECT)
+    return out
 
 
 async def group_rulings(session: AsyncSession) -> GroupRulings:

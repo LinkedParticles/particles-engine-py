@@ -24,6 +24,12 @@ from __future__ import annotations
 
 _bound_project: str | None = None
 
+#: The harness session this server was started for, as the launching surface
+#: read it. A harness's convention, so this module only holds the
+#: result. The server keeps the id it was started with: after ``/clear`` it is
+#: the previous session's.
+_bound_session: str | None = None
+
 
 def bind_project(key: str | None) -> None:
     """Bind this server process to ``key`` (``None`` unbinds — the test seam)."""
@@ -34,6 +40,17 @@ def bind_project(key: str | None) -> None:
 def bound_project() -> str | None:
     """The project this server is bound to, or ``None`` for an unbound server."""
     return _bound_project
+
+
+def bind_session(session_id: str | None) -> None:
+    """Record the harness session this server serves (``None`` unbinds — the test seam)."""
+    global _bound_session
+    _bound_session = session_id or None
+
+
+def bound_session() -> str | None:
+    """The harness session id served rows carry, or ``None`` when the harness gave none."""
+    return _bound_session
 
 
 def observer_for(all_projects: bool) -> str | None:

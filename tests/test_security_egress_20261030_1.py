@@ -340,8 +340,8 @@ _LOG_SECRET = "sec10-userinfo-secret-7c2d"
 def _exporting_handler() -> tuple[logging.Handler, object, object]:
     pytest.importorskip("opentelemetry.instrumentation.logging.handler")
     from opentelemetry.instrumentation.logging.handler import LoggingHandler
-    from opentelemetry.sdk._logs import LoggerProvider
-    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
     from particles.observability import setup as setup_mod
 

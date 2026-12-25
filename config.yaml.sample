@@ -62,7 +62,10 @@ storage:  # [client]
   write_lock:
     enabled: true
     # Seconds a writer waits for the lock before erroring (retryable). Sized to
-    # the 30 s busy_timeout it backs up.
+    # the 30 s busy_timeout it backs up. A short write a client waits on (an
+    # operator verb over HTTP) waits this long in all, behind the engine's own
+    # writers as well as other processes, then gets a 503; a background writer
+    # queues behind the engine's own writers without a limit. Negative: no limit.
     timeout_seconds: 30.0
     # Lockfile path; unset ⇒ "<database file>.writelock" beside the store DB.
     # path: ./particles.db.writelock
@@ -278,7 +281,7 @@ build:  # [engine]
 # store. The bearer token the client presents is a SECRET — set the
 # PARTICLES_ENGINE_TOKEN env var (distinct from the server's PARTICLES_API_KEY);
 # it never goes here.
-engine:  # [engine]
+engine:  # [client]
   # base_url: "http://mac-mini.local:8000"   # unset = local-direct (default)
   timeout_seconds: 60.0
   # The engine token (PARTICLES_ENGINE_TOKEN) is refused over a non-loopback
@@ -373,6 +376,19 @@ mcp:  # [engine]
   # The answer still reads all of top_k; the response's hits_omitted says how
   # many it read that the list leaves out.
   query_hits: 10
+  # Tools that tools/list describes by the paragraphs before their Args block
+  # alone. A client keeps every listed description in the model's context for
+  # the whole session, so a rarely called tool costs its argument notes in
+  # every session. The notes stay one call away: the tool_help tool, registered
+  # whenever a tool is listed bare, returns them. Input schemas and results are
+  # unchanged. Empty (the default) lists every tool whole, with no tool_help.
+  # A name that is no tool of this server is skipped with a warning.
+  # Example, keeping query, particle_show and events_list whole (about a third
+  # off the read tools' listing):
+  #   bare_tools: [particles_list, particle_search, subjects_list,
+  #     subjects_search, subjects_show, list_taxonomies, list_corpus_entries,
+  #     lint, links_suggest, corpus_links_suggest, event_show, graph_view]
+  bare_tools: []
   write:
     # Allowlist of store handles writable over MCP. EMPTY = no MCP writes at all.
     # A listed store must reconcile in 'multi' (see reconciliation.per_store).
@@ -479,6 +495,19 @@ claude_code:  # [engine]
   # Internal per-hook deadline (seconds), far under Claude Code's own 600 s
   # hook timeout. On expiry the hook logs and exits 0 with no output.
   hook_deadline_seconds: 10.0
+  # Seconds SessionStart may spend reading which lines of the loaded MEMORY.md
+  # the store no longer holds as current (retired, superseded, deleted); it
+  # names each one at the top of the session's context. Taken off the hook
+  # deadline before the freshness check. A slow read costs only that section.
+  # 0 turns the read off.
+  loaded_status_deadline_seconds: 1.5
+  # At most this many such lines, then one line counting the rest.
+  loaded_retired_max_lines: 20
+  # A session start that finds the loaded MEMORY.md region stale queues a
+  # re-render for the SessionEnd worker, so later sessions load a current one.
+  # A start that only found new lines does so at most once per memory
+  # directory per this many minutes; one that found a retired line always does.
+  start_render_min_interval_minutes: 30
   # What a session's digest and MEMORY.md region see.
   #   store   — the whole store: every project sees everything.
   #   project — the default: global beliefs plus those observed in
@@ -634,6 +663,8 @@ llm:  # [client]
   # use_judge:          # the utility-mining use judge. Compiled default
   #   provider: anthropic # is Sonnet: the activation gate measured a Haiku-class judge
   #   model: claude-sonnet-5-5  # short of its bar and Sonnet well over it.
+  # group_title:        # the written title of a group in a graph overview
+  #   model: claude-sonnet-5-5
   #
   # Named OpenAI-compatible providers: every non-Anthropic vendor —
   # hosted (OpenAI, DeepSeek, Kimi, gateways) or local (Ollama, llama.cpp,
@@ -781,6 +812,11 @@ extraction:  # [client]
   # whole html_chunk_size chunk at the worst measured rate, and is
   # claude-haiku-4-5's output limit.
   retry_max_tokens: 64000
+  # A reply that lists no claims for a text of at least this many characters is
+  # asked again once, without the reply schema: some models close the list at
+  # once when decoding against a schema. A second empty list is accepted and
+  # noted, so the cost is one extra call per such text. 0 disables it.
+  empty_reply_recheck_min_chars: 1000
   # An extraction call answered with HTTP 429 (rate limited) is retried up to
   # this many times before it counts as failed and its snapshot stays PENDING.
   # The wait is the reply's retry-after, else the backoff doubled per attempt,
@@ -903,6 +939,23 @@ extraction:  # [client]
   duplicate_suppression:
     enabled: true
 
+  # The told question. A claim from a session transcript that adds
+  # nothing to a passage the session was told (a loaded rule or memory file, a
+  # belief the store showed it, the environment block, a harness notice) is
+  # marked `told` and keyed by its teller in the co-evidential merge. Every
+  # rung runs in shadow until its stamp is listed in `admitted`, so by default
+  # only the shadow record is written; `particles labels sheet --question told`
+  # draws the owner's sample and `labels standings` reads the bar.
+  told:
+    enabled: true
+    # told-contained's floor: share of the claim's content tokens (negators
+    # kept) one told sentence must hold, beside the identifier guard.
+    containment: 0.8
+    # Rung stamps the owner admitted, e.g. [told-exact@1]. Empty: shadow only.
+    admitted: []
+    # Told sentences read per transcript at most.
+    max_sentences: 20000
+
   # Second reading of a confirmed contradiction. A pair the §6.6
   # contradiction probe confirms is read again before extraction acts on it:
   # on `llm.verification`, with each claim's source name and kind (a note, or
@@ -1012,6 +1065,10 @@ validity_backfill:  # [engine]
   # for the window route (`query --during`). No model call, so no rate limit.
   # How often a run commits.
   commit_interval: 200
+  # Run the same pass in every `particles memory consolidate` cycle, right
+  # after extraction, so new claims are dated by the next run and a cue-rule
+  # edit regenerates overnight. Zero model cost. false leaves it to the verb.
+  consolidate: true
 
 extraction_stance:  # [client]
   # When true (default), the general extractor flags a candidate
@@ -1367,6 +1424,16 @@ generation:  # [engine]
     # Record "replaced by" lineage when a reworded claim's two update
     # readings say the value changed.
     lineage: true
+  still_stated:
+    # Before an edited note's earlier claims are retired, look for each one
+    # the new reading left out in the note's new text: every code span, number
+    # and identifier the claim names, together in one passage with most of its
+    # words. No model call. false asks nothing.
+    enabled: true
+    # Rung stamps whose verdict keeps the claim (still_stated@1). Empty holds
+    # the rung in its admission period: verdicts are recorded and would-be
+    # keeps counted, and the claim is retired as before.
+    admitted: []
 
 # Cross-entry §6.6 reconciliation policy.
 reconciliation:  # [engine]
@@ -1494,9 +1561,9 @@ utility:  # [engine]
     #
     # Two couplings move with λ. An owner lens at ω = 0.04 sits on its
     # owner-share ceiling here and at 0.015 alike; re-check ω with
-    # `particles memory sweep-owner-lift` if you set one. explicit_weight below
-    # was sized against a far smaller λ: one press now buys 0.065 * ln 26,
-    # about 0.21 of lift.
+    # `particles memory sweep-owner-lift` if you set one. A useful press no
+    # longer moves with λ: explicit_target_lift below is held as the lift one
+    # press buys, and its weight is derived from this λ.
     #
     # Calibrate against your own store rather than porting this number:
     #     particles memory sweep-rank-lift --off-head-cohort --head 60 --head 200
@@ -1529,24 +1596,24 @@ utility:  # [engine]
     # metered nights of 2026-10-12 to 10-16. The lower figure keeps the
     # estimate above the bill.
     estimate_chars_per_token: 2.1
-  # What ONE explicit operator gesture (`particles memory useful <id>`)
-  # is worth relative to one mined event. This is not a lens/`utility_rules`
-  # field: it parameterises evidence *production* in this store, not the portable
-  # policy for interpreting another store's evidence.
+  # The rank-lift ONE explicit operator gesture buys a belief with no other use,
+  # at default.rank_lift above (`particles memory useful <id>`). The
+  # press's weight is derived when beliefs are ranked, w = e^(L / rank_lift) - 1,
+  # so re-tuning rank_lift does not change what a press buys. This is
+  # not a lens/`utility_rules` field: it parameterises evidence *production* in
+  # this store, not the portable policy for interpreting another store's evidence.
   #
-  # It must sit well above 1.0 or the explicit channel cannot function. The two
-  # channels have structurally different event RATES: the miner emits one event
-  # per (belief, session) and accrues tens unattended, while a gesture fires once
-  # and is capped at one credit per belief per principal per day.
-  # At 1.0 a deliberate press buys `rank_lift * ln 2` against the
-  # `rank_lift * ln(1+R)` a well-used belief earns for free — about a fifth of
-  # head entry on the dogfood store — so the verb would change nothing.
-  #
-  # The default is set by log-parity with head entry: one press should carry
-  # roughly what a well-used belief has earned, i.e. ln(1+w) ~ ln(1+R_head).
-  # Re-calibrate against your own store with `particles memory sweep-rank-lift`
-  # — a store whose beliefs accumulate mined events faster needs a higher value.
-  explicit_weight: 25.0
+  # 0.09 is the owner's store's value: one press puts a guideline action mining
+  # cannot credit in the middle of a 60-belief head, and a belief at the 0.700
+  # confidence cap below the five most-used beliefs. Where a press
+  # lands depends on the head, so calibrate against your own store:
+  #     particles memory sweep-rank-lift --press <id> --press-lift 0.09 --head 60
+  # 0 records presses without ranking them.
+  explicit_target_lift: 0.09
+  # Pins the weight instead (sized it at 25 against rank_lift 0.011).
+  # A pinned weight does not follow rank_lift, and `particles config validate`
+  # warns. Set one of the two, never both.
+  # explicit_weight: 25.0
 
   # The nightly rank-lift monitor: a read-only consolidation pass
   # that checks whether rank_lift above still does its job, in every view a
@@ -1628,6 +1695,11 @@ observer_scope:  # [engine]
   # no project, never global, so a stamping gap fails closed. A keyless entry
   # without one (a hand deposit, a web page, ~/.claude/CLAUDE.md) is global.
   harness_tags: ["claude-code", "codex"]
+  # Infixes that mark a project key as a worktree of the project named before
+  # it. Read only when deciding whether an explicit retraction carries to a
+  # verbatim copy: a repository's worktrees count as the
+  # repository there. Visibility compares keys as stored.
+  worktree_infixes: ["--claude-worktrees-"]
 
 # Read-side confidence-modulation operator policy.
 confidence:  # [client]
@@ -1696,6 +1768,13 @@ subjects:  # [engine]
   # ExternalRef links with confidence below this threshold are suppressed
   # from Obsidian export and flagged by Lint.
   wikidata_link_suppress_threshold: 0.25
+  # a Wikidata-linked subject's class is its item's instance-of,
+  # read from a per-item cache. A cache row is refetched this many days after
+  # it was fetched; 0 turns expiry off. An expired row is still served.
+  wikidata_class_ttl_days: 90
+  # The most items one class fill fetches (missing classes, then missing
+  # class labels, then expired rows); the rest waits for the next run.
+  wikidata_class_max_items_per_run: 500
   # external-authority candidates scored below this floor are not
   # attached at resolution time; the resolver falls back to a bare-local
   # Subject. Must be <= wikidata_link_suppress_threshold and below the 0.5
@@ -1811,6 +1890,9 @@ subject_gate:  # [engine]
   # name as a Subject scoped by the source's project (only when a project key
   # is known; otherwise it is suppressed), `suppress` drops it. A class missing
   # here is suppressed; set every class to `suppress` for behaviour.
+  # A particle or corpus-entry id (`p-26e4eca9`, a UUID, a bare eight-hex
+  # prefix) is class `record_id`: always suppressed, on every source, whether
+  # or not the gate is enabled, and never configurable here.
   dispositions:
     self_vocabulary: suppress
     version_number: suppress
@@ -1818,16 +1900,40 @@ subject_gate:  # [engine]
     filename: qualify
     snake_case: qualify
     cli_command: qualify
+    # a pull request or a release is one Subject (`change_ref`,
+    # `release_ref`, placed at a repository below); a commit id, a branch name
+    # and a background-task id are none. A commit class set to `qualify` is
+    # left to the classes above, as before.
+    change_ref: qualify
+    release_ref: qualify
+    commit_id: suppress
+    branch_name: suppress
+    task_id: suppress
   # Recovery tiers `subjects relink-gated` applies by default, and that the
   # `gated_subjects` curation card covers: 1 = the gated-subjects
   # record on the particle, 2 = the structured claim's subject term, 3 = the
   # claim's backtick spans. Add a tier only after checking its precision on a
   # dry-run sample of your own store.
   relink_tiers: [1, 2, 3]
+  # Where a bare work identifier belongs. A `#992` or `v1.2.3` names
+  # no repository, so it is placed in its namespace's repository, which only the
+  # operator can name; with no entry here such names are left as they were.
+  # A bare version needs the release tag and a bare hex string needs the commit,
+  # which only `subjects fold-work-ids --repo DIR` (or --tags / --commits) knows.
+  work_ids:
+    # Namespace key (the project key) -> its repository, Owner/repo.
+    repositories: {}
+    # Other repositories a `repo#N` may name without its owner (Owner/repo).
+    related_repositories: []
+    # Product names this repository's releases are written under
+    # (`particles 1.2.3`, an image name); the repository's own name always counts.
+    products: []
+    # A name led by one of these is a branch name.
+    branch_prefixes: [claude/, codex/, feat/, feature/, fix/, hotfix/, chore/, release/, dependabot/]
 
 # Per-authority subject-resolution policy. Keyed by namespace; any
 # omitted authority uses its built-in defaults. Built-in authorities:
-# artifact, numista, km_catalog, wikidata, isbn, doi. Example:
+# artifact, work, numista, km_catalog, wikidata, isbn, doi. Example:
 #   authorities:
 #     wikidata:
 #       enabled: true     # turn an authority off without code
@@ -2050,6 +2156,15 @@ lint:  # [engine]
   # Fires when 1 - recency_factor >= this threshold. 0.5 = flag once age has at
   # least halved the recency multiplier. Read-only WARNING; never flips status.
   recency_decay_threshold: 0.5
+  # RETRACTED_RESTATEMENT detector: flag an ACTIVE belief whose
+  # embedding is at this cosine or more from a belief you retracted with
+  # `particles particle retract`. Chosen for all-MiniLM-L6-v2; measure it again
+  # before keeping it under another embedding model. Read-only WARNING and a
+  # curation card; never retracts anything.
+  retracted_restatement_threshold: 0.90
+  # The most retracted beliefs that detector compares against, the most
+  # recently retracted first. Lint reports how many were left out.
+  max_retraction_anchors: 2000
 
 obsidian:  # [engine]
   # Minimum number of extracted particles a subject must have to appear in the export.
@@ -2198,6 +2313,52 @@ graph:  # [engine]
   max_particles_per_subject: 50
   # Upper bound on the --hops neighbourhood radius for --subject scope.
   max_hops: 2
+  # A --subject render also carries the particles that join its rendered
+  # subjects, cuts a crowded hop by how many particles each subject shares
+  # with the anchor, and groups the subjects that share particles. false
+  # restores the earlier render: the anchor's particles only, no groups.
+  neighbour_links: true
+  # Most particles one pair of rendered subjects shows beyond the anchor's
+  # own, best effective confidence first. Line width uses the exact count.
+  max_particles_per_link: 3
+  # An overview of a subject's neighbourhood counts every neighbour in a part
+  # and draws none: the largest groups, the smaller groups together, and the
+  # subjects in no group. This many groups are parts of their own.
+  max_groups: 12
+  # How many members each part of an overview names.
+  group_members_listed: 5
+  # The most neighbours an overview reads the links of and groups, taking the
+  # ones that share the most particles with the anchor. Any beyond it are
+  # counted as ungrouped, and the render says how many.
+  max_overview_subjects: 2000
+  # A crowded group of an overview opens as its own groups, each counted and
+  # captioned, where it would otherwise open as a picture of its subjects.
+  # A group is crowded when this many lines or more run between two different
+  # groups inside it (a line joins two subjects that share a claim). The
+  # reader can switch between the two views either way.
+  part_groups_min_crossing_lines: 31
+  # Written titles for the groups of an overview. A model composes each from
+  # the store's claims about the group's members. The consolidation cycle and
+  # `particles graph titles <subject>` write them; a render only reads them.
+  # Both also write a title for each group inside a group that opens as its
+  # own groups (part_groups_min_crossing_lines): one request a night for each
+  # such group that holds a group without a title.
+  # false writes none, and the titles already stored are still shown.
+  group_titles: true
+  # How many of the most-connected subjects the consolidation cycle writes
+  # titles for. A subject whose neighbourhood fits in max_nodes gets none.
+  max_titled_anchors: 10
+  # What a title is written from: this many of a group's most-linked members,
+  # this many claims about each, and this many claims naming two or more of
+  # them. A stored title is matched to a group by the first, so changing it
+  # lets stored titles lapse until they are written again.
+  title_members: 12
+  title_claims_per_member: 2
+  title_joining_claims: 8
+  # What the cost estimate of a title request assumes: characters per input
+  # token and output tokens per request, both measured on the first trials.
+  title_estimate_chars_per_token: 2.5
+  title_estimate_output_tokens: 450
   # Retrieval-set size for --query scope.
   query_top_k: 25
   # Directory GET /graph?scope=projection reads manifests from; the request's
@@ -2244,6 +2405,20 @@ links_suggest:  # [engine]
   max_cluster_size: 50
   # `--apply` over more than this many pairs requires an explicit `--yes`.
   apply_confirm_threshold: 10
+  # Pair claims across Subjects: two near-duplicate claims are a
+  # candidate whatever Subjects extraction filed them under, and each pair
+  # says whether its sides share one. false restores the per-Subject scan.
+  # An off switch, not a tuning knob: the floor is candidate_threshold.
+  cross_subject: true
+  # Bounds on one request: a threshold below min_threshold is
+  # refused, and the scan stops with a warning once it has found max_pairs
+  # pairs. The owner's store held about 12,500 pairs at 0.92 in 2026-12.
+  min_threshold: 0.5
+  max_pairs: 250000
+  # The most pairs one request sends to the LLM judge (--llm-judge, --apply,
+  # a semantic curation build). Pairs sharing a Subject go first; the rest
+  # keep no verdict, and the report says how many.
+  max_judged_pairs: 10000
   # Exact-duplicate auto-merge — `particles links dedup`. The one
   # store-mutating curation path. Applies ONLY to byte-identical ACTIVE content
   # within a Subject, decided by SHA-256 with no LLM call and no similarity
@@ -2274,6 +2449,22 @@ links_suggest:  # [engine]
     max_judged: 2000
     # Pairs per judge call.
     judge_batch: 25
+  # Link a claim another source restates, where the judge is admitted.
+  # Both claims stay active; a link adds no confidence until
+  # rules.
+  cross_source:
+    # Cosine bands the judge is admitted on: none | high (0.97 and above) |
+    # all. Set only after your labels of that band's SAME verdicts clear the
+    # bar (at least 100, Wilson lower bound 0.95).
+    admitted: none
+    # The judge stamp the admission was measured on; a different stamp
+    # links nothing until the band is labelled again.
+    admitted_stamp: duplicate_judge@32f17ea86f832a0e
+    # Judge questions one snapshot's extraction may ask; the rest wait for
+    # the consolidation pass.
+    max_per_snapshot: 25
+    # Judge questions one consolidation pass may ask.
+    max_per_run: 500
 
 # Citation-signal deposit suggestions. Track URLs mentioned across
 # the corpus — including undeposited ones — and rank the undeposited ones as
@@ -2355,8 +2546,9 @@ curation:  # [engine]
   # against this config file's directory, never the working directory.
   projection_manifests: []
   #   - docs/projection/readme.yaml
-  # serve the queue from a persisted card collection (built nightly by
-  # the consolidation cycle, or on the first read of a cold store)
+  # serve the queue from a persisted card collection (built by the
+  # consolidation cycle on a night its census runs, weekly by default
+  # under consolidation.census.interval_hours, or on the first read of a cold store)
   # instead of running every finder per request. Measured 2026-08-02 on the
   # dogfood store: 172 s per request before, well under a second after. Set
   # false to restore the build-every-request behaviour verbatim.
@@ -2404,6 +2596,14 @@ curation:  # [engine]
     # (`particles episode --sheet` prints each entry's key). An entry is
     # added only after the owner's labelled sheet clears the bar.
     admitted: []
+    # rung stamps whose "session-bound" reading leaves a subjectless
+    # claim out of the cards that ask for its subject, e.g.
+    # "regen.episode@<digest>~anthropic:claude-sonnet-5-5". A claim with a
+    # suggested subject stays on its card. The claim stays active and
+    # subjectless, lint still reports it, `no_subject:<id>` still opens it, and
+    # each queue says how many were left out. A stamp is listed only after the
+    # owner's labels admit it on withhold@1 (`particles labels standings`).
+    subject_admitted: []
     # `particles episode`: max reader calls per minute (0 disables the delay),
     # max claims per run (0 means the whole backlog; the pass commits as it
     # goes), and how often it commits.
@@ -2419,6 +2619,16 @@ curation:  # [engine]
     # Thinking tokens per reader call in the `--dry-run` price estimate (an
     # upper bound; the run's own usage line reports what was billed).
     estimate_thinking_tokens: 1500
+  # offer only the cards a session has reached. A card is awake
+  # when a session start or a served result named one of its beliefs, or the
+  # belief carries a utility event, inside window_days, or an ACTIVE belief is
+  # derived from it. Every other open card is dormant: kept and counted,
+  # listed by `particles curate --dormant`, and offered again once a session
+  # reaches it. A store with no exposure row and no utility event inside the
+  # window offers every card. Off as compiled, so an upgrade changes no queue.
+  reach:
+    enabled: false
+    window_days: 90
   # Weights for the additive leverage score.
   leverage_weights:
     dependency_count: 1.0
@@ -2444,6 +2654,26 @@ curation:  # [engine]
     floor: 0.05
     # R at which use saturates: ln(1 + R) / ln(1 + use_norm_cap).
     use_norm_cap: 20
+    # exposure counts as reliance too. A belief session starts
+    # showed, or queries and MCP reads served, in at least min_exposures
+    # distinct sessions inside curation.reach.window_days scores
+    # ln(1 + n) / ln(1 + exposure_norm_cap), capped at 1, beside use and
+    # dependents. Read when the collection is built; no read path changes.
+    exposure:
+      # false restores the stakes exactly.
+      enabled: true
+      min_exposures: 3
+      exposure_norm_cap: 20
+  # one card per source for the ACTIVE beliefs that at least
+  # raise_at distinct sessions were shown or served inside
+  # curation.reach.window_days, that no session used and that nobody has
+  # examined (affirmed, or asserted as an operator). Offers affirm, a paged
+  # retire (retire_page members a press), per-belief supersede and retract,
+  # and snooze. A store with no exposure rows raises none.
+  unexamined:
+    enabled: true
+    raise_at: 10
+    retire_page: 25
 
 # First-run memory audit — `particles audit [PATH]`, also the
 # closing step of `particles init claude-code`. Presentation + cost gating
@@ -2484,11 +2714,29 @@ audit:  # [engine]
   # fill goes to the other. Ordering only: no pair is dropped, a store that was
   # never rescoped is not reordered, and uncapped `particles lint` ignores it.
   cross_scope_probe_share: 0.2
+  # Under the probe cap, the share spent on pairs with a reached side: a claim
+  # a session start named, a read served or a utility event credits within
+  # curation.reach.window_days. Highest similarity first, after the
+  # cross-scope reservation; a pair of two reached claims is a candidate even
+  # when neither is new. Independent of curation.reach.enabled. Inert on a
+  # store with no exposure record; 0 restores the order before.
+  reached_probe_share: 0.5
+  # Put each pair the census probe flagged and the second reading rejected to
+  # the update question: tonight's rejections, then the ones the
+  # probe ledger recorded earlier. A change, or a fixed slot given two values,
+  # that one reader sees both sides of is disclosed as an INCONSISTENCY card
+  # after every confirmed contradiction. Nothing is retired on this route.
+  census_changes_to_update: true
+  # Update questions per census at most. Each is a first reading and, on a
+  # change, a confirming reading on llm.verification.
+  max_census_change_readings: 25
   # Read each pair the probe flagged a second time, on llm.verification, with
   # each claim's source passage, note name and note date, and count only the
   # confirmed pairs. The report discloses "N flagged, M confirmed".
-  # false counts every flag, as before. The nightly census and
-  # `particles curate --semantic` follow this setting too; lint never verifies.
+  # false counts every flag, as before. The nightly census,
+  # `particles curate --semantic` and `particles lint --semantic` follow this
+  # setting too; lint shows a flag the second reading does not confirm as a
+  # CONTRADICTION_UNCONFIRMED warning (`--no-verify` skips the readings).
   verify_contradictions: true
   # Cap on second readings per run, spent in probe order. A flag past the cap
   # is disclosed as unverified and is not counted.
@@ -2566,6 +2814,24 @@ audit:  # [engine]
   estimate_verify_input_tokens: 1500
   estimate_verify_output_tokens: 1024
   estimate_seconds_per_verification: 2
+  # Subject-resolution calls: the Wikidata judge extraction asks about each
+  # ambiguous name when subjects.wikidata_candidate_selection is llm_judge,
+  # on llm.subject_resolution. One call per ambiguous name, not per subject
+  # (known names and remembered verdicts cost none), so the count is modelled
+  # per 1,000 extraction output tokens: none at the low end, this rate times
+  # the high end's output at the high end and the ceiling. Sources in
+  # subjects.skip_live_authorities_source_types (transcripts, journals) never
+  # ask Wikidata and are not counted. Measured on
+  # claude-sonnet-5-5: 1.93 on one 130k-character web page into an empty
+  # store (2026-12-14, 172 calls, one run), 0.56 on the default-model gate's 18
+  # extraction calls and about 0.8 on the trip-vs-move runs (2026-10-13). The default is
+  # the highest, rounded up; raise it if a run's usage line shows more.
+  estimate_resolution_calls_per_1k_output_tokens: 2.0
+  # One resolution call: claim plus up to seven candidates in, one JSON line
+  # out. Measured 823 to 874 in and 14 to 62 out per call over those runs;
+  # both lean high, and a thinking model's thinking is billed as output.
+  estimate_resolution_input_tokens: 900
+  estimate_resolution_output_tokens: 80
 
 # Scheduled consolidation — the dream cycle:
 # `particles memory consolidate`, typically run from launchd/cron with
@@ -2593,6 +2859,18 @@ consolidation:  # [engine]
   # 20 = daily scheduling with headroom for clock drift, so a laptop that was
   # asleep at the scheduled time can safely retry hourly.
   min_interval_hours: 20
+  # The set time of day, "HH:MM" on a 24-hour clock in time_zone.
+  # Set, --if-due runs once the set time has passed and no run started in the
+  # twelve hours before it: a host asleep at the set time catches up on
+  # waking and returns to the set time the next night, and min_interval_hours
+  # has no effect. A run started by hand serves the set time too. Leave it
+  # unset under a launchd or cron job that fires at a fixed time: that job
+  # supplies the time (launchd also catches up on wake). Unset (the default)
+  # keeps the interval rule above.
+  # run_at: "03:30"
+  # The IANA zone run_at is read in. UTC is the default because an engine in a
+  # container knows no other zone; a laptop operator names theirs.
+  time_zone: UTC
   # Pass 1 (extract PENDING snapshots, oldest first) on/off. LLM-priced.
   extract_pending: true
   # Pass 1 per-run cap; a capped run discloses the remainder and the next run
@@ -2619,6 +2897,15 @@ consolidation:  # [engine]
   # reads fewer than arrive, the oldest transcripts wait; the report names the
   # oldest one. false restores longest-owed order.
   transcripts_newest_first: true
+  # Pending edits of an already-read MUTABLE source (an edited note the store
+  # has read) go after the priority class and before the transcripts, because
+  # until they are read the store states what the source no longer says.
+  # false returns them to the rest of the queue.
+  stale_first: true
+  # While never-read sources wait, the transcripts may not take this share of
+  # pass 1's slots and extraction budget, nor the last round of the night, so
+  # the never-read backlog is reached. 0 turns the floor off.
+  backlog_share: 0.1
   # Pass 1 pooled batching: run the capped set as concurrent
   # per-snapshot tasks whose LLM requests merge into one Message
   # Batches job at 50% price (batch mechanics reuse the llm.batch.* knobs;
@@ -2645,6 +2932,20 @@ consolidation:  # [engine]
   # spent on a pair the update rung can actually act on (the sweep pre-filters
   # by lineage and date), so the budget goes further than the figure above.
   max_update_probes: 100
+  # The update sweep probes a near-identical restatement (content cosine at or
+  # above this) after every other pair, since such pairs almost never hold an
+  # update. 1.0 puts only exact duplicates last.
+  update_probe_restatement_ceiling: 0.95
+  # When above 0, pairs whose two observations sit closer than this many hours
+  # are probed after the pairs dated further apart and before the
+  # restatements. 0 turns this tier off.
+  update_probe_min_gap_hours: 0
+  # Warn when attribution starves the update sweep: every pair it
+  # gathered was refused because no common author, contributor set or owner
+  # harvest names it, on this many UTC days running. The warning shows in the
+  # nightly log, the report and the curation queue (one card per streak), and
+  # never changes what the sweep does. Minimum 1.
+  update_starved_days: 3
   # Per-run cap on the paraphrases pass's update probes, first
   # readings only. A capped run resumes at the next retirement on the next run.
   max_paraphrase_probes: 30
@@ -2750,6 +3051,22 @@ consolidation:  # [engine]
     # contradiction probe and at most one second reading per pair (the nearest
     # claim plus up to reconciliation.update_supersession.max_candidates).
     max_records: 10
+  # The subject-graph pass, between the disclosure and curation.
+  # Zero-LLM: it measures which subjects the main body of the subject graph
+  # reaches through one claim or not at all, keeps the latest two snapshots,
+  # and records each new subject's first placement (main body or island).
+  stitch:
+    enabled: true
+    # New stitch cards per run, largest regions first. A region carded on an
+    # earlier run keeps its card while a candidate stands.
+    max_cards: 50
+    # Model-rung calls per run, both judges together; 0 keeps the model rungs
+    # off. Each call asks up to judge_batch questions.
+    max_judge_calls: 0
+    judge_batch: 20
+    # Model-rung stamps the owner admitted, e.g. "identity_judge@<hash>". A
+    # judge not listed has its verdicts recorded and builds no card.
+    judge_admitted: []
   # Run-level batch-wait budget. llm.batch.max_wait_seconds bounds
   # one Message Batches job; this bounds the total one run waits on all of
   # them. Each batch waits at most the balance left; below the floor, the
@@ -2811,9 +3128,10 @@ daemon:  # [engine]
   # whichever handle) if the daemon should consolidate a non-default store.
   store: default
   # Consolidation-tick period (minutes). The tick runs the operation with
-  # --if-due semantics, so `consolidation.min_interval_hours` is the real
-  # cadence and over-ticking is harmless; this only bounds how soon after
-  # becoming due a run starts.
+  # --if-due semantics, so `consolidation.min_interval_hours` (or
+  # `consolidation.run_at`, when set) is the real cadence and over-ticking is
+  # harmless; this only bounds how soon after becoming due a run starts. With
+  # run_at set, the tick is also cut short to land at the set time.
   consolidation_tick_minutes: 60
   # Web-clipper watcher (intake): captures directory to poll. Leave
   # unset to disable. `~` is expanded; keep it absolute, since a relative path
@@ -2825,6 +3143,13 @@ daemon:  # [engine]
   # and the idempotent one-shot scan runs only when something changed (no
   # watchdog / FSEvents dependency — rejection stands).
   web_clipper_poll_minutes: 5
+  # Store-metrics period (minutes). The daemon reads the
+  # `particles quality` report this often and sets the store's gauges
+  # (particle counts by status, snapshot states, curation cards by kind and
+  # reach) for a dashboard. A read, never a write, and about a second on a
+  # 100k-particle store. Runs only while `observability.enabled` is true;
+  # 0 turns it off.
+  store_metrics_minutes: 15
 
 # Agent-memory benchmark evaluation — LongMemEval:
 # `particles benchmark memory`. Run knobs + cost gating only; the pipeline
@@ -2990,8 +3315,11 @@ benchmark_rot:  # [engine]
   # Relevance floors the offline sweep evaluates over recorded top-1
   # cosines. Free arithmetic.
   floor_sweep: [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40]
-  # `live`-arm cost-projection assumptions (disclosed by --estimate).
-  estimate_output_tokens_per_extraction_call: 1500
+  # `live`-arm cost-projection assumptions (disclosed by --estimate). The
+  # output figure is the mean of five metered seed-42 live runs on
+  # claude-sonnet-5-5 (2026-11-08: 391 a call); prompt-cache reads are not
+  # modelled, so the input side is priced at the full rate.
+  estimate_output_tokens_per_extraction_call: 390
   # The per-call prompt overhead is extraction.estimate_prompt_overhead_tokens.
   estimate_probe_calls_per_update: 4.0
   estimate_probe_input_tokens: 120
@@ -3289,6 +3617,26 @@ rule_sources:  # [engine]
     - site
     - build
     - dist
+
+# ---------------------------------------------------------------------------
+# The served-results record
+#
+# The surface that hands a query result or an opened belief to a reader (the
+# MCP `query` and `particle_show` tools, `particles query` and `particles
+# particle show`) records which beliefs it listed, with the time, the reader's
+# project and the harness session id when there is one. Rows are append-only
+# and no surface returns them. These settings belong to the engine.
+# ---------------------------------------------------------------------------
+served_results:  # [engine]
+  # Record served results. A period that was not recorded cannot be recovered.
+  enabled: true
+  # Keep the reader's question: `none` keeps only its length; `text` keeps the
+  # question and the request's filters in their own table, with credentials
+  # masked. The mask does not remove names of people or clients. Remove kept
+  # questions with `particles memory purge-questions --before DATE`.
+  questions: none
+  # The most characters of one question kept under `questions: text`.
+  max_question_chars: 2000
 
 metrics:  # [engine]
   # Reach measurement for a published project — how many people fetched the

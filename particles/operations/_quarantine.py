@@ -31,6 +31,13 @@ held. Before any of these moves returns it to the store, the writer asks the
 :func:`conflict_under_lock`), and a claim the search chooses holds it again
 behind a new record (:func:`hold_behind`) instead of beside it (security
 review 2026-10-31-3, AF1).
+
+The search only finds the nearest claim; it does not say the two disagree. A
+writer that can call the model before the lock asks the contradiction probe
+about that claim (:func:`probe_held_search`), as the write path does, and a
+``NO`` on the same claim the lock's search finds lets the held claim return.
+Without that answer every near claim held it again, so a released claim moved
+from one neighbour's record to the next and never returned.
 """
 
 from __future__ import annotations
@@ -38,7 +45,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -58,7 +65,9 @@ from particles.ingest.pipeline import (
     _trigger_ref_for,
     load_active_conflict_candidates,
     read_conflict_watermark,
+    reconcile_probe_stamp,
 )
+from particles.ingest.update_supersession import own_assertion_order
 from particles.store.particle_store import (
     append_provenance_ref,
     copy_modality_stamp,
@@ -72,10 +81,12 @@ from particles.store.particle_store import (
 __all__ = [
     "HeldSearch",
     "apply_demotion",
+    "cleared_by_probe",
     "conflict_under_lock",
     "gather_held_search",
     "hold_behind",
     "is_quarantined",
+    "probe_held_search",
     "promote_quarantined",
     "promote_unless_contradicted",
     "restore_held_claim",
@@ -172,6 +183,7 @@ async def promote_unless_contradicted(
     *,
     exclude: Collection[str],
     uncertainty_nature: UncertaintyNature | None = None,
+    search: HeldSearch | None = None,
 ) -> tuple[Particle | None, Particle | None]:
     """Promote a quarantined claim a resolution prefers, unless §6.6 now pairs it.
 
@@ -183,10 +195,17 @@ async def promote_unless_contradicted(
     ``quarantined`` held behind a new record naming that claim instead of
     minting it ACTIVE beside it (security review 2026-10-31-3, AF1).
 
+    ``search`` is what the caller gathered, and may have probed, before the
+    lock (:func:`gather_held_search`, :func:`probe_held_search`); the search
+    under the lock then reads what changed since it, and a probed ``NO`` on
+    the claim it finds lets ``quarantined`` return. A search that left out
+    less than ``exclude`` is not used, and the search is gathered afresh.
+
     Returns:
         ``(minted, None)`` when promoted, ``(None, record)`` when held again.
     """
-    search = await gather_held_search(session, quarantined, exclude=exclude)
+    if search is None or not search.exclude.issuperset(exclude):
+        search = await gather_held_search(session, quarantined, exclude=exclude)
     conflict = await conflict_under_lock(session, quarantined, search)
     if conflict is not None:
         return None, await hold_behind(session, quarantined, conflict)
@@ -236,6 +255,17 @@ class HeldSearch:
     exclude: frozenset[str]
     """The claims the held one is never reconciled against here: its record's
     members, which the writer is resolving, and an ACTIVE twin stating it."""
+    nearest: Particle | None = None
+    """The claim the search chose before the lock, or ``None``."""
+    asked: bool = False
+    """Whether the contradiction probe was asked about ``nearest``."""
+    probe: bool | None = None
+    """The probe's answer on ``nearest`` (:func:`probe_held_search`): ``False``
+    when it found no contradiction, ``True`` when it found one, and ``None``
+    when it was not asked or could not complete."""
+    decided_by: str | None = None
+    """The rung that gave ``probe``, ``name@version``; ``None``
+    when it gave no answer."""
 
 
 async def gather_held_search(
@@ -255,19 +285,52 @@ async def gather_held_search(
     embedding = (await get_embeddings_by_ids(session, [held.id])).get(held.id)
     watermark = await read_conflict_watermark(session)
     pairs = await load_active_conflict_candidates(session)
-    _, neighbourhood = await _nearest_conflict(session, held, embedding, pairs, frozenset(skip))
+    nearest, neighbourhood = await _nearest_conflict(
+        session, held, embedding, pairs, frozenset(skip)
+    )
     return HeldSearch(
         embedding=embedding,
         watermark=watermark,
         neighbourhood=neighbourhood,
         exclude=frozenset(skip),
+        nearest=nearest,
     )
+
+
+async def probe_held_search(held: Particle, gathered: HeldSearch) -> HeldSearch:
+    """Ask the contradiction probe about the claim the search chose; writes nothing.
+
+    The question the write path asks a new claim before it inserts it
+    (``pipeline.gather_reconcile``): the search's nearest claim is a candidate,
+    and only the probe says whether the two disagree. Calls the model, so it
+    runs before the writer lock, never under it. With no claim chosen the
+    search is returned as it was.
+
+    A pair of one agent's own claims is not asked. The write path asks such a
+    pair the update question first, because the contradiction probe
+    can miss a new value for the same slot, and a ``NO`` here would return the
+    held claim beside the value it replaces. Left unasked, the pair keeps the
+    held claim back for review.
+
+    Returns:
+        ``gathered`` with :attr:`HeldSearch.probe` set.
+    """
+    if gathered.nearest is None or own_assertion_order(held, gathered.nearest) is not None:
+        return gathered
+    # Deferred import: tests patch ``particles.ingest.pipeline._has_contradiction_signal``
+    # (test_held_release, test_second_reading); a module-top binding would bypass
+    # the patch (tests/AGENTS.md § Mocking strategy).
+    from particles.ingest import pipeline
+
+    probe = await pipeline._has_contradiction_signal(held.content, gathered.nearest.content)
+    stamp = str(reconcile_probe_stamp()) if probe is not None else None
+    return replace(gathered, asked=True, probe=probe, decided_by=stamp)
 
 
 async def conflict_under_lock(
     session: AsyncSession, held: Particle, gathered: HeldSearch
 ) -> Particle | None:
-    """The ACTIVE claim §6.6 would reconcile ``held`` against now, or ``None``.
+    """The ACTIVE claim that keeps ``held`` back now, or ``None``.
 
     Runs with the writer lock held: the store as it stands, bounded by the
     gathered neighbourhood and the claims changed since its watermark
@@ -275,6 +338,12 @@ async def conflict_under_lock(
     cannot say what changed. The held claim was never reconciled against a
     claim committed while it was held, so a claim found here is one no check
     ever paired with it (security review 2026-10-31-3, AF1).
+
+    The claim found keeps ``held`` back unless it is the claim the probe was
+    asked about before the lock and the probe answered ``NO``: then the pair
+    is settled as the write path settles it, and ``None`` is returned. Any
+    other claim, an unasked one or an incomplete answer keeps it back, the
+    fail-closed rule of the write path (security review 2026-10-31-1, AD1).
     """
     # Deferred import: tests/test_writer_lock_guard.py wraps the search at its
     # source module (tests/AGENTS.md § Mocking strategy).
@@ -287,7 +356,27 @@ async def conflict_under_lock(
     conflict, _ = await _nearest_conflict(
         session, held, gathered.embedding, pairs, gathered.exclude
     )
+    if cleared_by_probe(conflict, gathered):
+        log.info(
+            "Held claim %s returns: the probe found no contradiction with %s",
+            held.id[:8],
+            gathered.nearest.id[:8] if gathered.nearest else "-",
+        )
+        return None
     return conflict
+
+
+def cleared_by_probe(conflict: Particle | None, gathered: HeldSearch) -> bool:
+    """Whether the probe's ``NO`` settles the claim the search under the lock found.
+
+    Only the same claim the probe was asked about, and only a completed ``NO``.
+    """
+    return (
+        conflict is not None
+        and gathered.nearest is not None
+        and conflict.id == gathered.nearest.id
+        and gathered.probe is False
+    )
 
 
 async def hold_behind(session: AsyncSession, held: Particle, existing: Particle) -> Particle:

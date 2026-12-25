@@ -707,6 +707,37 @@ more, logged as `"outcome": "degraded"` with the load average; without such a
 region it gets the full digest. Disable the whole feature with
 `agent_memory.projection.enabled: false`.
 
+A line in the loaded region can stop holding before the next render: a later
+session superseded it, a claim it rested on was retracted, or you retracted
+it. Before the freshness check, the hook reads the status of every id in the
+loaded region's trailer and puts a short section at the top of the session's
+context, headed "Lines in the loaded MEMORY.md the store no longer holds as
+current". Each line names the belief, its text and what happened to it, in
+words that say what happened rather than that the line is false: superseded
+by a named newer claim, set aside when a conflict was resolved against it,
+held for review, retracted, or deleted. A claim retired as replaced also
+carries the `particles particle restore` command, unless the retirement
+notice below it already does. The read gets
+`claude_code.loaded_status_deadline_seconds` (default 1.5), taken off the hook
+deadline before the freshness check takes its share; a slow or failed read
+costs only this section, logged as `"loaded_status": "timeout"` or `"error"`.
+The section lists at most `claude_code.loaded_retired_max_lines` (default 20)
+lines, then counts the rest. The hook log records the named ids as
+`loaded_retired`.
+
+The region is otherwise re-rendered only when a session ends, so a start that
+finds it stale also queues a re-render behind itself: when it named a line
+that no longer holds, or found beliefs added since the render, it leaves a
+render-only entry for the SessionEnd worker, which harvests the memory files
+and re-renders the region as an ended session does, usually within 20
+seconds. The running session's transcript is left for its own SessionEnd. A
+start that only found added lines does this at most once per memory directory
+per `claude_code.start_render_min_interval_minutes` (default 30); one that
+named a retired line always does. The hook log records `render_handoff`
+(`queued`, `worker-running`, `spooled` or `debounced`), the worker logs the
+run with `"source": "start-render"`, and `particles hook doctor` counts these
+runs apart from harvests.
+
 **Git-versioned history (optional, off by default).** If you keep your memory
 directory under git (`git init ~/.claude/projects/<project>/memory`) and set
 `agent_memory.projection.git.enabled: true`, each render that changes the file
@@ -725,9 +756,11 @@ under the memory directory are staged (never `git add -A`), and the internal
 backup / snapshot / archive live outside it, so they never end up in your
 history. The commit runs no program the repository names: git hooks and the
 fsmonitor are switched off for it, and a repository whose own config sets a
-filter, textconv or merge driver is skipped (`skipped:
-command-driver-configured`); a driver in your global git config, such as Git
-LFS, does not count. See `config.yaml.sample` (or the operator guide's [Agent-memory
+filter, textconv or merge driver, or defines a hook, is skipped (`skipped:
+command-driver-configured`). It starts no filter from your global git config
+either, since one such as Git LFS can run a program the repository names: when
+a filter applies to a file in the memory directory, the commit is skipped
+(`skipped: filter-configured`). A merge you have not finished also skips it. See `config.yaml.sample` (or the operator guide's [Agent-memory
 projection](../operator-guide/configuration.md#agent-memory-projection)
 section) for the full knob set.
 
@@ -900,8 +933,8 @@ finders.
 The `particles-curation` plugin puts the curation queue in a pane beside the
 conversation, in the Claude Code desktop app, the terminal and the VS Code
 extension. The pane shows the same cards as the web UI's Curate screen and
-offers the same actions on them (edit, retract, assign a subject, resolve a
-conflict, affirm, snooze, dismiss). Both clients render one shared curation
+offers the same actions on them (edit, retract, assign a subject, link a
+suggested subject, resolve a conflict, affirm, snooze, dismiss). Both clients render one shared curation
 core, so a card reads and behaves the same in each.
 
 The pane also does one thing the web UI cannot. When the agent's Particles

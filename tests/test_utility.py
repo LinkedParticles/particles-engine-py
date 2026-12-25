@@ -14,9 +14,13 @@ from pydantic import ValidationError
 
 from particles.core.schema import TrustLensUtilityRule
 from particles.core.scoring.utility import (
+    PRESS_EXPONENT_CAP,
+    LiftRanker,
+    PressSimulator,
     RankLiftBand,
     SweepRow,
     content_dedup_key,
+    explicit_press_weight,
     rank_lift_grid,
     reinforcement_score,
     sweep_rank_lift,
@@ -487,3 +491,141 @@ class TestSweepRankLift:
         rows = [_row("a", 0.70, 0.0), _row("b", 0.69, 500.0)]
         sweep = sweep_rank_lift(rows, grid=(0.0,), head_sizes=[2], target_ids=["a", "b"])
         assert dict(sweep.points[0].heads[0].target_ranks) == {"a": 1, "b": 2}
+
+
+class TestExplicitPressWeight:
+    """the press is held as the lift it buys, its weight derived."""
+
+    @pytest.mark.parametrize("lam", [0.011, 0.015, 0.038, 0.065, 0.111])
+    def test_one_press_buys_the_target_lift_at_any_lambda(self, lam: float) -> None:
+        w = explicit_press_weight(0.09, lam)
+        assert math.isclose(lam * math.log1p(w), 0.09, rel_tol=1e-12)
+
+    def test_today_lambda_gives_about_three(self) -> None:
+        assert math.isclose(explicit_press_weight(0.09, 0.065), 2.9933, abs_tol=1e-4)
+
+    @pytest.mark.parametrize(("lift", "lam"), [(0.0, 0.065), (0.09, 0.0), (-1.0, 0.065)])
+    def test_lift_off_or_target_zero_gives_no_weight(self, lift: float, lam: float) -> None:
+        assert explicit_press_weight(lift, lam) == 0.0
+
+    def test_tiny_lambda_is_clipped_not_overflowed(self) -> None:
+        w = explicit_press_weight(0.09, 1e-9)
+        assert math.isfinite(w)
+        assert math.isclose(w, math.expm1(PRESS_EXPONENT_CAP))
+
+
+def _press_row(
+    pid: str,
+    eff: float,
+    reinforcement: float = 0.0,
+    *,
+    explicit: float = 0.0,
+    weight: float = 0.0,
+    owner: bool = False,
+) -> SweepRow:
+    return SweepRow(
+        particle_id=pid,
+        effective_confidence=eff,
+        reinforcement=reinforcement,
+        content_key=pid,
+        owner_relevant=owner,
+        explicit=explicit,
+        explicit_weight=weight,
+    )
+
+
+class TestSweepRowReweighting:
+    def test_reweights_only_the_explicit_share(self) -> None:
+        row = _press_row("a", 0.6, 2.0 + 25.0, explicit=1.0, weight=25.0)
+        assert math.isclose(row.reinforcement_with(3.0), 5.0)
+
+    def test_no_press_keeps_r(self) -> None:
+        assert _press_row("a", 0.6, 4.0).reinforcement_with(100.0) == 4.0
+
+    def test_a_press_with_no_weight_still_moves(self) -> None:
+        # λ₀ = 0 gives w = 0, so R is 0, but the belief holds a press.
+        assert _press_row("a", 0.6, 0.0, explicit=1.0).moves()
+
+
+class TestHeldLiftInTheSweep:
+    """at each candidate λ a held press buys the same lift."""
+
+    def _rows(self) -> list[SweepRow]:
+        w0 = explicit_press_weight(0.09, 0.065)
+        tie = [_press_row(f"t{i:02d}", 0.70) for i in range(10)]
+        pressed = _press_row("p", 0.65, w0, explicit=1.0, weight=w0)
+        return [*tie, pressed]
+
+    def test_ranker_holds_the_press_lift_across_lambda(self) -> None:
+        rows = self._rows()
+
+        def held(lam: float) -> float:
+            return explicit_press_weight(0.09, lam)
+
+        for lam in (0.02, 0.065, 0.11):
+            assert LiftRanker(rows, held).ordered(lam)[0].particle_id == "p"
+
+    def test_pinned_weight_lets_the_lift_fall_with_lambda(self) -> None:
+        # Without the held lift, the weight sized at 0.065 buys only
+        # 0.02·ln(1 + 2.99) ≈ 0.028 at λ = 0.02: not enough to clear the tie.
+        order = LiftRanker(self._rows()).ordered(0.02)
+        assert order[0].particle_id != "p"
+        assert order[-1].particle_id == "p"
+
+    def test_sweep_target_ranks_follow_the_held_lift(self) -> None:
+        rows = self._rows()
+        sweep = sweep_rank_lift(
+            rows,
+            grid=(0.02, 0.065),
+            head_sizes=[5],
+            target_ids=["p"],
+            press_weight=lambda lam: explicit_press_weight(0.09, lam),
+        )
+        assert [p.heads[0].target_ranks for p in sweep.points] == [(("p", 1),), (("p", 1),)]
+
+
+class TestPressSimulator:
+    """one simulated press, ranked as the digest would rank it."""
+
+    def _rows(self) -> list[SweepRow]:
+        return [
+            _press_row("a", 0.70),
+            _press_row("b", 0.70),
+            _press_row("c", 0.60, 5.0),
+            _press_row("d", 0.65, owner=True),
+            _press_row("e", 0.50),
+        ]
+
+    @staticmethod
+    def _brute(
+        rows: list[SweepRow], lam: float, omega: float, scores: dict[str, float]
+    ) -> list[str]:
+        def score(r: SweepRow) -> float:
+            base = scores.get(r.particle_id)
+            if base is None:
+                base = r.effective_confidence + lam * math.log1p(r.reinforcement)
+            return base + (omega if r.owner_relevant else 0.0)
+
+        return [r.particle_id for r in sorted(rows, key=lambda r: (-score(r), r.particle_id))]
+
+    @pytest.mark.parametrize("omega", [0.0, 0.04])
+    @pytest.mark.parametrize("pid", ["a", "b", "c", "d", "e"])
+    @pytest.mark.parametrize("lam", [0.0, 0.03, 0.065])
+    def test_matches_a_full_sort(self, pid: str, lam: float, omega: float) -> None:
+        rows = self._rows()
+        w = 3.0
+        row = next(r for r in rows if r.particle_id == pid)
+        pressed = row.effective_confidence + lam * math.log1p(row.reinforcement + w)
+        expected = self._brute(rows, lam, omega, {pid: pressed}).index(pid) + 1
+        sim = PressSimulator(rows, owner_lift=omega)
+        assert sim.rank_after_press(pid, lam, w) == expected
+
+    def test_absent_belief_ranks_zero(self) -> None:
+        assert PressSimulator(self._rows()).rank_after_press("zz", 0.065, 3.0) == 0
+
+    def test_probe_loses_ties(self) -> None:
+        # A probe at 0.70 with no lift ties the two cap beliefs and ranks after both.
+        assert PressSimulator(self._rows()).probe_rank(0.70, 0.065, 0.0) == 4
+
+    def test_probe_above_everything_ranks_first(self) -> None:
+        assert PressSimulator(self._rows()).probe_rank(0.70, 0.065, 25.0) == 1

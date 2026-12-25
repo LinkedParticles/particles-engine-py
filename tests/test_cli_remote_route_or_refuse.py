@@ -72,6 +72,8 @@ _REFUSED: list[tuple[list[str], str]] = [
     (["curate", "apply", "affirm", "contested:p-1"], "curate apply"),
     (["curate", "apply", "snooze", "stale:p-1", "--days", "3"], "curate apply"),
     (["curate", "--precision"], "curate --precision"),
+    (["curate", "stitch-undo", "e-1"], "curate stitch-undo"),
+    (["labels", "sheet", "{tmp}/sheet.csv", "--rung", "alias_collision"], "labels sheet"),
     (["reconcile"], "reconcile"),
     (["db", "backup", "{tmp}/backup"], "db backup"),
     (["reconcile", "--dry-run"], "reconcile"),

@@ -30,8 +30,8 @@ from typing import Any
 import numpy as np
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from particles.core.schema import Particle, ProvenanceRefType
-from particles.core.scoring.confidence import merge_co_evidential_confidence
+from particles.core.schema import Particle
+from particles.core.scoring.source_key import co_evidential_source_key, merge_group_confidence
 
 log = logging.getLogger(__name__)
 
@@ -85,9 +85,13 @@ async def _collapse_co_evidential_top_k(
     rank order, since ``top`` arrives sorted) is the representative. Other
     members of the cluster are dropped from the rendered result. The
     representative's effective_confidence is replaced with the noisy-OR
-    merge (§6.9) over all top-k cluster members, using the corpus_entry_id
+    merge (§6.9) over the top-k cluster members, using the corpus_entry_id
     of the first SOURCE provenance ref as the source_independence key so
-    multiple particles from the same corpus entry are discounted.
+    multiple particles from the same corpus entry are discounted. The merge
+    runs within each part of the cluster that a link no model verdict made
+    holds together, and the highest part is shown, so a judge-made link adds
+    no corroboration, and one agent's beliefs count as one
+    witness (:func:`merge_group_confidence`).
 
     Particles with no co-evidential links pass through unchanged.
 
@@ -97,7 +101,7 @@ async def _collapse_co_evidential_top_k(
     particles is amortised across a per-Subject article render.
     """
     from particles.config import get_config
-    from particles.store.relation_store import get_co_evidential_group
+    from particles.store.relation_store import get_co_evidential_parts
 
     if not top:
         return top
@@ -117,9 +121,8 @@ async def _collapse_co_evidential_top_k(
             continue
 
         # Compute the CO_EVIDENTIAL closure for this particle and intersect with top-k.
-        full_group = await get_co_evidential_group(
-            session, particle.id, min_confidence=min_equivalence
-        )
+        parts = await get_co_evidential_parts(session, particle.id, min_confidence=min_equivalence)
+        full_group = set().union(*parts)
         in_top_k = frozenset(full_group & set(top_id_to_index))
 
         if len(in_top_k) <= 1:
@@ -143,25 +146,29 @@ async def _collapse_co_evidential_top_k(
         # processes; the merge itself is order-independent — see
         # merge_co_evidential_confidence — but a deterministic input keeps the
         # whole path reproducible).
-        merge_entries: list[tuple[float, str]] = []
-        for pid in sorted(in_top_k, key=lambda i: top_id_to_index[i]):
-            member_p, _member_sim, member_ec = top[top_id_to_index[pid]]
-            source_key = _first_source_key(member_p)
-            merge_entries.append((member_ec, source_key))
+        # merge within each part a non-verdict link holds
+        # together, and show the highest part; a group no model verdict
+        # joined is one part and merges as before.
+        part_entries: list[list[tuple[Particle, float, str]]] = []
+        for part in parts:
+            entries: list[tuple[Particle, float, str]] = []
+            for pid in sorted(part & in_top_k, key=lambda i: top_id_to_index[i]):
+                member_p, _member_sim, member_ec = top[top_id_to_index[pid]]
+                entries.append((member_p, member_ec, _first_source_key(member_p)))
+            part_entries.append(entries)
 
-        merged_conf = merge_co_evidential_confidence(merge_entries)
+        merged_conf = merge_group_confidence(part_entries)
         collapsed.append((particle, sim, merged_conf))
 
     return collapsed
 
 
 def _first_source_key(p: Particle) -> str:
-    """Return the corpus_entry_id of the first SOURCE provenance ref, or particle.id.
+    """The co-evidential merge's source key.
 
-    Used as the source_independence key for co-evidential merge so multiple
-    particles from the same source are discounted by 1/k.
+    Kept under this name for its importers; the key itself is
+    :func:`~particles.core.scoring.source_key.co_evidential_source_key`: a told
+    claim's teller, else the first SOURCE ref's corpus entry, else the id, so
+    multiple particles from one source are discounted by 1/k.
     """
-    for ref in p.provenance:
-        if ref.type == ProvenanceRefType.SOURCE and ref.corpus_entry_id:
-            return ref.corpus_entry_id
-    return p.id
+    return co_evidential_source_key(p)

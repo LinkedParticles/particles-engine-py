@@ -29,14 +29,19 @@ the projection actually render.
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.core.schema import ObserverScopeNote, Particle
 from particles.core.scoring.relevance import OwnerRankLiftSweep, sweep_owner_rank_lift
 from particles.core.scoring.utility import (
+    PressSimulator,
     RankLiftSweep,
     SweepRow,
     content_dedup_key,
+    explicit_press_weight,
     rank_lift_grid,
     sweep_rank_lift,
 )
@@ -79,7 +84,10 @@ async def load_sweep_rows(
         load_utility_policy,
     )
     from particles.store.particle_store import get_particles_by_status
-    from particles.store.utility_store import get_reinforcement_scores
+    from particles.store.utility_store import (
+        configured_explicit_weight,
+        get_reinforcement_parts,
+    )
 
     if particles is None:
         particles = await get_particles_by_status(session, Status.ACTIVE)
@@ -93,7 +101,8 @@ async def load_sweep_rows(
     # Reinforcement, grouped by each belief's resolved half-life — the same
     # single-pass shape `apply_utility` uses, so no per-particle round trips.
     policy = await load_utility_policy(session)
-    scores: dict[str, float] = {}
+    parts: dict[str, tuple[float, float]] = {}
+    weight = configured_explicit_weight()
     if policy is not EMPTY_UTILITY_POLICY:
         source_rows = await load_source_rows(session, particles)
         by_half_life: dict[float, list[str]] = {}
@@ -105,22 +114,27 @@ async def load_sweep_rows(
             if half_life is not None:
                 by_half_life.setdefault(half_life, []).append(p.id)
         for half_life, pids in by_half_life.items():
-            scores.update(await get_reinforcement_scores(session, pids, half_life))
+            parts.update(await get_reinforcement_parts(session, pids, half_life))
 
     # A(p): resolved once per sweep, exactly as a render resolves it,
     # so the ω sweep measures the same cohort the lens will actually promote.
     owner_policy = await load_owner_policy(session, require_rank_lift=False)
 
-    return [
-        SweepRow(
-            particle_id=p.id,
-            effective_confidence=eff.get(p.id, p.confidence.value),
-            reinforcement=scores.get(p.id, 0.0),
-            content_key=content_dedup_key(p.content),
-            owner_relevant=owner_policy.is_owner_relevant(p.subject_ids),
+    rows: list[SweepRow] = []
+    for p in particles:
+        mined, explicit = parts.get(p.id, (0.0, 0.0))
+        rows.append(
+            SweepRow(
+                particle_id=p.id,
+                effective_confidence=eff.get(p.id, p.confidence.value),
+                reinforcement=mined + weight * explicit,
+                content_key=content_dedup_key(p.content),
+                owner_relevant=owner_policy.is_owner_relevant(p.subject_ids),
+                explicit=explicit,
+                explicit_weight=weight,
+            )
         )
-        for p in particles
-    ]
+    return rows
 
 
 async def head_population(
@@ -153,6 +167,7 @@ async def sweep_store_rank_lift(
     grid_steps: int = DEFAULT_GRID_STEPS,
     distinct_ratio: float = DEFAULT_DISTINCT_RATIO,
     particles: list[Particle] | None = None,
+    rows: list[SweepRow] | None = None,
 ) -> RankLiftSweep:
     """Sweep ``λ`` over one store and return the per-surface admissible bands.
 
@@ -171,10 +186,14 @@ async def sweep_store_rank_lift(
         distinct_ratio: Fraction of head slots that must hold distinct content.
         particles: The ACTIVE beliefs to rank (:func:`head_population`);
             ``None`` ranks the whole store.
+        rows: Rows already loaded by :func:`load_sweep_rows`, so a caller that
+            also simulates a press scores the store once.
     """
     from particles.config import get_config
+    from particles.store.utility_store import configured_press_weight
 
-    rows = await load_sweep_rows(session, particles)
+    if rows is None:
+        rows = await load_sweep_rows(session, particles)
     return sweep_rank_lift(
         rows,
         grid=rank_lift_grid(grid_max, grid_steps),
@@ -182,7 +201,180 @@ async def sweep_store_rank_lift(
         target_ids=target_ids or [],
         distinct_ratio=distinct_ratio,
         configured_rank_lift=get_config().utility.default.rank_lift,
+        press_weight=configured_press_weight(),
     )
+
+
+@dataclass(frozen=True)
+class PressLanding:
+    """Where one simulated press puts each named belief at one ``λ``.
+
+    Attributes:
+        rank_lift: The candidate ``λ``.
+        weight: The weight one press carries at this ``λ``.
+        lift: What that press buys a belief with no other use, ``λ·ln(1 + w)``.
+        ranks: ``(particle_id, rank, owner_rank)`` per pressed belief, each
+            pressed alone. ``owner_rank`` is the owner view's, with ``ω·A``
+            added; it is ``0`` when no owner lens is configured.
+        probe_rank: The rank one press gives a belief with no use at the
+            view's highest effective confidence (the cap, on a capped store).
+    """
+
+    rank_lift: float
+    weight: float
+    lift: float
+    ranks: tuple[tuple[str, int, int], ...]
+    probe_rank: int
+
+
+@dataclass(frozen=True)
+class PressSimulation:
+    """One simulated press per named belief across the ``λ`` grid.
+
+    Attributes:
+        target_lift: The lift the press is held at, or ``None`` for a pinned
+            weight (then ``pinned_weight`` is set and the lift moves with ``λ``).
+        pinned_weight: The pinned ``utility.explicit_weight``, if any.
+        owner_lift: The owner lens's ``ω``; ``0`` when there is no owner view.
+        probe_confidence: The highest effective confidence in the view.
+        head_sizes: The rendered heads, for the reader's comparison.
+        landings: One per grid ``λ``, in grid order.
+    """
+
+    target_lift: float | None
+    pinned_weight: float | None
+    owner_lift: float
+    probe_confidence: float
+    head_sizes: tuple[int, ...]
+    landings: tuple[PressLanding, ...]
+
+
+def simulate_presses(
+    rows: list[SweepRow],
+    *,
+    press_ids: list[str],
+    grid: tuple[float, ...],
+    head_sizes: list[int],
+    target_lift: float | None,
+    pinned_weight: float | None,
+    owner_lift: float,
+) -> PressSimulation:
+    """Simulate one press on each of ``press_ids`` at every grid ``λ``. Pure.
+
+    The press is held at ``target_lift`` (its weight re-derived at each ``λ``)
+    unless ``pinned_weight`` is given; the beliefs already pressed are held the
+    same way, so the head around the press is the one that ``λ`` would render.
+    """
+
+    def weight_at(lam: float) -> float:
+        if pinned_weight is not None:
+            return pinned_weight
+        return explicit_press_weight(target_lift or 0.0, lam)
+
+    held = None if pinned_weight is not None else weight_at
+    lift_view = PressSimulator(rows, press_weight=held)
+    owner_view = (
+        PressSimulator(rows, owner_lift=owner_lift, press_weight=held) if owner_lift > 0 else None
+    )
+    probe = max((r.effective_confidence for r in rows), default=0.0)
+    landings: list[PressLanding] = []
+    for lam in grid:
+        w = weight_at(lam)
+        landings.append(
+            PressLanding(
+                rank_lift=lam,
+                weight=w,
+                lift=lam * math.log1p(w),
+                ranks=tuple(
+                    (
+                        pid,
+                        lift_view.rank_after_press(pid, lam, w),
+                        owner_view.rank_after_press(pid, lam, w) if owner_view else 0,
+                    )
+                    for pid in press_ids
+                ),
+                probe_rank=lift_view.probe_rank(probe, lam, w),
+            )
+        )
+    return PressSimulation(
+        target_lift=None if pinned_weight is not None else target_lift,
+        pinned_weight=pinned_weight,
+        owner_lift=owner_lift,
+        probe_confidence=probe,
+        head_sizes=tuple(head_sizes),
+        landings=tuple(landings),
+    )
+
+
+async def simulate_store_presses(
+    session: AsyncSession,
+    *,
+    press_ids: list[str],
+    head_sizes: list[int],
+    press_lift: float | None = None,
+    grid_max: float = DEFAULT_GRID_MAX,
+    grid_steps: int = DEFAULT_GRID_STEPS,
+    particles: list[Particle] | None = None,
+    rows: list[SweepRow] | None = None,
+) -> PressSimulation:
+    """Where one press would land each named belief, at every grid ``λ``.
+
+    Read-only: no writes, no LLM calls. ``press_lift`` overrides the configured
+    target (and a pinned weight) for the simulation only.
+    """
+    from particles.config import get_config
+
+    cfg = get_config()
+    pinned = cfg.utility.explicit_weight if press_lift is None else None
+    target = press_lift if press_lift is not None else cfg.utility.explicit_target_lift
+    owner = cfg.owner_lens
+    if rows is None:
+        rows = await load_sweep_rows(session, particles)
+    return simulate_presses(
+        rows,
+        press_ids=press_ids,
+        grid=rank_lift_grid(grid_max, grid_steps),
+        head_sizes=head_sizes,
+        target_lift=target,
+        pinned_weight=pinned,
+        owner_lift=owner.rank_lift if owner.enabled else 0.0,
+    )
+
+
+def render_press_simulation(sim: PressSimulation) -> str:
+    """Render a press simulation as the operator-facing Markdown section."""
+    heads = ", ".join(str(n) for n in sim.head_sizes)
+    if sim.pinned_weight is not None:
+        form = f"pinned weight `{sim.pinned_weight:g}` (the lift moves with `λ`)"
+    else:
+        form = f"held at a lift of `{sim.target_lift:g}` (the weight moves with `λ`)"
+    lines = [
+        "",
+        "## One simulated press",
+        "",
+        f"Each named belief is pressed alone, {form}; nothing is written. Compare "
+        f"the ranks with the rendered heads ({heads}). The probe is a belief with no "
+        f"use at the view's highest effective confidence, {sim.probe_confidence:.3f}.",
+        "",
+    ]
+    ids = [pid for pid, _r, _o in sim.landings[0].ranks] if sim.landings else []
+    header = ["| `λ` | weight | lift"]
+    for pid in ids:
+        header.append(f"| `{pid[:8]}`")
+        if sim.owner_lift > 0:
+            header.append(f"| `{pid[:8]}` +ω")
+    header.append("| probe |")
+    lines.append("".join(header))
+    lines.append("|---" * (3 + len(ids) * (2 if sim.owner_lift > 0 else 1) + 1) + "|")
+    for landing in sim.landings:
+        cells = [f"| {landing.rank_lift:.4f} | {landing.weight:.3g} | {landing.lift:.4f}"]
+        for _pid, rank, owner_rank in landing.ranks:
+            cells.append(f"| {rank or '—'}")
+            if sim.owner_lift > 0:
+                cells.append(f"| {owner_rank or '—'}")
+        cells.append(f"| {landing.probe_rank} |")
+        lines.append("".join(cells))
+    return "\n".join(lines) + "\n"
 
 
 def render_rank_lift_sweep(sweep: RankLiftSweep) -> str:

@@ -35,6 +35,7 @@ import contextlib
 import json
 import logging
 import os
+import plistlib
 import re
 import shlex
 import subprocess
@@ -60,9 +61,11 @@ from particles.api.cli._claude_code import (
     filter_memory_file_for_deposit,
     hook_log_path,
     install_report,
+    is_claude_code_memory_dir,
     kept_prefix_length,
     local_harvest_roots,
     memory_load_window_warning,
+    memory_snapshot_path,
     observer_project_for,
     particles_hook_commands,
     particles_mcp_executables,
@@ -91,6 +94,7 @@ from particles.api.cli._memory_projection import (
     DigestDecision,
     _read_memory_md,
     bullet_beliefs,
+    loaded_current_region,
 )
 from particles.config import (
     config_resolution_warnings,
@@ -111,7 +115,7 @@ from particles.secrets import (
     redact_known_secrets,
 )
 from particles.store.session_exposure_store import SessionExposure, ShownBelief
-from particles.url_safety import GIT_LOCAL_ARGS, pinned_subprocess_env, url_without_userinfo
+from particles.url_safety import GIT_LOCAL_ARGS, local_git_env, shown_url
 
 if TYPE_CHECKING:
     import httpx
@@ -119,6 +123,7 @@ if TYPE_CHECKING:
     from particles.api.cli._claude_code import MemoryDirWalk
     from particles.api.client.base import TextDepositOutcome
     from particles.api.client.http import HttpBackend
+    from particles.operations.loaded_status import LoadedStatus
     from particles.operations.memory_absence import MemoryAbsenceReport
 
 log = logging.getLogger(__name__)
@@ -301,13 +306,13 @@ def _working_directory_store_refusal(store: str) -> str | None:
         fix = f"write an absolute path under storage.stores.{store} in the config file"
     if inherited is not None:
         fix += (
-            f"; PARTICLES_ENGINE_BASE_URL ({url_without_userinfo(inherited)}) lifts this "
+            f"; PARTICLES_ENGINE_BASE_URL ({shown_url(inherited)}) lifts this "
             "rule only when the "
             "pinned config names the engine as engine.base_url"
         )
     return (
-        f"the store {store!r} ({dsn}) resolves against the session's working directory, "
-        f"so the hook would open whatever file that directory holds; {fix}"
+        f"the store {store!r} ({shown_url(dsn or '')}) resolves against the session's "
+        f"working directory, so the hook would open whatever file that directory holds; {fix}"
     )
 
 
@@ -350,7 +355,7 @@ def _resolve_store_dsn(store: str) -> str | None:
 
 
 def _resolved_store_location(store: str) -> str:
-    """A human-readable location for the store DB (SQLite file path or DSN)."""
+    """A printable location for the store DB: a SQLite file path, or a DSN with no credential."""
     dsn = _resolve_store_dsn(store)
     if dsn is None:
         return f"<store {store!r} not declared in storage.stores>"
@@ -358,8 +363,8 @@ def _resolved_store_location(store: str) -> str:
         from particles.api.cli._claude_code import absolutize_sqlite_dsn
 
         path = re.sub(r"^sqlite[^:]*:///+", "/", absolutize_sqlite_dsn(dsn))
-        return path
-    return dsn
+        return path.split("?", 1)[0]
+    return shown_url(dsn)
 
 
 # ---------------------------------------------------------------------------
@@ -401,8 +406,11 @@ async def _session_start(store: str, payload: dict[str, Any], record: dict[str, 
     # under `claude_code.observer_scope: project` the session
     # reads the store through its own project; otherwise the whole store.
     observer = observer_project_for(project_key)
+    # which loaded lines the store no longer holds, read first,
+    # since it is the only signal a start whose freshness check degrades has.
+    loaded_status, reserved = await _loaded_status(store, payload, record)
     with _phase(record, "freshness"):
-        decision = await _digest_decision(store, payload)
+        decision = await _digest_decision(store, payload, reserved=reserved)
     shown: list[ShownBelief] = list(decision.loaded)
     # deletions the hook held back are named at session start.
     with _phase(record, "absence_notice"):
@@ -420,10 +428,15 @@ async def _session_start(store: str, payload: dict[str, Any], record: dict[str, 
         record["degraded"] = "freshness-timeout"
         with contextlib.suppress(OSError):
             record["load_1m"] = round(os.getloadavg()[0], 2)
+        section = _loaded_retired_section(loaded_status, notice, record, shown)
         await _record_exposure(
             store, payload, record, "skip", shown, project_key, observer, started
         )
-        return _session_start_output(notice.lstrip("\n")) if notice else None
+        # a degraded start that found nothing cannot tell the
+        # region is current, so an old region is re-rendered behind it.
+        _start_render(store, payload, record, retired=bool(section), stale=_region_aged(payload))
+        context = section + notice.lstrip("\n") if section else notice.lstrip("\n")
+        return _session_start_output(context) if context else None
     if decision.action != "full":
         with _phase(record, "retirement_notice"):
             retired = await _retirement_notice(store, observer, retired_since)
@@ -437,16 +450,22 @@ async def _session_start(store: str, payload: dict[str, Any], record: dict[str, 
         # current view (trailer fingerprint matched) — injecting the digest
         # would duplicate it.
         record["skipped"] = "projection-current"
+        section = _loaded_retired_section(loaded_status, notice, record, shown)
         await _record_exposure(
             store, payload, record, "skip", shown, project_key, observer, started
         )
-        return _session_start_output(notice.lstrip("\n")) if notice else None
+        _start_render(store, payload, record, retired=bool(section), stale=False)
+        context = section + notice.lstrip("\n") if section else notice.lstrip("\n")
+        return _session_start_output(context) if context else None
 
     # Clamped under Claude Code's additionalContext cap: over it the model
     # sees only a 2 KB preview, and `shown` would credit lines it never read.
-    # The notice is kept out of the budget the digest may fill.
+    # The notice and the section are kept out of the budget the
+    # digest may fill; the section is sized at its longest (every restore
+    # command its own), since the digest it may point into is not cut yet.
+    longest = _loaded_retired_text(loaded_status, "")
     max_bytes = session_start_budget(get_config().claude_code.digest_max_bytes)
-    max_bytes = max(0, max_bytes - len(notice.encode("utf-8")))
+    max_bytes = max(0, max_bytes - len(notice.encode("utf-8")) - len(longest.encode("utf-8")))
     if decision.action == "diff" and decision.content is not None:
         # Mismatch: the store moved since the last render — top up with only
         # the difference (new / changed / newly-contested lines).
@@ -483,8 +502,10 @@ async def _session_start(store: str, payload: dict[str, Any], record: dict[str, 
 
     record["digest_bytes"] = len(digest.encode("utf-8"))
     record["digest_chars"] = len(digest)
+    section = _loaded_retired_section(loaded_status, digest + notice, record, shown)
     await _record_exposure(store, payload, record, action, shown, project_key, observer, started)
-    return _session_start_output(digest + notice)
+    _start_render(store, payload, record, retired=bool(section), stale=action == "diff")
+    return _session_start_output(section + digest + notice)
 
 
 def _session_start_output(context: str) -> str:
@@ -561,7 +582,244 @@ async def _record_exposure(
     record["exposure_beliefs"] = len(shown)
 
 
-async def _digest_decision(store: str, payload: dict[str, Any]) -> DigestDecision:
+async def _loaded_status(
+    store: str, payload: dict[str, Any], record: dict[str, Any]
+) -> tuple[_LoadedStatus | None, float]:
+    """The loaded region's lines that are no longer ACTIVE, and the seconds reserved.
+
+    Read only when the session loaded the region the projection last rendered
+    (its trailer then names what the session holds), within
+    ``claude_code.loaded_status_deadline_seconds``. Best-effort: a timed-out or
+    failed read logs ``loaded_status: timeout`` or ``error`` and costs only the
+    section. The reserve is what the freshness check's share is taken after.
+    """
+    from particles.api.client import get_backend
+
+    budget = get_config().claude_code.loaded_status_deadline_seconds
+    if budget <= 0:
+        return None, 0.0
+    try:
+        current = loaded_current_region(payload)
+    except Exception:  # noqa: BLE001 — a file read; the session start must survive
+        log.debug("loaded region read failed", exc_info=True)
+        current = None
+    if current is None:
+        return None, 0.0
+    memory_dir, _body, ids = current
+    if not ids:
+        return None, 0.0
+    rendered_at: datetime | None
+    try:
+        mtime = memory_snapshot_path(memory_dir).stat().st_mtime
+        rendered_at = datetime.fromtimestamp(mtime, UTC)
+    except OSError:
+        rendered_at = None
+    try:
+        with _phase(record, "loaded_status"):
+            entries = await asyncio.wait_for(
+                get_backend().loaded_statuses(store, sorted(ids)), budget
+            )
+    except TimeoutError:
+        log.debug("loaded status read ran out of time", exc_info=True)
+        record["loaded_status"] = "timeout"
+        return None, budget
+    except Exception:  # noqa: BLE001 — best-effort; the session start must survive
+        log.debug("loaded status read failed", exc_info=True)
+        record["loaded_status"] = "error"
+        return None, budget
+    record["loaded_status"] = "ok"
+    return _LoadedStatus(entries=list(entries), rendered_at=rendered_at), budget
+
+
+@dataclass(frozen=True)
+class _LoadedStatus:
+    """What the read returned for this session's loaded region."""
+
+    entries: list[LoadedStatus]
+    rendered_at: datetime | None
+
+
+def _loaded_retired_text(loaded: _LoadedStatus | None, notice_text: str) -> str:
+    """The section's text, or ``""``, against the retirement notice in the same context."""
+    return _render_loaded_retired(loaded, notice_text)[0]
+
+
+def _render_loaded_retired(loaded: _LoadedStatus | None, notice_text: str) -> tuple[str, list[str]]:
+    from particles.operations.loaded_status import render_loaded_retired
+
+    if loaded is None:
+        return "", []
+    section = render_loaded_retired(
+        loaded.entries,
+        rendered_at=loaded.rendered_at,
+        notice_text=notice_text,
+        max_lines=get_config().claude_code.loaded_retired_max_lines,
+    )
+    return (section.text + "\n" if section.text else ""), section.named
+
+
+def _loaded_retired_section(
+    loaded: _LoadedStatus | None,
+    notice_text: str,
+    record: dict[str, Any],
+    shown: list[ShownBelief],
+) -> str:
+    """The section that leads the context, recorded in the hook log and the exposure row."""
+    text, named = _render_loaded_retired(loaded, notice_text)
+    if loaded is not None:
+        record["loaded_retired"] = named
+    shown += [ShownBelief(particle_id=pid, shown_as="retired") for pid in named]
+    return text
+
+
+#: Where the last render-only hand-off of each memory directory is recorded.
+_START_RENDER_FILE = "start-render.json"
+
+#: The payload key that marks a spool file as a render-only hand-off.
+RENDER_ONLY_KEY = "render_only"
+
+
+def _start_render(
+    store: str, payload: dict[str, Any], record: dict[str, Any], *, retired: bool, stale: bool
+) -> None:
+    """Hand a re-render of a stale region to the SessionEnd worker.
+
+    ``stale`` alone (added lines only, or an old region a degraded start could
+    not check) hands off at most once per memory directory per
+    ``claude_code.start_render_min_interval_minutes``. ``retired`` (the
+    section named a line) hands off whenever the region was
+    rendered since the last hand-off, so the first start after a retirement
+    is never delayed, and otherwise after the interval, so a render that
+    cannot clear the line does not repeat at every start. The spool file is
+    written whether or not a worker runs; a running worker takes it. Never
+    raises: the session already has its context.
+    """
+    if not (retired or stale):
+        return
+    from particles.api.cli._claude_code import session_end_spool_dir
+    from particles.api.cli._claude_launcher import (
+        start_worker,
+        worker_running,
+        write_spool_file,
+    )
+
+    try:
+        if not projection_enabled():
+            return
+        memory_dir = resolve_session_project(payload).memory_dir
+        if memory_dir is None:
+            return
+        key = str(memory_dir)
+        handoffs = _read_start_renders()
+        last = handoffs.get(key)
+        due = _start_render_due(last) or (retired and _rendered_since(memory_dir, last))
+        if not due:
+            record["render_handoff"] = "debounced"
+            return
+        spool = session_end_spool_dir()
+        write_spool_file(
+            spool,
+            {
+                "session_id": payload.get("session_id"),
+                "transcript_path": payload.get("transcript_path"),
+                "cwd": payload.get("cwd"),
+                "source": "start-render",
+                RENDER_ONLY_KEY: True,
+            },
+        )
+        handoffs[key] = datetime.now(UTC).isoformat()
+        write_private_text(
+            state_dir() / _START_RENDER_FILE, json.dumps(handoffs, indent=2, sort_keys=True) + "\n"
+        )
+        if worker_running(spool):
+            record["render_handoff"] = "worker-running"
+            return
+        argv = _installed_worker_argv(store)
+        if argv is None:
+            # No hand-off installed to copy: the file waits for the next worker.
+            record["render_handoff"] = "spooled"
+            return
+        start_worker(argv, spool)
+        record["render_handoff"] = "queued"
+    except Exception as exc:  # noqa: BLE001 — the hand-off never costs the session
+        log.debug("start render hand-off failed", exc_info=True)
+        record["render_handoff"] = "error"
+        record["render_handoff_error"] = redact_known_secrets(f"{type(exc).__name__}: {exc}")[:300]
+
+
+def _read_start_renders() -> dict[str, str]:
+    try:
+        loaded = json.loads((state_dir() / _START_RENDER_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in loaded.items()} if isinstance(loaded, dict) else {}
+
+
+def _start_render_due(last: str | None) -> bool:
+    """Whether the debounce interval has passed since ``last`` (an ISO time)."""
+    if not last:
+        return True
+    try:
+        then = datetime.fromisoformat(last)
+    except ValueError:
+        return True
+    minutes = get_config().claude_code.start_render_min_interval_minutes
+    return (datetime.now(UTC) - then).total_seconds() >= minutes * 60
+
+
+def _rendered_since(memory_dir: Path, last: str | None) -> bool:
+    """Whether the region was rendered after ``last`` (an ISO time); ``True`` when unknown."""
+    if not last:
+        return True
+    try:
+        then = datetime.fromisoformat(last).timestamp()
+        return memory_snapshot_path(memory_dir).stat().st_mtime > then
+    except (OSError, ValueError):
+        return True
+
+
+def _region_aged(payload: dict[str, Any]) -> bool:
+    """Whether the loaded region was rendered longer ago than the debounce interval."""
+    try:
+        memory_dir = resolve_session_project(payload).memory_dir
+        if memory_dir is None:
+            return False
+        mtime = memory_snapshot_path(memory_dir).stat().st_mtime
+    except Exception:  # noqa: BLE001 — a file stat; unknown age is not stale
+        return False
+    minutes = get_config().claude_code.start_render_min_interval_minutes
+    return time.time() - mtime >= minutes * 60
+
+
+def _installed_worker_argv(store: str) -> list[str] | None:
+    """The worker command the installed SessionEnd hand-off starts for ``store``, if any.
+
+    Copied from the user settings Claude Code runs, so a render-only run uses
+    the same binary and pins as an ended session's.
+    """
+    from particles.api.cli._claude_code import session_end_hands_off
+
+    settings = _read_doctor_settings(Path.home() / ".claude" / "settings.json")
+    if settings is None:
+        return None
+    for command in particles_hook_commands(settings):
+        if not session_end_hands_off(command):
+            continue
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            continue
+        if "--" not in words:
+            continue
+        argv = words[words.index("--") + 1 :]
+        if _command_option(shlex.join(argv), "--store") == store and argv:
+            return argv
+    return None
+
+
+async def _digest_decision(
+    store: str, payload: dict[str, Any], *, reserved: float = 0.0
+) -> DigestDecision:
     """The double-occupancy freshness check (implemented).
 
     Reads the projected region's sources trailer (``<!-- sources: … -->``)
@@ -577,7 +835,9 @@ async def _digest_decision(store: str, payload: dict[str, Any]) -> DigestDecisio
     """
     from particles.api.cli._memory_projection import degraded_decision, digest_decision
 
-    budget = get_config().claude_code.hook_deadline_seconds * _FRESHNESS_DEADLINE_SHARE
+    deadline = get_config().claude_code.hook_deadline_seconds
+    # the loaded-status read's reserve comes off the deadline first.
+    budget = max(0.0, deadline - reserved) * _FRESHNESS_DEADLINE_SHARE
     try:
         return await asyncio.wait_for(digest_decision(store, payload), budget)
     except TimeoutError:
@@ -696,6 +956,12 @@ async def harvest_session(
 
     session_id = str(payload.get("session_id") or "")
     transcript_path = Path(str(payload.get("transcript_path") or ""))
+    # a render-only hand-off from a session still running. Its
+    # transcript is incomplete and belongs to its own SessionEnd, so only the
+    # memory files are harvested, before the render.
+    render_only = payload.get(RENDER_ONLY_KEY) is True
+    if render_only:
+        record["render_only"] = True
     # The project is the repository the session's auto-memory is keyed on, not
     # the directory its transcript sits in — in a linked worktree those differ,
     # and the transcript's directory holds no memory Claude Code reads.
@@ -712,7 +978,7 @@ async def harvest_session(
     refused: list[dict[str, str]] = []
 
     # (a) The current session's transcript — distilled, not raw (§3a).
-    if harvest_cfg.transcripts and session_id and transcript_path.is_file():
+    if not render_only and harvest_cfg.transcripts and session_id and transcript_path.is_file():
         with _phase(record, "transcript"):
             outcome = await _harvest_transcript(store, transcript_path, session_id, project)
         if outcome is not None:
@@ -759,7 +1025,7 @@ async def harvest_session(
     # client's paths from its own disk. Never fatal, inside a share of the
     # deadline, and nothing is sent when nothing changed. A rule file is not in
     # the memory directory, so a refused one does not hold the splice below.
-    if get_config().rule_sources.enabled:
+    if get_config().rule_sources.enabled and not render_only:
         from particles.api.client import get_backend
 
         if get_backend().remote:
@@ -772,7 +1038,12 @@ async def harvest_session(
     # transcript persists on disk — harvest is level-triggered, and the corpus
     # is the harvest state (§3c). Failures here were logged last time and are
     # simply retried now.
-    if harvest_cfg.transcripts and transcript_path.name and transcript_path.parent.is_dir():
+    if (
+        not render_only
+        and harvest_cfg.transcripts
+        and transcript_path.name
+        and transcript_path.parent.is_dir()
+    ):
         with _phase(record, "sweep"):
             swept = await _catchup_sweep(
                 store, transcript_path.parent, exclude=transcript_path, project=project
@@ -795,7 +1066,12 @@ async def harvest_session(
     # Use evidence is mined by consolidation's pass 5 alone: it mines every
     # session harvested since its last run, pooled into one batch, with a
     # credential bound for it.
-    if get_config().utility.mining.enabled and harvest_cfg.transcripts and session_id:
+    if (
+        get_config().utility.mining.enabled
+        and harvest_cfg.transcripts
+        and session_id
+        and not render_only
+    ):
         record["utility"] = {"deferred": "consolidation"}
 
     # the render-splice tail of the cycle. Ordering is the
@@ -945,7 +1221,7 @@ async def _harvest_transcript(
     # the session's own start is the reference date its claims
     # resolve against. Left unset, the extractor anchors on its wall-clock,
     # which the deferred extract pass makes later than the session.
-    return await get_backend().deposit_text_at_uri(
+    outcome = await get_backend().deposit_text_at_uri(
         text=text,
         uri_r=HARNESS_SOURCES["claude-code"].session_prefix + session_id,
         source_type="CONVERSATION",
@@ -955,6 +1231,53 @@ async def _harvest_transcript(
         content_published_at=transcript_started_at(jsonl_text),
         store=store,
     )
+    if outcome is not None and not outcome.unchanged:
+        await _record_context_manifest(store, jsonl_text, session_id)
+    return outcome
+
+
+def _memory_dir_of(path: Path) -> Path | None:
+    """The Claude Code memory directory ``path`` sits in, or ``None``."""
+    for parent in path.parents:
+        if parent.name == "memory" and is_claude_code_memory_dir(parent):
+            return parent
+    return None
+
+
+def _manifest_shaper() -> Callable[[Path, str], str]:
+    """Shape a loaded file as its deposit would be, so its hash meets the snapshot."""
+    from particles.api.cli.rules import projected_region_filter
+
+    rule_filter = projected_region_filter()
+
+    def shape(path: Path, text: str) -> str:
+        memory_dir = _memory_dir_of(path)
+        if memory_dir is not None:
+            return filter_memory_file_for_deposit(
+                text, memory_dir=memory_dir, source_dir=path.parent
+            )
+        return rule_filter(text)
+
+    return shape
+
+
+async def _record_context_manifest(store: str, jsonl_text: str, session_id: str) -> None:
+    """Send what the session was told beside its transcript.
+
+    Best-effort: a manifest that cannot be built or sent costs the told
+    reading of this session, never the harvest.
+    """
+    if not get_config().extraction.told.enabled:
+        return
+    from particles.api.cli._context_manifest import context_manifest
+    from particles.api.client import get_backend
+
+    try:
+        manifest = context_manifest(jsonl_text, session_id, _manifest_shaper())
+        if manifest is not None:
+            await get_backend().record_context_manifest(store, manifest)
+    except Exception:  # noqa: BLE001 - best-effort; the harvest must survive
+        log.debug("context manifest for %s not recorded", session_id, exc_info=True)
 
 
 async def _harvest_memory_files(
@@ -1444,7 +1767,7 @@ def _engine_line() -> str:
     base_url = get_config().engine.base_url
     if not base_url:
         return "engine:         none; the hooks write the store in-process (no key needed)"
-    base_url = url_without_userinfo(base_url)
+    base_url = shown_url(base_url)
     from particles.api._keys import Role, client_token_warning, role_from_prefix
     from particles.secrets import get_particles_api_key
 
@@ -1855,7 +2178,7 @@ def _judge_token_pin(pin: _TokenPin, base_url: str) -> tuple[bool, list[str]]:
         return True, [f"{head} ⚠ {source}; {refusal}", *notes]
     line = f"{head} {source}; {_ROLE_PHRASES[role.value]}"
     if role is Role.READER:
-        line += " (the MCP write tools answer 403)"
+        line += " (the MCP write tools answer 403, and no served result is recorded)"
     expected = (
         thin.HOOK_PRINCIPAL
         if pin.consumer == thin.HOOKS
@@ -1932,7 +2255,7 @@ def _wrapper_install_lines(base_url: str) -> list[str]:
                 f"engine token:   ⚠ {_shown_path(path)} runs the lifecycle hooks through "
                 f"{shlex.quote(exe)}, an unrecognised install; the wrapper install is retired: "
                 "delete those entries, then run particles init claude-code --engine "
-                f"{shlex.quote(url_without_userinfo(base_url))}, which moves its key to a "
+                f"{shlex.quote(shown_url(base_url))}, which moves its key to a "
                 "token file"
             )
             break
@@ -1969,7 +2292,7 @@ def _run_doctor(store: str) -> bool:
     if os.environ.get("PARTICLES_CONFIG"):
         typer.echo(f"  PARTICLES_CONFIG env: {os.environ['PARTICLES_CONFIG']}")
     if os.environ.get("DATABASE_URL"):
-        typer.echo(f"  DATABASE_URL env:     {os.environ['DATABASE_URL']}")
+        typer.echo(f"  DATABASE_URL env:     {shown_url(os.environ['DATABASE_URL'])}")
     for note in environment_notes():
         typer.echo(f"  env:            {note}")
 
@@ -1985,6 +2308,7 @@ def _run_doctor(store: str) -> bool:
     for line in _check_install():
         typer.echo(f"  {line}")
 
+    from particles.operations.consolidation import consolidation_schedule_warnings
     from particles.operations.extract_budget import extract_budget_warnings
 
     # A thin client's consolidation runs on the engine, whose own warnings
@@ -1992,6 +2316,8 @@ def _run_doctor(store: str) -> bool:
     if not get_config().engine.base_url:
         for warning in extract_budget_warnings():
             typer.echo(f"  extract budget: ⚠ {warning}")
+        for warning in consolidation_schedule_warnings():
+            typer.echo(f"  schedule: ⚠ {warning}")
 
     typer.echo(f"  {_engine_line()}")
     base_url = get_config().engine.base_url
@@ -2013,7 +2339,9 @@ def _run_doctor(store: str) -> bool:
         typer.echo("  ✗ Store not resolvable. Declare it in config.yaml or bake the pins with")
         typer.echo("    `particles init claude-code --store <handle>`.")
         return False
-    typer.echo(f"  store DSN:      {dsn}")
+    typer.echo(f"  store DSN:      {shown_url(dsn)}")
+    for line in _check_schedule_against_run_at(dsn):
+        typer.echo(f"  {line}")
 
     if dsn.startswith("sqlite"):
         location = _resolved_store_location(store)
@@ -2270,8 +2598,9 @@ def _check_remote_writes(backend: HttpBackend, store: str) -> list[str]:
     """Whether the engine accepts the hooks' belief writes on ``store``.
 
     An engine that does not list the store in ``mcp.write.enabled_stores``
-    answers 403 to the SessionStart exposure write, the MCP write tools and the
-    curation writes, while the digest read passes. ``GET /auth/whoami`` names
+    answers 403 to the SessionStart exposure write, the served-result write,
+    the MCP write tools and the curation writes, while the digest
+    read passes. ``GET /auth/whoami`` names
     the stores that accept the key's belief writes, so the doctor reads the
     switch without making a write. Only a warning: the read path and the
     harvest still work. The key is the one the digest probe sends.
@@ -2302,13 +2631,14 @@ def _check_remote_writes(backend: HttpBackend, store: str) -> list[str]:
         )
         return [
             f"writes:         ⚠ the engine refuses belief writes from {whose}: {cause}, so the "
-            "SessionStart exposure write and the MCP write tools answer 403"
+            "SessionStart exposure write, the served-result write and the MCP write "
+            "tools answer 403"
         ]
     return [
         f"writes:         ⚠ the engine refuses belief writes on store '{store}': it is not in "
-        "the engine's mcp.write.enabled_stores, so the SessionStart exposure write, the MCP "
-        "write tools and the curation writes answer 403; add it there in the engine's config "
-        "and restart the engine"
+        "the engine's mcp.write.enabled_stores, so the SessionStart exposure write, the "
+        "served-result write, the MCP write tools and the curation writes answer 403; add it "
+        "there in the engine's config and restart the engine"
     ]
 
 
@@ -2530,6 +2860,63 @@ def _check_remote_observer_scope() -> list[str]:
     ]
 
 
+def _check_schedule_against_run_at(dsn: str) -> list[str]:
+    """A launchd or cron job for this store beside ``consolidation.run_at``.
+
+    A calendar job fires at its own hour and finds the last set time unserved,
+    so the cycle keeps the job's hour and ``run_at`` only blocks a run on a day
+    the set time was already served: quiet and wrong. Reuses the schedule
+    discovery ``init codex`` runs. macOS only, and only when
+    this config sets ``run_at``; nothing is printed otherwise. The check reads
+    the doctor's config, which is the job's when the job pins the same
+    ``PARTICLES_CONFIG`` (the installed recipe does), and the warning says so.
+    """
+    if get_config().consolidation.run_at is None or sys.platform != "darwin":
+        return []
+    # Branch-local: only a doctor run with a set time on macOS inventories jobs.
+    from particles.api.cli._codex_runtime import physical_store
+    from particles.api.cli._codex_schedule import discover
+
+    try:
+        store_id = physical_store(dsn)
+    except ValueError:
+        return [
+            "schedule: consolidation jobs not inventoried; the store's path is not absolute, "
+            "so no job can be matched to it"
+        ]
+    try:
+        jobs = discover(Path.home() / "Library" / "LaunchAgents", store_id)
+    except (ValueError, OSError) as exc:
+        return [f"schedule: could not inventory consolidation jobs for this store ({exc})"]
+    lines: list[str] = []
+    for job in jobs:
+        if not job.enabled:
+            continue
+        if job.path is None:
+            lines.append(
+                f"schedule: ⚠ {job.identity} runs consolidation for this store and this "
+                "config sets consolidation.run_at; if the line fires at a fixed hour with "
+                "this config, leave run_at unset or remove the line"
+            )
+        elif _plist_has_calendar(job.path):
+            lines.append(
+                f"schedule: ⚠ {job.identity} fires at a fixed time and this config sets "
+                "consolidation.run_at; if the job runs with this config it keeps its own "
+                "hour, so leave run_at unset under a calendar job (launchd catches up on "
+                "wake) or remove the job"
+            )
+    return lines
+
+
+def _plist_has_calendar(path: Path) -> bool:
+    """Whether a LaunchAgent definition carries a ``StartCalendarInterval``."""
+    try:
+        value = plistlib.loads(path.read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return False
+    return isinstance(value, dict) and "StartCalendarInterval" in value
+
+
 def _check_config_pins() -> list[str]:
     """Warn about an installed hook command or MCP registration with no absolute config pin.
 
@@ -2597,7 +2984,7 @@ def _engine_pin_problem(pins: dict[str, str], use: str) -> str | None:
     pinned = pins["PARTICLES_ENGINE_BASE_URL"]
     if pinned:
         return (
-            f"pins PARTICLES_ENGINE_BASE_URL={url_without_userinfo(pinned)}, so the engine it "
+            f"pins PARTICLES_ENGINE_BASE_URL={shown_url(pinned)}, so the engine it "
             f"{use} is that one, not the pinned config's engine.base_url"
         )
     return None
@@ -2617,7 +3004,7 @@ def _store_pin_problem(env: dict[str, str]) -> str | None:
     dsn = pinned_default_dsn(env)
     if _dsn_is_cwd_relative(dsn):
         return (
-            f"has no DATABASE_URL pin, so its default store ({dsn}) is read from each "
+            f"has no DATABASE_URL pin, so its default store ({shown_url(dsn)}) is read from each "
             "session's working directory"
         )
     # An install run inside a clone pins the clone's own ./particles.db
@@ -2642,8 +3029,8 @@ def _named_store_pin_problem(env: dict[str, str], handle: str) -> str | None:
         return None
     if _dsn_is_cwd_relative(dsn):
         return (
-            f"names the store '{handle}', whose path ({dsn}) is read from each session's "
-            "working directory, so the hook refuses it"
+            f"names the store '{handle}', whose path ({shown_url(dsn)}) is read from each "
+            "session's working directory, so the hook refuses it"
         )
     db_file = sqlite_file_path(dsn)
     if db_file is None:
@@ -2794,10 +3181,19 @@ def _check_session_end_hand_off() -> list[str]:
         if isinstance(entry, dict):
             records.append(entry)
     workers = [r for r in records if r.get("event") == "session-end" and r.get("mode")]
-    if workers:
-        last = workers[-1]
+    # render-only runs a stale session start handed off are
+    # counted apart, so the last-run line still reports the newest harvest.
+    harvests = [r for r in workers if r.get("source") != "start-render"]
+    renders = len(workers) - len(harvests)
+    if harvests:
+        last = harvests[-1]
         detail = f": {last.get('error')}" if last.get("outcome") != "ok" else ""
         lines.append(f"worker:         last run {last.get('outcome')} at {last.get('ts')}{detail}")
+    if renders:
+        lines.append(
+            f"                {len(harvests)} harvest(s) and {renders} start "
+            "render(s) in the log window"
+        )
     starts = [r for r in records if r.get("event") == "session-start"][-200:]
     degraded = [r for r in starts if r.get("outcome") == "degraded"]
     if degraded:
@@ -2833,17 +3229,10 @@ def _command_option(command: str, option: str) -> str | None:
 
 def _git(root: Path, *args: str) -> str | None:
     """One ``git -C root`` query's stripped stdout, or ``None`` when it fails."""
-    # Drop a caller's GIT_DIR / GIT_WORK_TREE (set inside git hooks), which
-    # would override ``-C`` and describe some other repository. ``PATH`` keeps
-    # only the entries no other user may write, as the projection's and the
-    # subjects' git do, so a relative or shared entry supplies no ``git``
-    # (security review 2026-10-30-1, E31).
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env["PATH"] = pinned_subprocess_env({"PATH": os.environ.get("PATH", os.defpath)})["PATH"]
     try:
         done = subprocess.run(  # noqa: S603 — fixed argv, no shell
             ["git", *GIT_LOCAL_ARGS, "-C", str(root), *args],  # noqa: S607 — git from PATH
-            env=env,
+            env=local_git_env(os.environ),
             capture_output=True,
             text=True,
             timeout=5,

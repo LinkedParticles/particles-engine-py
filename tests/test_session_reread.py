@@ -188,6 +188,40 @@ class TestReread:
             await run_reread(db_session, plan)
 
     @pytest.mark.asyncio
+    async def test_a_collapsed_snapshot_is_no_step_and_no_refusal(
+        self, db_session: AsyncSession, llm: Recorder
+    ) -> None:
+        """A failed snapshot collapsed for its lost blob is skipped, not loaded."""
+        from datetime import timedelta
+
+        from particles.core.schema import ExtractionStatus, Snapshot, WarcRecordType
+        from particles.corpus.deposit import sha256
+        from particles.corpus.store import SnapshotRow, get_snapshot
+
+        entry_id, s1, s2 = await self._two_snapshots(db_session)
+        first = await get_snapshot(db_session, s1)
+        assert first is not None
+        lost = (DAY_ONE + "\nlost turn").encode()
+        gone = Snapshot(
+            snapshot_id="collapsed-snapshot",
+            captured_at=first.captured_at + timedelta(microseconds=1),
+            content_hash=sha256(lost),
+            warc_record_type=WarcRecordType.RESPONSE,
+            archive_path=f"/gone/{sha256(lost)}",
+            extraction_status=ExtractionStatus.COMPLETE,
+        )
+        row = SnapshotRow.from_model(gone, entry_id)
+        row.superseded_by_snapshot_id = s2
+        db_session.add(row)
+        await db_session.commit()
+
+        plan = await plan_reread(db_session, entry_id, MARKED_ON.encode())
+
+        assert plan.refusal is None
+        assert plan.steps == [s2, NOT_YET_DEPOSITED]
+        assert plan.first_base == s1
+
+    @pytest.mark.asyncio
     async def test_reread_replays_from_the_first_marked_snapshot(
         self, db_session: AsyncSession, llm: Recorder
     ) -> None:

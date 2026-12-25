@@ -15,10 +15,16 @@
 * The sheet samples each entry's withheld cards with both claims and an empty
   label, and samples ``STANDING`` readings for recall.
 * The CLI refuses an unknown scope.
+* The subjectless count (stage 1): per rung stamp, the members of the
+  subjectless cards it reads ``SESSION_BOUND``, the suggested ones apart; a
+  credited claim is read by no rung; nothing leaves a card. The ``subjectless``
+  scope reads only claims with no stored reading, and its sheet is one the
+  labels verb reads.
 """
 
 from __future__ import annotations
 
+import csv
 import json
 from collections.abc import Sequence
 from pathlib import Path
@@ -44,6 +50,7 @@ from particles.operations.episode import (
     regenerate_episode,
     shadow_for_cards,
     write_sheet,
+    write_subjectless_sheet,
 )
 from particles.store.episode_store import get_episode_rows, set_episode_reading
 from tests._observer_scope import belief
@@ -325,7 +332,7 @@ def test_the_component_name_is_the_extractor_writer() -> None:
 def test_the_cli_refuses_an_unknown_scope(cli_db: Path) -> None:
     result = runner.invoke(app, ["episode", "--scope", "everything", "--dry-run"])
     assert result.exit_code == 2
-    assert "--scope is 'cards' or 'all'" in result.output
+    assert "--scope is one of cards, subjectless, all" in result.output
 
 
 def test_the_cli_dry_run_reports_an_empty_backlog(cli_db: Path) -> None:
@@ -373,3 +380,235 @@ def test_the_estimate_line_names_calls_model_tokens_and_price() -> None:
     )
     unpriced = _estimate_line("This run", {"calls": 1, "model": "local:q", "usd": None})
     assert unpriced.endswith("unpriced at list price.")
+
+
+# ---------------------------------------------------------------------------
+# The subjectless count, scope and sheet (stage 1)
+# ---------------------------------------------------------------------------
+
+
+async def _credit(session: Any, particle_id: str) -> None:
+    from datetime import UTC, datetime
+
+    from particles.store.utility_store import UtilityEventRow
+
+    session.add(
+        UtilityEventRow(particle_id=particle_id, session_id="s-used", observed_at=datetime.now(UTC))
+    )
+    await session.flush()
+
+
+@pytest.mark.asyncio
+async def test_the_shadow_counts_the_subjectless_members_per_stamp(db_session: Any) -> None:
+    ids = await _seed(db_session)
+    stamp = regeneration_stamp()
+    for key in ("a", "b", "c"):
+        await set_episode_reading(db_session, ids[key], verdict=SB, rule=stamp)
+    await set_episode_reading(db_session, ids["standing"], verdict=ST, rule=stamp)
+    # Credited after its reading was written: the ladder reads the store as it
+    # is, so no rung reads it session-bound.
+    await _credit(db_session, ids["c"])
+    await db_session.commit()
+    cards = [
+        ("subjectless_source", [ids["a"], ids["b"], ids["c"], ids["standing"], ids["multi"]]),
+        ("no_subject", [ids["mixed"]]),
+        ("duplicate_pair", [ids["a"], ids["b"]]),
+    ]
+    shadow = await shadow_for_cards(db_session, cards, suggested=[ids["a"], ids["mixed"]])
+    count = shadow.subjectless
+    assert count is not None
+    assert (count.members, count.asked, count.suggested) == (6, 5, 2)
+    # ``multi`` has no reading; the shape rung still reads it.
+    assert count.no_reading == 1
+    assert count.rungs[stamp] == {"session_bound": 2, "suggested": 1, "unsuggested": 1}
+    shape = next(k for k in count.rungs if k.startswith("shape@"))
+    assert count.rungs[shape]["session_bound"] == 3
+    assert (count.session_bound, count.session_bound_suggested) == (3, 1)
+    # The pair half is counted over the pair cards' sides alone, as before.
+    assert shadow.asked == 2 and shadow.withheld == 1
+    assert shadow.as_dict()["subjectless"] == count.as_dict()
+
+
+@pytest.mark.asyncio
+async def test_the_subjectless_members_stay_out_of_the_run_tally(db_session: Any) -> None:
+    ids = await _seed(db_session)
+    cards = [
+        ("duplicate_pair", [ids["a"], ids["b"]]),
+        ("subjectless_source", [ids["a"], ids["c"], ids["standing"]]),
+    ]
+    with rung_tally() as tally:
+        shadow = await shadow_for_cards(db_session, cards)
+    assert shadow.subjectless is not None and shadow.subjectless.asked == 3
+    settled = tally.payload()[QuestionKind.EPISODE.value]["settled"]
+    assert sum(n for by_verdict in settled.values() for n in by_verdict.values()) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_card_list_with_no_subjectless_card_carries_no_count(db_session: Any) -> None:
+    ids = await _seed(db_session)
+    shadow = await shadow_for_cards(db_session, [("duplicate_pair", [ids["a"], ids["b"]])])
+    assert shadow.subjectless is None and "subjectless" not in shadow.as_dict()
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_block_counts_suggested_members_and_changes_no_card(
+    db_session: Any,
+) -> None:
+    from particles.operations.curation.cards import CardKind, CurationCard, SuggestedSubject
+    from particles.operations.curation.snapshot import _episode_block
+
+    ids = await _seed(db_session)
+    await set_episode_reading(db_session, ids["a"], verdict=SB, rule=regeneration_stamp())
+    await db_session.commit()
+    card = CurationCard(
+        kind=CardKind.SUBJECTLESS_SOURCE,
+        particle_ids=[ids["a"], ids["b"]],
+        diagnostic="x",
+        suggested_subjects={
+            ids["a"]: [
+                SuggestedSubject(name="particles/config.py", token_class="path", project="p")
+            ],
+        },
+    )
+    before = card.model_dump()
+    episode = await _episode_block(db_session, [card])
+    assert episode is not None
+    block = episode["subjectless"]
+    assert (block["members"], block["suggested"], block["session_bound_suggested"]) == (2, 1, 1)
+    assert card.model_dump() == before
+
+
+@pytest.mark.asyncio
+async def test_the_subjectless_scope_reads_only_claims_with_no_reading(db_session: Any) -> None:
+    from particles.core.schema import Subject
+    from particles.store.subject_store import insert_subject
+
+    ids = await _seed(db_session)
+    subject = Subject(canonical_name="PR 12", asserted_by="test-agent")
+    await insert_subject(db_session, subject)
+    e3 = await _entry(db_session, "s3")
+    linked = await belief(
+        db_session, "PR #12 is linked.", e3, extractor_ref=EXTRACTED, subject_ids=[subject.id]
+    )
+    # A reading under a stamp no longer current is kept: the owner's labels
+    # speak for the stamp it carries.
+    await set_episode_reading(db_session, ids["a"], verdict=SB, rule="prompt.episode@old")
+    await db_session.commit()
+
+    dry = await regenerate_episode(db_session, scope="subjectless", limit=0, dry_run=True)
+    asked = await asked_claims(db_session)
+    subjectless = {pid for pid in asked if pid not in {linked.id, ids["a"]}}
+    assert dry.backlog == len(subjectless) and dry.backlog > 0
+    assert dry.backlog_estimate is not None and dry.backlog_estimate["calls"] == dry.calls
+
+    restamped = await regenerate_episode(
+        db_session, scope="subjectless", limit=0, dry_run=True, restamp=True
+    )
+    assert restamped.backlog == len(subjectless) + 1
+
+    read = _reader({"PR #12 has been opened.": SB})
+    done = await regenerate_episode(
+        db_session, scope="subjectless", limit=0, rate_limit_per_minute=0, read=read
+    )
+    seen = {text for call in read.calls for text in call}
+    assert "PR #12 is linked." not in seen and "PR #12 is open." not in seen
+    assert done.written == 1
+    rows = {r.particle_id: r for r in await get_episode_rows(db_session)}
+    kept = rows[ids["a"]].reading
+    assert kept is not None and kept.rule == "prompt.episode@old"
+
+
+@pytest.mark.asyncio
+async def test_the_subjectless_sheet_is_one_the_labels_verb_reads(
+    db_session: Any, tmp_path: Path
+) -> None:
+    from particles.core.probe_verdict import owner_claim_key
+    from particles.operations.episode import SUBJECTLESS_SHEET_COLUMNS
+    from particles.operations.owner_labels import read_sheet
+
+    ids = await _seed(db_session)
+    stamp = regeneration_stamp()
+    for key in ("a", "b", "c"):
+        await set_episode_reading(db_session, ids[key], verdict=SB, rule=stamp)
+    await set_episode_reading(db_session, ids["standing"], verdict=ST, rule=stamp)
+    await db_session.commit()
+    full = stamp
+    path = tmp_path / "sheet.csv"
+    summary = await write_subjectless_sheet(db_session, path, size=2, seed=7)
+    drawn = summary.stamps[full]
+    assert (drawn["session_bound"], drawn["sampled"]) == (3, 2) and drawn["with_passage"] >= 1
+    assert summary.no_reading >= 1 and summary.asked >= 4
+    with path.open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert tuple(rows[0]) == SUBJECTLESS_SHEET_COLUMNS
+    mine = [r for r in rows if r["stratum"] == full]
+    assert [r["n"] for r in mine] == ["1", "2"]
+    assert all(r["label"] == "" for r in mine)
+    assert any("PR #12" in r["passage"] for r in mine)
+    assert {r["id"] for r in mine} <= {ids["a"], ids["b"], ids["c"]}
+
+    # One stamp's rows are the same drawn alone or with every other stamp.
+    alone = tmp_path / "alone.csv"
+    await write_subjectless_sheet(db_session, alone, size=2, seed=7, stamp=full)
+    with alone.open(newline="", encoding="utf-8") as fh:
+        assert [r["id"] for r in csv.DictReader(fh)] == [r["id"] for r in mine]
+
+    # Labelled from the top, the sheet reads back keyed by each claim's content.
+    labelled = tmp_path / "labelled.csv"
+    with labelled.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(SUBJECTLESS_SHEET_COLUMNS))
+        writer.writeheader()
+        writer.writerows([{**mine[0], "label": "yes"}, mine[1]])
+    read = read_sheet(labelled, QuestionKind.EPISODE, stratum=full)
+    assert read.labels == {owner_claim_key(QuestionKind.EPISODE, mine[0]["text"]): "session_bound"}
+    assert read.stopped_at == 3
+
+    with pytest.raises(ValueError, match="no subjectless claim is read session_bound"):
+        await write_subjectless_sheet(db_session, alone, stamp="regen.episode@nothing")
+
+
+def test_the_cli_reads_the_subjectless_scope_and_guards_the_stamp_flag(
+    cli_db: Path, tmp_path: Path
+) -> None:
+    dry = runner.invoke(app, ["episode", "--dry-run", "--scope", "subjectless"])
+    assert dry.exit_code == 0, dry.output
+    assert json.loads(dry.stdout)["scope"] == "subjectless"
+
+    sheet = tmp_path / "s.csv"
+    drawn = runner.invoke(app, ["episode", "--scope", "subjectless", "--sheet", str(sheet)])
+    assert drawn.exit_code == 0, drawn.output
+    assert json.loads(drawn.stdout)["stamps"] == {}
+    assert sheet.read_text().strip() == "n,id,stratum,suggested,text,passage,label"
+
+    stray = runner.invoke(app, ["episode", "--dry-run", "--stamp", "shape@1"])
+    assert stray.exit_code == 2
+    assert "--stamp needs --sheet and --scope subjectless" in stray.output
+    missing = runner.invoke(
+        app, ["episode", "--scope", "subjectless", "--sheet", str(sheet), "--stamp", "shape@1"]
+    )
+    assert missing.exit_code == 1
+    assert "no subjectless claim is read session_bound" in missing.output
+
+
+def test_curate_prints_the_subjectless_count_it_was_served() -> None:
+    from particles.api.cli.curate import _subjectless_episode_lines
+
+    assert _subjectless_episode_lines(None) == []
+    assert _subjectless_episode_lines({"withheld": 3}) == []
+    lines = _subjectless_episode_lines(
+        {
+            "subjectless": {
+                "members": 3459,
+                "asked": 3271,
+                "no_reading": 2038,
+                "suggested": 16,
+                "session_bound": 894,
+                "session_bound_suggested": 6,
+                "rungs": {"shape@abc": {"session_bound": 513, "suggested": 0, "unsuggested": 513}},
+            }
+        }
+    )
+    assert lines[0].startswith("Episode shadow, subjectless cards: of 3,459 members (16 suggested)")
+    assert "2,038 of those have no stored reading" in lines[0]
+    assert lines[0].endswith("No member is left out.")
+    assert lines[1] == "  shape@abc: 513 (0 suggested, 513 not)"

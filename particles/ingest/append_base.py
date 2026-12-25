@@ -143,7 +143,13 @@ async def plan_append(
     if append_base == AUTO_BASE:
         if rows[index].resume_whole and not ignore_own_partial:
             return None
-        earlier = [r for r in rows[:index] if r.extraction_status is ExtractionStatus.COMPLETE]
+        # A collapsed snapshot is COMPLETE but was never read: its
+        # blob is gone and it records no read, so it is never a base.
+        earlier = [
+            r
+            for r in rows[:index]
+            if r.extraction_status is ExtractionStatus.COMPLETE and not r.collapsed
+        ]
         base = earlier[-1] if earlier else None
         earlier_plan = await _plan_from(session, entry, extractor, content, base)
         further = _further_read(

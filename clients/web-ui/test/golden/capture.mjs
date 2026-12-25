@@ -11,12 +11,13 @@
  *   node test/golden/capture.mjs           # write fixtures/golden.json
  *   node test/golden/capture.mjs --check   # fail if the feed's output changed
  */
+import assert from "node:assert/strict";
 import esbuild from "esbuild";
 import { mkdtempSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
-import { document, dump } from "./dom.mjs";
+import { Element, document, dump } from "./dom.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB = resolve(HERE, "../..");
@@ -25,6 +26,16 @@ const GOLDEN = join(FIXTURES, "golden.json");
 const ENGINE = "http://engine.test";
 
 globalThis.document = document;
+// What the feed's swipe reads of the page: no text is selected, and its
+// `instanceof Element` test sees the fake DOM's class.
+// The busy note's slow-answer timer never fires: every scripted answer is
+// immediate, and the timer is cleared when it lands.
+globalThis.window = {
+  getSelection: () => ({ toString: () => "" }),
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+};
+globalThis.Element = Element;
 
 // --- Bundle the real feed, with sheet.ts replaced by the scripted stub ------
 
@@ -89,9 +100,12 @@ async function flush() {
 
 /**
  * Mount the feed on one queue response. `respond(method, path, body)` returns
- * `{status, body}` or undefined for a plain 200 `{}`.
+ * `{status, body}` or undefined for a plain 200 `{}`. `queue` may be a
+ * function returning the queue answer as `{status, body}`, or a promise of
+ * it, for a queue that fails or is slow. `start: false` leaves the first load
+ * to the caller.
  */
-async function mount(queue, respond = () => undefined, sheet = "answer") {
+async function mount(queue, respond = () => undefined, sheet = "answer", extraDeps = {}, start = true) {
   const trace = { sheets: [], requests: [] };
   globalThis.__goldenSheet = async (spec) => {
     trace.sheets.push(sheetData(spec));
@@ -107,7 +121,12 @@ async function mount(queue, respond = () => undefined, sheet = "answer") {
     if (method === "GET" && path.startsWith("/curation?") || path === "/curation") {
       // A fresh copy per answer: the feed edits a source card in place when
       // one of its beliefs is resolved, which must not leak between runs.
-      res = { status: 200, body: structuredClone(queue) };
+      res = typeof queue === "function" ? await queue() : { status: 200, body: structuredClone(queue) };
+    } else if (method === "GET" && /^\/particles\/[^/]+\/subject-suggestions\?limit=3$/.test(path)) {
+      // The read behind a row's subject buttons. Like the queue
+      // load it is the feed's own, made for every subjectless row drawn, so it
+      // is answered here and not recorded with an action's requests.
+      res = { status: 200, body: NEARBY };
     } else {
       trace.requests.push(body === undefined ? { method, path } : { method, path, body });
       res = respond(method, path, body) ?? { status: 200, body: {} };
@@ -128,9 +147,12 @@ async function mount(queue, respond = () => undefined, sheet = "answer") {
     client,
     reviewerId: "reviewer-1",
     onNeedsSettings: () => needsSettings++,
+    ...extraDeps,
   });
-  await feed.refresh();
-  await flush();
+  if (start) {
+    await feed.refresh();
+    await flush();
+  }
   return { feed, root, trace, needsSettings: () => needsSettings };
 }
 
@@ -159,23 +181,57 @@ function after(root) {
   };
 }
 
+/**
+ * What the suggestions route answers for any belief; the same
+ * list as the core's test harness (`NEARBY` in curation-core/test/harness.mts).
+ */
+const NEARBY = [
+  { subject: { id: "22222222-2222-4222-8222-222222222222", canonical_name: "operator-guide.md" }, named: true, neighbours: 0 },
+  { subject: { id: "44444444-4444-4444-8444-444444444444", canonical_name: "curation queue" }, named: true, neighbours: 2 },
+  { subject: { id: "55555555-5555-4555-8555-555555555555", canonical_name: "particles-engine-py" }, named: false, neighbours: 7 },
+];
+
+/** The whole card as `GET /curation/cards/{key}` answers it; the core's `fullCard` in its harness. */
+function fullCard(card) {
+  const full = structuredClone(card);
+  const briefed = new Map((card.particles ?? []).map((b) => [b.particle_id, b]));
+  const suggested = card.suggested_subjects ?? {};
+  full.particles = (card.particle_ids ?? []).map((id, i) => ({
+    particle_id: id,
+    content: `Full brief ${i}`,
+    effective_confidence: 0.5,
+    status: "ACTIVE",
+    subject_labels: [],
+    ...((suggested[id] ?? []).length ? { suggested_subjects: briefed.get(id)?.suggested_subjects ?? suggested[id] } : {}),
+  }));
+  const ids = card.particle_ids ?? [];
+  const some = ids.some((id) => (suggested[id] ?? []).length > 0);
+  if (card.kind === "subjectless_source" && some) {
+    full.suggested_gestures = ids.some((id) => !(suggested[id] ?? []).length) ? ["dismiss", "snooze"] : ["snooze"];
+  }
+  return full;
+}
+
+/** The gesture rows of a card's beliefs, without the rows of subject buttons. */
+function memberRows(root) {
+  return root.querySelector(".refs").querySelectorAll(".gestures").filter((r) => !r.classList.contains("nearby-subjects"));
+}
+
+function refButton(root, cls) {
+  return root.querySelector(".refs").children.find((c) => c.tagName === "BUTTON" && c.classList.contains(cls));
+}
+
 /** Engine answers that let each multi-step flow run to its end. */
 function engine(card) {
   return (method, path, body) => {
     if (path.match(/^\/corpus\/[^/]+\/retract$/) && body?.dry_run) {
       return { status: 200, body: { retracted_ids: ["r-1", "r-2"] } };
     }
-    if (path === "/subjects/relink-gated") return { status: 200, body: { recoverable: 3 } };
+    if (/^\/particles\/[^/]+\/subjects\/accept$/.test(path)) {
+      return { status: 200, body: { particle_id: "p", event_id: "event-accept-1", subject_ids: ["22222222-2222-4222-8222-222222222222"], subjects: [] } };
+    }
     if (method === "GET" && path.startsWith("/curation/cards/")) {
-      const full = structuredClone(card);
-      full.particles = (card.particle_ids ?? []).map((id, i) => ({
-        particle_id: id,
-        content: `Full brief ${i}`,
-        effective_confidence: 0.5,
-        status: "ACTIVE",
-        subject_labels: [],
-      }));
-      return { status: 200, body: full };
+      return { status: 200, body: fullCard(card) };
     }
     return undefined;
   };
@@ -219,26 +275,58 @@ for (const card of cards) {
   // A source card's member beliefs carry their own gestures.
   if (card.kind === "subjectless_source") {
     const probe = await mount(queueOf(card));
-    const rows = probe.root.querySelector(".refs").querySelectorAll(".gestures");
+    const rows = memberRows(probe.root);
     for (const [j, btn] of (rows[0]?.children ?? []).entries()) {
       const m = await mount(queueOf(card), engine(card));
-      m.root.querySelector(".refs").querySelectorAll(".gestures")[0].children[j].onclick();
+      memberRows(m.root)[0].children[j].onclick();
       await flush();
       entry.members.push({ label: btn.textContent, sheets: m.trace.sheets, requests: m.trace.requests, view: dump(m.root.querySelector(".card")) });
     }
-    const m = await mount(queueOf(card), engine(card));
-    const showAll = m.root.querySelector(".refs").children.find((c) => c.tagName === "BUTTON");
-    showAll.onclick();
-    await flush();
-    entry.showAll = { requests: m.trace.requests, view: dump(m.root.querySelector(".card")) };
+    if (refButton(probe.root, "show-all")) {
+      const m = await mount(queueOf(card), engine(card));
+      refButton(m.root, "show-all").onclick();
+      await flush();
+      entry.showAll = { requests: m.trace.requests, view: dump(m.root.querySelector(".card")) };
+    }
+    if (refButton(probe.root, "others-fold")) {
+      // the fold opens the others, and Dismiss, offered only
+      // there, names them and leaves the suggested beliefs on the card.
+      const m = await mount(queueOf(card), engine(card));
+      const fold = refButton(m.root, "others-fold");
+      const line = fold.textContent;
+      fold.onclick();
+      await flush();
+      entry.others = { label: line, requests: [...m.trace.requests], view: dump(m.root.querySelector(".card")) };
+      const before = m.trace.requests.length;
+      topButtons(m.root).find((b) => label(b) === "Dismiss").onclick();
+      await flush();
+      entry.others.dismiss = { requests: m.trace.requests.slice(before), view: dump(m.root.querySelector(".card")) };
+    }
+  }
+
+  // A subjectless belief's nearest subjects are buttons under its claim.
+  {
+    const probe = await mount(queueOf(card));
+    const first = probe.root.querySelector(".refs")?.querySelector(".nearby-subjects");
+    if (first) {
+      const m = await mount(queueOf(card), engine(card));
+      const btn = m.root.querySelector(".refs").querySelector(".nearby-subjects").children[0];
+      const name = btn.textContent;
+      btn.onclick();
+      await flush();
+      const el = m.root.querySelector(".card");
+      entry.nearby = { label: name, sheets: m.trace.sheets, requests: m.trace.requests, after: after(m.root), view: el ? dump(el) : null };
+    }
   }
 
   for (const [dir, dx] of [["right", 200], ["left", -200]]) {
     const m = await mount(queueOf(card), engine(card));
     const el = m.root.querySelector(".card");
-    el.dispatch("pointerdown", { clientX: 0 });
-    el.dispatch("pointermove", { clientX: dx, buttons: 1 });
-    el.dispatch("pointerup", {});
+    // A mouse drag from an empty part of the card, as a browser sends it.
+    const mouse = { pointerType: "mouse", pointerId: 1, target: null };
+    el.dispatch("pointerdown", { ...mouse, clientX: 0, button: 0 });
+    el.dispatch("pointermove", { ...mouse, clientX: dx, buttons: 1 });
+    el.dispatch("pointerup", { ...mouse });
     await flush();
     entry.swipe[dir] = { sheets: m.trace.sheets.map((s) => s.title), requests: m.trace.requests, after: after(m.root) };
   }
@@ -271,6 +359,105 @@ for (const [name, q] of [
 ]) {
   const m = await mount(q);
   golden.queue[name] = dump(m.root);
+}
+
+// --- A linked card (`#/curate?card=<key>`) -----------------------------------
+// Asserted here and not recorded: the golden file is the pre-core baseline, and
+// this is the web UI's own route. The feed looks the card up by key, shows it
+// ahead of the batch, keeps it there across a refresh, and tells the shell
+// when it is handled or is not open.
+{
+  const conflict = cards.find((c) => c.kind === "inconsistency");
+  const lookup = { method: "GET", path: `/curation/cards/${encodeURIComponent(conflict.key)}` };
+  let done = 0;
+  const m = await mount(queueOf(plain), engine(conflict), "answer", { onLinkedDone: () => done++ });
+  const head = () => m.root.querySelector(".card")?.querySelector(".kind").childNodes[1].textContent;
+  assert.ok(plain.title && conflict.title && plain.title !== conflict.title);
+  assert.equal(head(), plain.title);
+
+  m.feed.attach(m.root, conflict.key);
+  await flush();
+  assert.deepEqual(m.trace.requests, [lookup]);
+  assert.equal(head(), conflict.title, "the linked card leads the batch");
+  assert.equal(after(m.root).header, "Top 2 of 9 cards open, by leverage");
+
+  m.feed.attach(m.root, conflict.key);
+  await flush();
+  assert.deepEqual(m.trace.requests, [lookup], "a re-attach does not look it up again");
+
+  await m.feed.refresh();
+  await flush();
+  assert.equal(head(), conflict.title, "a refresh keeps the linked card first");
+  assert.equal(done, 0);
+
+  topButtons(m.root).find((b) => label(b) === "Snooze").onclick();
+  await flush();
+  assert.equal(done, 1, "handling the card tells the shell to drop it from the address");
+  assert.equal(head(), plain.title);
+
+  // No open card with that key: the feed says so and keeps its batch.
+  let gone = 0;
+  const n = await mount(
+    queueOf(plain),
+    () => ({ status: 404, body: { detail: "No open card with key 'x'." } }),
+    "answer",
+    { onLinkedDone: () => gone++ },
+  );
+  n.feed.attach(n.root, conflict.key);
+  await flush();
+  assert.deepEqual(after(n.root).banners, [
+    ["banner info", "That conflict has no open card. It has been settled or closed."],
+  ]);
+  assert.equal(n.root.querySelector(".card").querySelector(".kind").childNodes[1].textContent, plain.title);
+  assert.equal(gone, 1);
+
+  const titleOf = (root) => root.querySelector(".card")?.querySelector(".kind").childNodes[1].textContent;
+
+  // The lookup itself fails: the feed says why and keeps the key in the
+  // address, so a reload asks again.
+  let dropped = 0;
+  const f = await mount(queueOf(plain), () => ({ status: 500, body: {} }), "answer", {
+    onLinkedDone: () => dropped++,
+  });
+  f.feed.attach(f.root, conflict.key);
+  await flush();
+  assert.deepEqual(after(f.root).banners, [["banner error", "Engine returned HTTP 500."]]);
+  assert.equal(dropped, 0);
+
+  // A slow queue: the linked card is drawn, and can be handled, while the
+  // queue behind it is still building.
+  let release;
+  const gate = new Promise((r) => (release = r));
+  let handled = 0;
+  const s = await mount(
+    async () => {
+      await gate;
+      return { status: 200, body: queueOf(plain) };
+    },
+    engine(conflict),
+    "answer",
+    { onLinkedDone: () => handled++ },
+    false,
+  );
+  s.feed.attach(s.root, conflict.key);
+  await flush();
+  assert.equal(titleOf(s.root), conflict.title, "the linked card is drawn while the queue builds");
+  assert.ok(s.root.querySelector(".empty"), "the building notice is still shown");
+  assert.equal(s.root.querySelector(".session-count"), null);
+  topButtons(s.root).find((b) => label(b) === "Snooze").onclick();
+  await flush();
+  assert.equal(handled, 1);
+  assert.equal(titleOf(s.root), undefined, "handled while building: only the notice is left");
+  release();
+  await flush();
+  assert.equal(titleOf(s.root), plain.title);
+
+  // A failed queue does not hide the card the link asked for.
+  const q = await mount(() => ({ status: 500, body: {} }), engine(conflict), "answer", {}, false);
+  q.feed.attach(q.root, conflict.key);
+  await flush();
+  assert.equal(titleOf(q.root), conflict.title, "the linked card is drawn beside the queue's error");
+  assert.deepEqual(after(q.root).banners, [["banner error", "Engine returned HTTP 500."]]);
 }
 
 // --- Write or check ----------------------------------------------------------

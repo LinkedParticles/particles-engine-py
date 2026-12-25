@@ -48,6 +48,7 @@ from particles.core.status import Status
 from particles.ingest.pipeline import UPDATE_SLOT_REQUEST
 from particles.store.particle_store import insert_particle
 from particles.store.probe_verdict_store import (
+    all_verdicts,
     count_verdicts,
     lookup_answer,
     lookup_stamped_verdicts,
@@ -220,6 +221,22 @@ class TestStore:
         # Another prompt version, or another kind, has no answer for the pair.
         assert await lookup_verdicts(db_session, ProbeKind.CONTRADICTION, "v2", [key]) == {}
         assert await lookup_verdicts(db_session, ProbeKind.SECOND_READING, "v1", [key]) == {}
+
+    async def test_every_verdict_under_a_prompt_reads_the_newest_per_key(
+        self, db_session: AsyncSession
+    ) -> None:
+        kind = ProbeKind.CONTRADICTION
+        one = verdict_key(kind, "A.", "B.")
+        two = verdict_key(kind, "C.", "D.")
+        await record_verdict(db_session, kind, "v1", one, False, model="m")
+        await record_verdict(db_session, kind, "v1", one, True, model="m")
+        await record_verdict(db_session, kind, "v1", two, False, model="m")
+        await record_verdict(db_session, kind, "v2", two, True, model="m")
+        found = await all_verdicts(db_session, kind, "v1")
+        assert found == {one: True, two: False}
+        # The same answer the keyed read gives.
+        assert found == await lookup_verdicts(db_session, kind, "v1", [one, two])
+        assert await all_verdicts(db_session, ProbeKind.SECOND_READING, "v1") == {}
 
     async def test_the_same_answer_twice_adds_nothing_and_a_new_one_appends(
         self, db_session: AsyncSession
@@ -694,7 +711,7 @@ async def test_a_rung_records_one_row_per_input_it_decided(db_session: AsyncSess
 
 
 @pytest.mark.asyncio
-async def test_a_shadow_rungs_precision_is_read_against_the_probes_answers(
+async def test_a_shadow_rungs_agreement_is_read_against_the_probes_answers(
     db_session: AsyncSession,
 ) -> None:
     from particles.core.rung_ladder import RungStamp
@@ -717,8 +734,13 @@ async def test_a_shadow_rungs_precision_is_read_against_the_probes_answers(
     await record_verdicts(db_session, ProbeKind.SECOND_READING, "r", {keys[2]: False}, model="m")
     standings = {s.verdict: s for s in await shadow_standings(db_session)}
     yes = standings["yes"]
-    assert (yes.rung, yes.recorded, yes.labelled, yes.correct) == ("polarity@1", 3, 3, 2)
-    assert standings["no"].labelled == 0 and standings["no"].precision is None
+    assert (yes.rung, yes.recorded, yes.probe_labelled, yes.probe_agreed) == (
+        "polarity@1",
+        3,
+        3,
+        2,
+    )
+    assert standings["no"].probe_labelled == 0 and standings["no"].agreement is None
 
 
 def test_a_rung_kind_fits_the_ledgers_32_characters() -> None:
@@ -728,3 +750,148 @@ def test_a_rung_kind_fits_the_ledgers_32_characters() -> None:
     assert rung_kind(longest) == f"{RUNG_KIND_PREFIX}{longest}"
     with pytest.raises(ValueError, match="too long"):
         rung_kind(longest + "r")
+
+
+@pytest.mark.asyncio
+async def test_a_second_readings_reason_rides_its_row(db_session: AsyncSession) -> None:
+    """lint quotes the recorded reason of a pair a reading rejected."""
+    from particles.store.probe_verdict_store import lookup_readings, record_verdicts
+
+    key = verdict_key(ProbeKind.SECOND_READING, "The job runs at 2.", "The job runs at 4.")
+    other = verdict_key(ProbeKind.SECOND_READING, "Port 80.", "Port 81.")
+    written = await record_verdicts(
+        db_session,
+        ProbeKind.SECOND_READING,
+        "h1",
+        {key: False, other: True},
+        model="anthropic/verify",
+        answers={key: "two runs on two nights"},
+    )
+    assert written == 2
+    found = await lookup_readings(db_session, ProbeKind.SECOND_READING, "h1", [key, other])
+    assert found[key].verdict is False
+    assert found[key].answer == "two runs on two nights"
+    assert found[key].model == "anthropic/verify"
+    assert found[key].recorded_at.tzinfo is not None
+    assert found[other].answer is None
+    assert await lookup_readings(db_session, ProbeKind.SECOND_READING, "h2", [key]) == {}
+
+
+# ---------------------------------------------------------------------------
+# The owner's labels
+# ---------------------------------------------------------------------------
+
+
+def test_an_owner_kind_carries_the_question_and_fits_the_ledger() -> None:
+    from particles.core.probe_verdict import owner_kind
+    from particles.core.rung_ladder import QuestionKind
+
+    assert owner_kind(QuestionKind.DUPLICATE) == "owner:duplicate"
+    # The per-claim episode question is labelled too.
+    assert owner_kind(QuestionKind.EPISODE) == "owner:episode"
+    assert all(len(owner_kind(q)) <= 32 for q in QuestionKind)
+
+
+def test_an_owner_label_is_folded_onto_the_questions_vocabulary() -> None:
+    from particles.core.probe_verdict import owner_verdict
+    from particles.core.rung_ladder import QuestionKind
+
+    assert owner_verdict(QuestionKind.DUPLICATE, " Y ") == "same"
+    assert owner_verdict(QuestionKind.DUPLICATE, "update") == "different"
+    assert owner_verdict(QuestionKind.CONTRADICTION, "no") == "no"
+    assert owner_verdict(QuestionKind.UPDATE, "changes") == "changes"
+    with pytest.raises(ValueError, match="not a update label"):
+        owner_verdict(QuestionKind.UPDATE, "yes")
+
+
+def test_an_owner_key_is_the_questions_own_key() -> None:
+    from particles.core.probe_verdict import owner_key
+    from particles.core.rung_ladder import QuestionKind
+
+    assert owner_key(QuestionKind.CONTRADICTION, "b", "a") == verdict_key(
+        ProbeKind.CONTRADICTION, "b", "a"
+    )
+    assert owner_key(QuestionKind.UPDATE, "b", "a") == verdict_key(ProbeKind.UPDATE_SLOT, "b", "a")
+    assert owner_key(QuestionKind.UPDATE, "b", "a") != owner_key(QuestionKind.UPDATE, "a", "b")
+
+
+def test_a_label_set_round_trips_and_refuses_what_it_cannot_carry() -> None:
+    from particles.core.probe_verdict import LabelSet
+
+    label_set = LabelSet("reread.high", "same", "write@1")
+    assert label_set.tag == "reread.high/same/write@1"
+    assert LabelSet.parse(label_set.tag) == label_set
+    assert label_set.bar_value.name == "write@1"
+    with pytest.raises(ValueError, match="unknown bar"):
+        LabelSet("x", "same", "write@9")
+    with pytest.raises(ValueError, match="label-set part"):
+        LabelSet("x", "a/b", "write@1")
+    with pytest.raises(ValueError, match="too long"):
+        LabelSet("x" * 120, "same", "write@1")
+    with pytest.raises(ValueError, match="not a label-set tag"):
+        LabelSet.parse("just-a-hash")
+
+
+@pytest.mark.asyncio
+async def test_owner_labels_are_counted_once_each_at_their_newest(
+    db_session: AsyncSession,
+) -> None:
+    from particles.core.probe_verdict import LabelSet, owner_key
+    from particles.core.rung_ladder import QuestionKind
+    from particles.store.probe_verdict_store import owner_standings, record_owner_labels
+
+    q = QuestionKind.DUPLICATE
+    label_set = LabelSet("reread.high", "same", "write@1")
+    keys = [owner_key(q, f"a{i}", f"b{i}") for i in range(3)]
+    labels = {keys[0]: "same", keys[1]: "same", keys[2]: "different"}
+    assert await record_owner_labels(db_session, q, label_set, labels) == 3
+    # Recording the sheet again adds nothing; a changed label adds one row.
+    assert await record_owner_labels(db_session, q, label_set, labels) == 0
+    assert await record_owner_labels(db_session, q, label_set, {keys[2]: "same"}) == 1
+    other = LabelSet("identifier_cross@1", "different", "withhold@1")
+    await record_owner_labels(db_session, q, other, {keys[0]: "different"})
+
+    standings = {s.label_set.tag: s for s in await owner_standings(db_session)}
+    high = standings["reread.high/same/write@1"]
+    assert (high.question, high.labelled, high.correct) == ("duplicate", 3, 3)
+    crossed = standings["identifier_cross@1/different/withhold@1"]
+    assert (crossed.labelled, crossed.correct) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_an_owner_row_is_never_read_as_a_probes_answer(db_session: AsyncSession) -> None:
+    from particles.core.probe_verdict import LabelSet, owner_key
+    from particles.core.rung_ladder import QuestionKind
+    from particles.store.probe_verdict_store import (
+        ProbeVerdictRow,
+        lookup_verdicts,
+        owner_standings,
+        record_owner_labels,
+        verdicts_for_pair,
+    )
+
+    q = QuestionKind.DUPLICATE
+    key = owner_key(q, "x", "y")
+    await record_owner_labels(db_session, q, LabelSet("s", "same", "write@1"), {key: "same"})
+    for kind in ProbeKind:
+        assert await lookup_verdicts(db_session, kind, "s/same/write@1", [key]) == {}
+    trail = await verdicts_for_pair(db_session, *key)
+    assert [(r.probe_kind, r.rung, r.rung_verdict) for r in trail] == [
+        ("owner:duplicate", "operator@1", "same")
+    ]
+    # A row whose version is no label-set tag is skipped, never read on a bar.
+    db_session.add(
+        ProbeVerdictRow(
+            probe_kind="owner:duplicate",
+            prompt_hash="not-a-tag",
+            hash_a="h1",
+            hash_b="h2",
+            verdict=True,
+            model="operator@1",
+            recorded_at=datetime.now(UTC),
+            rung="operator@1",
+            rung_verdict="same",
+        )
+    )
+    await db_session.flush()
+    assert [s.label_set.tag for s in await owner_standings(db_session)] == ["s/same/write@1"]

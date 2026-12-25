@@ -42,12 +42,14 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
+import numpy as np
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,6 +59,7 @@ from particles.core.contradiction_disclosure import (
     READING_STANDING,
     ConfirmedPair,
 )
+from particles.core.duplicate_key import content_hash
 from particles.core.equivalence import co_evidential_components
 from particles.core.ladders import ClaimPair, NormalizedForms, contradiction_ladder
 from particles.core.observer_scope import (
@@ -69,7 +72,6 @@ from particles.core.probe_verdict import (
     ProbeKind,
     VerdictKey,
     prompt_hash,
-    remembered_clear,
     verdict_key,
 )
 from particles.core.rung_ladder import (
@@ -111,10 +113,12 @@ from particles.ingest.second_reading import (
     _verify_request,
     claim_context,
     one_line,
+    read_pairs,
     reading_for,
     second_reading_prompt_hash,
     source_kind,
 )
+from particles.llm import purpose_allowed, would_batch
 from particles.llm.breaker import PROBE_MAX_TOKENS
 from particles.llm.usage import SamplingObservation, observe_sampling
 from particles.operations._llm import (
@@ -125,9 +129,17 @@ from particles.operations._llm import (
 )
 from particles.operations.candidate_pairs import (
     CandidatePair,
-    enumerate_candidate_pairs,
+    PairTable,
+    enumerate_pair_table,
 )
-from particles.operations.probe_ledger import recall, remember, remember_rungs
+from particles.operations.probe_ledger import (
+    RecordedReading,
+    model_label,
+    recall_all,
+    recall_readings,
+    remember,
+    remember_rungs,
+)
 from particles.store.candidate_cache import load_active_candidates
 from particles.store.observer_scope_join import lens_may_engage, load_scopes
 from particles.store.particle_store import (
@@ -333,10 +345,22 @@ class ContradictionProbeControl:
     latency_tolerant: bool = False
     #: Read each pair the probe flagged a second time before it becomes a
     #: finding: on ``llm.verification``, with each claim's source
-    #: passage, note name and note date. Only confirmed pairs are reported.
-    #: Set by the memory audit; ``particles lint`` and the nightly cycle leave
-    #: it off and report every flag.
+    #: passage, note name and note date. Only confirmed pairs are reported as
+    #: ``CONTRADICTION``. Set by the memory audit, the nightly census, card
+    #: collection and ``particles lint`` while
+    #: ``audit.verify_contradictions`` is on.
     verify: bool = False
+    #: Under ``verify``, report each flag the second reading did not confirm as
+    #: a ``CONTRADICTION_UNCONFIRMED`` finding at ``WARNING`` instead of dropping
+    #: it, and each pair an earlier second reading rejected from the ledger,
+    #: without a call (§2). Set by ``particles lint`` alone: the
+    #: audit, the census and card collection count confirmed pairs only.
+    report_unconfirmed: bool = False
+    #: Called once before the second readings are sent with ``(planned, usd)``:
+    #: how many will be read and their list-price estimate (``None`` when the
+    #: model is unpriced), so an interactive caller can say what they cost
+    #: before it pays.
+    on_verify_plan: Callable[[int, float | None], None] | None = None
     #: Second readings at most, spent in probe order. ``None`` = every flag.
     #: A flag past the cap, or one whose second reading failed, is counted in
     #: ``unverified`` and is not reported.
@@ -349,6 +373,14 @@ class ContradictionProbeControl:
     #: already discloses. ``None`` = none. ``particles lint``
     #: passes nothing and stays exhaustive.
     exclude_pairs: frozenset[frozenset[str]] | None = None
+    #: Claims a session reached inside ``curation.reach.window_days``, shown,
+    #: served or used. ``None`` = not read: no reached tier, and
+    #: the order is the one before. Under a scope, a pair of two
+    #: reached claims is a candidate even when neither is in the scope (§2).
+    reached_particle_ids: frozenset[str] | None = None
+    #: Under ``max_probes``, the share of the cap spent on pairs with a
+    #: reached side, after the cross-scope reservation.
+    reached_share: float = 0.0
 
     #: Out: pairs that survived every gate (similarity, scope, co-evidential,
     #: stance) — the pairs an unbounded probe would have checked.
@@ -363,17 +395,46 @@ class ContradictionProbeControl:
     #: are unchanged since they were cleared. Not counted in
     #: ``candidate_pairs``, so they never consume ``max_probes``.
     previously_cleared: int = 0
+    #: Out: of ``candidate_pairs``, the pairs with a reached side, tier R,
+    #: counted after the ledger.
+    reached_pairs: int = 0
+    #: Out: of ``probes_run``, the pairs with a reached side.
+    reached_probed: int = 0
     #: Out: pairs actually sent to the LLM probe.
     probes_run: int = 0
-    #: Out: pairs the probe answered YES for.
+    #: Out: pairs the probe answered YES for, with the pairs a
+    #: deterministic rung flagged without a probe.
     flagged: int = 0
+    #: Out: of ``flagged``, the pairs a deterministic rung flagged unprobed.
+    rung_flagged: int = 0
     #: Out, under ``verify``: second readings actually sent (for call accounting).
     verifications_run: int = 0
     #: Out, under ``verify``: flagged pairs the second reading confirmed.
     confirmed: int = 0
     #: Out, under ``verify``: flagged pairs never read a second time (past
-    #: ``max_verifications``, or the call failed). Not reported.
+    #: ``max_verifications``, or the call failed). Reported only under
+    #: ``report_unconfirmed``.
     unverified: int = 0
+    #: Out, under ``verify``: flagged pairs a second reading in this run rejected.
+    rejected: int = 0
+    #: Out, under ``verify``: those pairs as ``(a, b)`` particles, in probe
+    #: order: tonight's census changes, put to the update question.
+    rejected_pairs: list[tuple[Particle, Particle]] = field(default_factory=list)
+    #: Out, under ``report_unconfirmed``: pairs a recorded second reading had
+    #: rejected, reported from the ledger without a probe or a call. Counted
+    #: apart from ``previously_cleared``, which they are not part of.
+    rejected_earlier: int = 0
+    #: Out, under ``verify``: the commonest reason flags went unread, when any
+    #: did: ``"egress"`` (the verification endpoint is refused),
+    #: ``"llm_unavailable"`` (a failed call or the breaker), ``"cap"`` (past
+    #: ``max_verifications``).
+    unread_reason: str | None = None
+    #: Out, under ``verify``: unread flags by cause, the keys of ``unread_reason``.
+    unread_reasons: dict[str, int] = field(default_factory=dict)
+    #: Out, under ``verify``: second readings planned, and their list-price
+    #: estimate in US$ (``None`` when the model is unpriced).
+    planned_readings: int = 0
+    readings_estimate_usd: float | None = None
     #: Out: reported pairs whose two claims came from one note, so
     #: a caller can say how many of its findings cross notes.
     same_source_findings: int = 0
@@ -514,51 +575,114 @@ def _pair_key(c: CandidatePair) -> VerdictKey:
     return verdict_key(ProbeKind.CONTRADICTION, c.a.content, c.b.content)
 
 
+@dataclass(frozen=True)
+class _PairKeys:
+    """Each table row's ledger key as one integer, so millions compare as an array.
+
+    A ledger key is the two claims' content hashes, in hash order
+    (:func:`~particles.core.probe_verdict.verdict_key`). Here each hash is its
+    rank among the candidates' hashes and a row's key is the two ranks packed
+    into one number: equal exactly when the ledger keys are equal.
+    """
+
+    rows: np.ndarray[Any, np.dtype[np.uint64]]
+    rank: dict[str, int]
+
+    @classmethod
+    def of(cls, table: PairTable) -> _PairKeys:
+        hashes = [content_hash(p.content) for p, _ in table.candidates]
+        rank = {h: k for k, h in enumerate(sorted(set(hashes)))}
+        ranks = np.asarray([rank[h] for h in hashes], dtype=np.uint64)
+        a, b = ranks[table.i], ranks[table.j]
+        return cls(np.minimum(a, b) * np.uint64(len(rank) + 1) + np.maximum(a, b), rank)
+
+    def encode(self, keys: Iterable[VerdictKey]) -> np.ndarray[Any, np.dtype[np.uint64]]:
+        """The integer keys of ``keys``; one naming a text no candidate holds is left out."""
+        base = len(self.rank) + 1
+        out: list[int] = []
+        for hash_a, hash_b in keys:
+            a, b = self.rank.get(hash_a), self.rank.get(hash_b)
+            if a is not None and b is not None:
+                out.append(min(a, b) * base + max(a, b))
+        return np.asarray(out, dtype=np.uint64)
+
+
+@dataclass(frozen=True)
+class _Cleared:
+    """The ledger's split of the candidate pairs."""
+
+    table: PairTable
+    #: The kept rows' keys, as :attr:`_PairKeys.rows`.
+    keys: np.ndarray[Any, np.dtype[np.uint64]]
+    #: Pairs dropped because the ledger already cleared them.
+    cleared: int
+    #: Under ``report_unconfirmed``: the pairs a recorded second reading
+    #: rejected, one per two texts, with that reading. Kept off ``cleared``.
+    rejected: list[tuple[CandidatePair, RecordedReading]]
+
+
 async def _drop_cleared(
     session: AsyncSession,
-    pairs: list[CandidatePair],
-    keys: list[VerdictKey],
+    table: PairTable,
+    keys: _PairKeys,
     *,
     verify: bool,
-) -> tuple[list[CandidatePair], list[VerdictKey], int]:
+    report_unconfirmed: bool = False,
+) -> _Cleared:
     """Split off the pairs the ledger already cleared; order is kept.
 
     A pair is cleared by a recorded NO from the probe under its current prompt.
     Under ``verify`` a recorded NO from the second reading clears it too: a
     flag is reported only once a second reading confirms it, so that NO
-    settles the pair whatever the first probe says now.
+    settles the pair whatever the first probe says now. Under
+    ``report_unconfirmed`` such a pair is not dropped but returned apart, with
+    the reading, for lint to report without a call; a pair the
+    probe cleared is dropped either way.
+
+    The ledger is read once, whole, and matched against the rows' keys: the
+    candidate pairs can outnumber its answers a thousand to one.
     """
-    if not pairs:
-        return pairs, keys, 0
-    probed = await recall(session, ProbeKind.CONTRADICTION, probe_prompt_hash(), keys)
-    read: dict[VerdictKey, bool] = {}
+    if not len(table):
+        return _Cleared(table, keys.rows, 0, [])
+    probed = await recall_all(session, ProbeKind.CONTRADICTION, probe_prompt_hash())
+    probe_no = np.isin(keys.rows, keys.encode(k for k, said in probed.items() if said is False))
+    reading_no = np.zeros(len(table), dtype=np.bool_)
     if verify:
-        read = await recall(session, ProbeKind.SECOND_READING, second_reading_prompt_hash(), keys)
-    kept = [
-        (c, key)
-        for c, key in zip(pairs, keys, strict=True)
-        if not remembered_clear(probed.get(key), read.get(key))
-    ]
-    return [c for c, _ in kept], [k for _, k in kept], len(pairs) - len(kept)
+        read = await recall_all(session, ProbeKind.SECOND_READING, second_reading_prompt_hash())
+        reading_no = np.isin(keys.rows, keys.encode(k for k, said in read.items() if said is False))
+    # Settled by the second reading alone: shown, not dropped. One finding per
+    # two texts, as the probe asks once per two texts.
+    shown = reading_no & ~probe_no if report_unconfirmed else np.zeros(len(table), dtype=np.bool_)
+    rejected: list[tuple[CandidatePair, RecordedReading]] = []
+    if shown.any():
+        rows = np.flatnonzero(shown)
+        _, first = np.unique(keys.rows[rows], return_index=True)
+        pairs = [table[int(k)] for k in rows[np.sort(first)]]
+        readings = await recall_readings(
+            session,
+            ProbeKind.SECOND_READING,
+            second_reading_prompt_hash(),
+            [_pair_key(c) for c in pairs],
+        )
+        rejected = [(c, readings[_pair_key(c)]) for c in pairs]
+    # ``core.probe_verdict.remembered_clear``, over the rows: a recorded NO from
+    # either stage clears the pair.
+    kept = ~(probe_no | reading_no)
+    cleared = len(table) - int(np.count_nonzero(kept)) - int(np.count_nonzero(shown))
+    return _Cleared(table.take(kept), keys.rows[kept], cleared, rejected)
 
 
 def _distinct(
-    pairs: list[CandidatePair], keys: list[VerdictKey]
-) -> tuple[list[CandidatePair], int]:
+    table: PairTable, keys: np.ndarray[Any, np.dtype[np.uint64]]
+) -> tuple[PairTable, int]:
     """The first pair in probe order for each two texts, and how many repeats were dropped.
 
     Two pairs that ask about the same two sentences (one sentence held by two
     particles) are one question, and the ledger keys its answer on the texts
     already; probing both would spend the cap twice on it.
     """
-    seen: set[VerdictKey] = set()
-    kept: list[CandidatePair] = []
-    for c, key in zip(pairs, keys, strict=True):
-        if key in seen:
-            continue
-        seen.add(key)
-        kept.append(c)
-    return kept, len(pairs) - len(kept)
+    _, first = np.unique(keys, return_index=True)
+    return table.take(np.sort(first)), len(table) - len(first)
 
 
 def _asserted_at(p: Particle) -> datetime:
@@ -578,14 +702,117 @@ _ORDER_CHUNK = 2000
 _ORDER_SCAN_FACTOR = 50
 
 
+def is_reached_pair(c: CandidatePair, reached: AbstractSet[str]) -> bool:
+    """True when either side of ``c`` is a reached claim: tier R."""
+    return c.a.id in reached or c.b.id in reached
+
+
+@dataclass(frozen=True)
+class ProbePlan:
+    """The pairs a capped census probes, in probe order."""
+
+    #: The planned pairs.
+    pairs: list[CandidatePair]
+    #: For each planned pair, whether it is cross-scope.
+    cross: list[bool]
+
+
+def plan_probes(
+    pairs: Sequence[CandidatePair],
+    *,
+    reached: AbstractSet[str],
+    cap: int,
+    reached_share: float,
+    cross_share: float,
+    cross: Mapping[int, bool] | None = None,
+) -> ProbePlan:
+    """Plan a capped census over ``pairs``, given in the census's own order (pure).
+
+    ``cross`` maps a pair's index to whether the observer precondition
+    declines it, for the pairs classified; ``None`` is a
+    store whose observer lens cannot engage, which reserves nothing. In order:
+
+    1. ``round(cap x cross_share)`` cross-scope pairs, tier R first, each part
+       in its own order (the reservation keeps its full size).
+    2. Up to ``round(cap x reached_share)`` pairs with a reached side, highest
+       similarity first (§3.3).
+    3. The rest of the cap in the census's order: in-scope pairs, then the
+       cross-scope pairs left (§3.4).
+
+    A share one step cannot fill goes to the next. Under ``cross``, a pair
+    that was not classified is planned only by step 2, as an unscanned pair
+    was never planned before. The plan's order is step 2, then the in-scope
+    pairs of step 3, then the cross-scope pairs, so the second readings,
+    spent in probe order, read a reached pair's flag first. With an empty
+    ``reached`` set or a zero share the plan is the order before.
+    """
+    n = len(pairs)
+    similarity, in_r = _plan_columns(pairs, reached)
+    tier_r = _reached_first(similarity, in_r)
+    # -1 not classified, 0 in scope, 1 cross-scope.
+    state = np.full(n, -1, dtype=np.int8)
+    if cross:
+        state[np.fromiter(cross.keys(), dtype=np.intp, count=len(cross))] = np.fromiter(
+            cross.values(), dtype=np.int8, count=len(cross)
+        )
+    picked = np.zeros(n, dtype=np.bool_)
+
+    reserved = np.empty(0, dtype=np.intp)
+    if cross is not None:
+        scan = np.concatenate((tier_r, np.flatnonzero(~in_r)))
+        reserved = scan[state[scan] == 1][: round(cap * cross_share)]
+        picked[reserved] = True
+    room = cap - len(reserved)
+
+    from_r = tier_r[~picked[tier_r]][: min(round(cap * reached_share), room)]
+    picked[from_r] = True
+    room -= len(from_r)
+
+    if cross is None:
+        inside = np.flatnonzero(~picked)[:room]
+        spill = np.empty(0, dtype=np.intp)
+    else:
+        inside = np.flatnonzero(~picked & (state == 0))[:room]
+        spill = np.flatnonzero(~picked & (state == 1))[: room - len(inside)]
+    order = np.concatenate((from_r, inside, reserved, spill)).tolist()
+    return ProbePlan([pairs[i] for i in order], [bool(state[i] == 1) for i in order])
+
+
+def _plan_columns(
+    pairs: Sequence[CandidatePair], reached: AbstractSet[str]
+) -> tuple[np.ndarray[Any, np.dtype[np.float64]], np.ndarray[Any, np.dtype[np.bool_]]]:
+    """Each pair's similarity and whether it has a reached side, as arrays.
+
+    A :class:`PairTable` answers from its columns, with no pair built.
+    """
+    if isinstance(pairs, PairTable):
+        return pairs.similarity, pairs.side_in(reached)
+    n = len(pairs)
+    return (
+        np.fromiter((c.similarity for c in pairs), dtype=np.float64, count=n),
+        np.fromiter((is_reached_pair(c, reached) for c in pairs), dtype=np.bool_, count=n),
+    )
+
+
+def _reached_first(
+    similarity: np.ndarray[Any, np.dtype[np.float64]], in_r: np.ndarray[Any, np.dtype[np.bool_]]
+) -> np.ndarray[Any, np.dtype[np.intp]]:
+    """Tier R's row numbers, highest similarity first, the census's order within a tie."""
+    rows = np.flatnonzero(in_r)
+    return rows[np.argsort(-similarity[rows], kind="stable")]
+
+
 async def _observer_ordered(
     session: AsyncSession,
-    pairs: list[CandidatePair],
+    pairs: Sequence[CandidatePair],
     cap: int,
     share: float,
     out: CensusLadder,
+    *,
+    reached: AbstractSet[str] = frozenset(),
+    reached_share: float = 0.0,
 ) -> tuple[list[CandidatePair], list[bool]]:
-    """The capped probe list, pairs some single reader sees first.
+    """The capped probe list.
 
     The ruling, order, do not drop: the observer precondition
     is read with the newer claim as the candidate, as the write
@@ -593,14 +820,15 @@ async def _observer_ordered(
     it declines joins two projects' claims and is cross-scope. ``share`` of the
     cap is reserved for cross-scope pairs, so a contradiction between two
     projects is still discovered and, on the write path, recorded as
-    ``OBSERVER_DIVERGENCE``. A share one side cannot fill goes to the other.
-    Probe order is in-scope first, then cross-scope, each in the census's own
-    order. Scope is read only, never written, and only as far down the list
-    as filling the cap needs, bounded at ``_ORDER_SCAN_FACTOR`` pairs per probe
-    of the cap: when one kind is too rare to fill its share within the bound,
-    the scan stops there and the other kind takes the rest. On a store that
-    was never rescoped the gate is open and the list is returned capped in its
-    own order.
+    ``OBSERVER_DIVERGENCE``. ``reached_share`` of it goes to pairs with a
+    reached side; :func:`plan_probes` makes the plan. Scope is read only,
+    never written, and only as far down the list as filling the cap needs,
+    bounded at ``_ORDER_SCAN_FACTOR`` pairs per probe of the cap: when one
+    kind is too rare to fill its share within the bound, the scan stops there
+    and the other kind takes the rest. Two scans share one read of each
+    claim's scope: one in the reservation's order (tier R first) looking for
+    cross-scope pairs, one in the census's own order for the rest. On a store
+    that was never rescoped the gate is open and nothing is reserved.
 
     A particle the scope join returns no row for is read as unattributed, the
     fail-closed direction (``core/observer_scope.UNATTRIBUTED_SCOPE``: a
@@ -610,32 +838,67 @@ async def _observer_ordered(
     Returns the planned pairs and, for each, whether it is cross-scope.
     """
     if not await lens_may_engage(session):
-        return pairs[:cap], [False] * min(cap, len(pairs))
+        plan = plan_probes(
+            pairs, reached=reached, cap=cap, reached_share=reached_share, cross_share=share
+        )
+        return plan.pairs, plan.cross
     reserved = round(cap * share)
     out.observer_ordered = True
     out.cross_scope_reserved = reserved
     scopes: dict[str, BeliefScope] = {}
-    inside: list[CandidatePair] = []
-    cross: list[CandidatePair] = []
+    cross: dict[int, bool] = {}
+    similarity, reached_side = _plan_columns(pairs, reached)
+    in_r = reached_side if reached_share > 0 else None
+    # Running counts, so the stop test is constant time: cross-scope pairs,
+    # and in-scope pairs outside tier R (what step 3 of the plan draws on).
+    found = {"cross": 0, "inside_rest": 0}
     scan_limit = min(len(pairs), cap * _ORDER_SCAN_FACTOR)
-    for start in range(0, scan_limit, _ORDER_CHUNK):
-        if len(inside) >= cap - reserved and len(cross) >= reserved:
-            break
-        chunk = pairs[start : min(start + _ORDER_CHUNK, scan_limit)]
-        missing = list({p.id: p for c in chunk for p in (c.a, c.b) if p.id not in scopes}.values())
-        if missing:
-            loaded = await load_scopes(session, missing)
-            for p in missing:
-                scopes[p.id] = loaded.get(p.id, UNATTRIBUTED_SCOPE)
-        for c in chunk:
-            newer, older = (c.a, c.b) if _asserted_at(c.a) >= _asserted_at(c.b) else (c.b, c.a)
-            verdict = pair_precondition(scopes[newer.id], scopes[older.id])
-            (cross if verdict is PairPrecondition.DECLINE else inside).append(c)
-    cross_take = min(len(cross), reserved)
-    inside_take = min(len(inside), cap - cross_take)
-    cross_take = min(len(cross), cap - inside_take)
-    planned = inside[:inside_take] + cross[:cross_take]
-    return planned, [False] * inside_take + [True] * cross_take
+
+    async def classify(
+        order: np.ndarray[Any, np.dtype[np.intp]], enough: Callable[[], bool]
+    ) -> None:
+        for start in range(0, scan_limit, _ORDER_CHUNK):
+            if enough():
+                return
+            chunk = order[start : min(start + _ORDER_CHUNK, scan_limit)].tolist()
+            todo = [i for i in chunk if i not in cross]
+            missing = list(
+                {
+                    p.id: p for i in todo for p in (pairs[i].a, pairs[i].b) if p.id not in scopes
+                }.values()
+            )
+            if missing:
+                loaded = await load_scopes(session, missing)
+                for p in missing:
+                    scopes[p.id] = loaded.get(p.id, UNATTRIBUTED_SCOPE)
+            for i in todo:
+                c = pairs[i]
+                newer, older = (c.a, c.b) if _asserted_at(c.a) >= _asserted_at(c.b) else (c.b, c.a)
+                verdict = pair_precondition(scopes[newer.id], scopes[older.id])
+                cross[i] = verdict is PairPrecondition.DECLINE
+                if cross[i]:
+                    found["cross"] += 1
+                elif in_r is None or not in_r[i]:
+                    found["inside_rest"] += 1
+
+    own = np.arange(len(pairs), dtype=np.intp)
+    if in_r is not None and in_r.any():
+        await classify(
+            np.concatenate((_reached_first(similarity, in_r), np.flatnonzero(~in_r))),
+            lambda: found["cross"] >= reserved,
+        )
+    await classify(
+        own, lambda: found["inside_rest"] >= cap - reserved and found["cross"] >= reserved
+    )
+    plan = plan_probes(
+        pairs,
+        reached=reached,
+        cap=cap,
+        reached_share=reached_share,
+        cross_share=share,
+        cross=cross,
+    )
+    return plan.pairs, plan.cross
 
 
 async def _record_answers(
@@ -747,7 +1010,9 @@ async def _check_contradictions(
     # first within each tier. Under a cap the LLM budget goes to the harvest's
     # own pairs before coincidental cross-pairs; with no scope every tier is 0
     # and this is the pure similarity order.
-    pairs = enumerate_candidate_pairs(
+    # The pairs stay a table of rows: on a large store they run to
+    # millions under a cap of thousands, and only the planned ones are built.
+    table = enumerate_pair_table(
         candidates,
         threshold=threshold,
         linked=linked,
@@ -758,6 +1023,7 @@ async def _check_contradictions(
         # series, so under a cap they wait behind cross-note pairs.
         cross_source_first=True,
         decline=pair_rungs,
+        reached=control.reached_particle_ids or frozenset(),
     )
     pair_rungs.tally(control.ladder)
     await remember_rungs(session, pair_rungs.rows, shadow=pair_rungs.shadow)
@@ -767,38 +1033,66 @@ async def _check_contradictions(
     # an older probe NO on the same two texts, or an earlier pair that shares
     # them, is the probe's business and never pre-empts a rung's YES. They
     # cost no probe, so the cap never sees them either.
-    rung_flagged = [c for c in pairs if (c.a.id, c.b.id) in pair_rungs.flagged_by]
-    pairs = [c for c in pairs if (c.a.id, c.b.id) not in pair_rungs.flagged_by]
+    rung_flagged: list[CandidatePair] = []
+    if pair_rungs.flagged_by:
+        ids = [p.id for p, _ in table.candidates]
+        by_rung = np.fromiter(
+            (
+                (ids[i], ids[j]) in pair_rungs.flagged_by
+                for i, j in zip(table.i.tolist(), table.j.tolist(), strict=True)
+            ),
+            dtype=np.bool_,
+            count=len(table),
+        )
+        rung_flagged = [table[int(k)] for k in np.flatnonzero(by_rung)]
+        table = table.take(~by_rung)
     # A pair the ledger already cleared under the current prompt is not asked
     # again. It is dropped before the cap is applied, so a cleared
     # pair never takes a probe from one that has not been asked: a capped
     # census reaches further down the similarity order on every run.
-    keys = [_pair_key(c) for c in pairs]
-    pairs, keys, control.previously_cleared = await _drop_cleared(
-        session, pairs, keys, verify=control.verify
+    split = await _drop_cleared(
+        session,
+        table,
+        _PairKeys.of(table),
+        verify=control.verify,
+        report_unconfirmed=control.verify and control.report_unconfirmed,
     )
+    table, control.previously_cleared = split.table, split.cleared
+    control.rejected_earlier = len(split.rejected)
     if control.previously_cleared:
         log.info(
             "contradiction probe: %d pair(s) skipped as previously cleared",
             control.previously_cleared,
         )
     # The cap buys distinct pairs.
-    pairs, control.ladder.repeated_pairs = _distinct(pairs, keys)
-    control.candidate_pairs = len(pairs)
+    table, control.ladder.repeated_pairs = _distinct(table, split.keys)
+    control.candidate_pairs = len(table)
     if control.scope_particle_ids is not None:
-        control.intra_scope_pairs = sum(1 for c in pairs if c.tier == 0)
+        control.intra_scope_pairs = int(np.count_nonzero(table.tier == 0))
+    reached = control.reached_particle_ids or frozenset()
+    control.reached_pairs = int(np.count_nonzero(table.side_in(reached)))
     cross_flags: list[bool]
-    if control.max_probes is not None and len(pairs) > control.max_probes:
-        # Under a cap the observer precondition orders the plan.
+    if control.max_probes is not None and len(table) > control.max_probes:
+        # Under a cap the observer precondition orders the plan (
+        # § 7.4), and the reached tier takes its share.
         planned_pairs, cross_flags = await _observer_ordered(
             session,
-            pairs,
+            table,
             control.max_probes,
             get_config().audit.cross_scope_probe_share,
             control.ladder,
+            reached=reached,
+            reached_share=control.reached_share,
         )
+    elif reached and control.reached_share > 0:
+        # Every pair is probed; tier R goes first all the same, so the second
+        # readings, spent in probe order, read a reached pair's flag first.
+        plan = plan_probes(
+            table, reached=reached, cap=len(table), reached_share=1.0, cross_share=0.0
+        )
+        planned_pairs, cross_flags = plan.pairs, plan.cross
     else:
-        planned_pairs, cross_flags = pairs, [False] * len(pairs)
+        planned_pairs, cross_flags = list(table), [False] * len(table)
     planned = len(planned_pairs)
 
     # Phase 2 — probe the planned prefix. Two shapes, one verdict list: N
@@ -858,6 +1152,9 @@ async def _check_contradictions(
         )
 
     _tally_probes(probe_pairs, verdicts, cross_flags, control, forms)
+    control.reached_probed = sum(
+        1 for c in probe_pairs[: len(verdicts)] if is_reached_pair(c, reached)
+    )
     flagged = [
         (c, why)
         for c, why in zip(probe_pairs[: len(verdicts)], verdicts, strict=True)
@@ -865,8 +1162,11 @@ async def _check_contradictions(
     ]
     flagged += [(c, f"decided by {pair_rungs.flagged_by[(c.a.id, c.b.id)]}") for c in rung_flagged]
     control.flagged = len(flagged)
+    control.rung_flagged = len(rung_flagged)
+    readings = _Readings()
     if control.verify:
-        flagged = await _verify_flagged(session, flagged, control)
+        readings = await _verify_flagged(session, flagged, control)
+        flagged = readings.confirmed
     else:
         for c, _ in flagged:
             report(_KIND, "settled", _decider(c, pair_rungs), ContradictionVerdict.YES.value)
@@ -890,7 +1190,82 @@ async def _check_contradictions(
                 decided_by=decided_by if control.verify else str(_decider(c, pair_rungs)),
             )
         )
+    if control.verify and control.report_unconfirmed:
+        findings += _unconfirmed_findings(readings, split.rejected, pair_rungs)
     return findings
+
+
+#: What an operator does with a flag the second reading did not confirm.
+_UNCONFIRMED_ACTION = (
+    "Read both claims; if they do disagree, record it with `particles review` or retract one"
+)
+
+#: Why a flag went unread, as its finding says it.
+_UNREAD_WHY: Final[dict[str, str]] = {
+    "egress": "network.egress does not allow the verification endpoint",
+    "llm_unavailable": "the LLM became unavailable (circuit breaker open)",
+    "failed": "the reading failed (the call failed, or its reply carried no usable verdict)",
+    "cap": "it was past the second-reading cap",
+}
+
+
+def _unconfirmed_findings(
+    readings: _Readings,
+    earlier: Sequence[tuple[CandidatePair, RecordedReading]],
+    pair_rungs: _PairRungs,
+) -> list[LintFinding]:
+    """``CONTRADICTION_UNCONFIRMED`` findings for every flag not confirmed."""
+    stamp = str(_reading_stamp())
+    model = model_label("verification")
+    out: list[LintFinding] = []
+
+    def finding(
+        c: CandidatePair, detail: str, state: Literal["rejected", "unread"], by: str
+    ) -> LintFinding:
+        return LintFinding(
+            particle_id=c.a.id,
+            particle_content=c.a.content,
+            finding_type="CONTRADICTION_UNCONFIRMED",
+            severity="WARNING",
+            detail=detail,
+            recommended_action=_UNCONFIRMED_ACTION,
+            decided_by=by,
+            second_reading=state,
+        )
+
+    for c, first, second in readings.rejected:
+        out.append(
+            finding(
+                c,
+                f"First pass flagged a contradiction with particle {c.b.id}: {first}. "
+                f"A second reading ({model}) rejected it: {second}",
+                "rejected",
+                stamp,
+            )
+        )
+    for c, reading in earlier:
+        reason = reading.answer or "no reason was recorded"
+        out.append(
+            finding(
+                c,
+                f"An earlier second reading ({reading.model}, "
+                f"{reading.recorded_at.date().isoformat()}) rejected a contradiction "
+                f"with particle {c.b.id}: {reason}",
+                "rejected",
+                stamp,
+            )
+        )
+    for c, first, why in readings.unread:
+        out.append(
+            finding(
+                c,
+                f"First pass flagged a contradiction with particle {c.b.id}: {first}. "
+                f"It was not read a second time: {_UNREAD_WHY[why]}",
+                "unread",
+                str(_decider(c, pair_rungs)),
+            )
+        )
+    return out
 
 
 def _decider(c: CandidatePair, pair_rungs: _PairRungs) -> RungStamp:
@@ -927,42 +1302,83 @@ def _tally_probes(
         ladder.in_scope_probed = len(sent) - crossed
 
 
+@dataclass
+class _Readings:
+    """What the second readings made of the flags."""
+
+    #: Confirmed flags with the second reading's reason, in probe order.
+    confirmed: list[tuple[CandidatePair, str]] = field(default_factory=list)
+    #: Flags a second reading rejected: the pair, the first pass's reason and
+    #: the second reading's.
+    rejected: list[tuple[CandidatePair, str, str]] = field(default_factory=list)
+    #: Flags no second reading ran on: the pair, the first pass's reason, and
+    #: why (a key of :data:`_UNREAD_WHY`).
+    unread: list[tuple[CandidatePair, str, str]] = field(default_factory=list)
+
+
+def _readings_estimate(planned: int) -> float | None:
+    """The planned second readings at list price."""
+    # defer: cycle break — spend_estimate imports audit, which imports lint.
+    from particles.operations.spend_estimate import context_call_estimate
+
+    return context_call_estimate("verification", planned).usd
+
+
 async def _verify_flagged(
     session: AsyncSession,
     flagged: list[tuple[CandidatePair, str]],
     control: ContradictionProbeControl,
-) -> list[tuple[CandidatePair, str]]:
-    """Keep the flagged pairs a second, context-rich reading confirms.
+) -> _Readings:
+    """Read every flagged pair a second time, with its context.
 
     Gather each claim's note name, note date and source passage (a store and
-    blob read), then ask ``llm.verification`` once per pair, in probe order, up
-    to ``control.max_verifications``. The confirmed pairs come back with the
-    second reading's reason; the rest are counted, never reported.
+    blob read), then ask ``llm.verification`` about each pair, in probe order,
+    up to ``control.max_verifications``. The confirmed pairs come back with the
+    second reading's reason; the rejected and unread ones come back too, for a
+    caller that reports them (``report_unconfirmed``), and are
+    counted either way.
+
+    Under ``control.latency_tolerant`` every planned context is gathered first
+    and the readings go as one set, a half-price batch where the provider
+    allows it; otherwise they run one at a time with per-pair
+    progress. Same requests, same parser, same retry, same order either way.
     """
+    out = _Readings()
     budget = len(flagged) if control.max_verifications is None else control.max_verifications
-    confirmed: list[tuple[CandidatePair, str]] = []
-    # Each note is read once; the passage window is chosen per pair.
-    sources: dict[str, _ClaimSource] = {}
     planned = flagged[:budget]
-    read = 0
+    past_cap = flagged[budget:]
+    # A refused endpoint reads nothing, so nothing is planned or
+    # announced; the flags stay unread.
+    refused = bool(planned) and not purpose_allowed("verification")
+    if planned and not refused:
+        control.planned_readings = len(planned)
+        control.readings_estimate_usd = _readings_estimate(len(planned))
+        if control.on_verify_plan is not None:
+            control.on_verify_plan(len(planned), control.readings_estimate_usd)
+    sources: dict[str, _ClaimSource] = {}
     readings: dict[VerdictKey, bool] = {}
+    reasons: dict[VerdictKey, str] = {}
     sampling = SamplingObservation()
-    for c, _first_reason in planned:
-        if llm_circuit_open():
-            break
+    read = 0
+
+    async def contexts(c: CandidatePair) -> tuple[ClaimContext, ClaimContext]:
+        # Each note is read once; the passage window is chosen per pair.
         for p in (c.a, c.b):
             if p.id not in sources:
                 sources[p.id] = await _claim_source(session, p)
-        ctx_a = _claim_context_for(c.a, sources[c.a.id], c.b)
-        ctx_b = _claim_context_for(c.b, sources[c.b.id], c.a)
-        with observe_sampling(sampling):
-            verdict = await _llm_verify_contradiction(ctx_a, ctx_b)
-        read += 1
-        control.verifications_run = read
-        if control.on_verify_progress is not None:
-            control.on_verify_progress(read, len(planned))
+        return _claim_context_for(c.a, sources[c.a.id], c.b), _claim_context_for(
+            c.b, sources[c.b.id], c.a
+        )
+
+    def settle(
+        c: CandidatePair,
+        first_reason: str,
+        ctx: tuple[ClaimContext, ClaimContext],
+        verdict: ProbeVerdict | None,
+    ) -> None:
         if verdict is not None:
             readings[_pair_key(c)] = verdict.contradicts
+            reasons[_pair_key(c)] = verdict.description
         settled = (
             ContradictionVerdict.ABSTAIN
             if verdict is None
@@ -974,26 +1390,70 @@ async def _verify_flagged(
         report(_KIND, "settled", _reading_stamp(), settled.value)
         if verdict is None:
             control.unverified += 1
+            out.unread.append((c, first_reason, "failed"))
         elif verdict.contradicts:
             control.confirmed += 1
-            confirmed.append((c, verdict.description))
+            out.confirmed.append((c, verdict.description))
             control.confirmed_pairs.append(
                 ConfirmedPair(
                     a=c.a.id,
                     b=c.b.id,
                     same_source=c.same_source,
                     reason=verdict.description,
-                    reading=reading_for(ctx_a, ctx_b),
+                    reading=reading_for(*ctx),
                 )
             )
-    # Flags past the cap, or left when the breaker opened, were never read:
-    # the confirmation rung could not run, and its abstention stands.
-    control.unverified += len(flagged) - read
-    report(
-        _KIND, "settled", _reading_stamp(), ContradictionVerdict.ABSTAIN.value, len(flagged) - read
-    )
+        else:
+            control.rejected += 1
+            control.rejected_pairs.append((c.a, c.b))
+            out.rejected.append((c, first_reason, verdict.description))
+
+    left: list[tuple[CandidatePair, str]] = []
+    why_left = "llm_unavailable"
+    if refused:
+        left, why_left = list(planned), "egress"
+    elif control.latency_tolerant and would_batch("verification", len(planned)):
+        gathered = [await contexts(c) for c, _ in planned]
+        with observe_sampling(sampling):
+            verdicts = await read_pairs(gathered, latency_tolerant=True)
+        read = len(planned)
+        control.verifications_run = read
+        if control.on_verify_progress is not None and planned:
+            # One report for the whole set: under a batch there is no per-pair
+            # completion moment.
+            control.on_verify_progress(read, len(planned))
+        for (c, first_reason), ctx, verdict in zip(planned, gathered, verdicts, strict=True):
+            settle(c, first_reason, ctx, verdict)
+    else:
+        for index, (c, first_reason) in enumerate(planned):
+            if llm_circuit_open():
+                left = planned[index:]
+                break
+            ctx = await contexts(c)
+            with observe_sampling(sampling):
+                verdict = await _llm_verify_contradiction(*ctx)
+            read += 1
+            control.verifications_run = read
+            if control.on_verify_progress is not None:
+                control.on_verify_progress(read, len(planned))
+            settle(c, first_reason, ctx, verdict)
+    # Flags past the cap, or left when the breaker opened or the endpoint was
+    # refused, were never read: the confirmation rung could not run, and its
+    # abstention stands.
+    never_read = len(left) + len(past_cap)
+    control.unverified += never_read
+    out.unread += [(c, first_reason, why_left) for c, first_reason in left]
+    out.unread += [(c, first_reason, "cap") for c, first_reason in past_cap]
+    for _c, _first, why in out.unread:
+        key = "llm_unavailable" if why == "failed" else why
+        control.unread_reasons[key] = control.unread_reasons.get(key, 0) + 1
+    if control.unread_reasons:
+        # The commonest cause, for a caller that names one.
+        control.unread_reason = max(control.unread_reasons, key=control.unread_reasons.__getitem__)
+    report(_KIND, "settled", _reading_stamp(), ContradictionVerdict.ABSTAIN.value, never_read)
     # The census's own readings are recorded; a NO clears the pair
-    # for every later verifying run while both claims are unchanged.
+    # for every later verifying run while both claims are unchanged. The
+    # reason rides the row, for lint to quote.
     await remember(
         session,
         ProbeKind.SECOND_READING,
@@ -1002,8 +1462,9 @@ async def _verify_flagged(
         purpose="verification",
         rung=_reading_stamp(),
         temperature=sampling.value(),
+        answers=reasons,
     )
-    return confirmed
+    return out
 
 
 #: The probe's output budget. The reply is a one-sentence reason and a verdict
@@ -1165,6 +1626,7 @@ async def reread_stale_pairs(
     particles: Mapping[str, Particle],
     *,
     budget: int,
+    latency_tolerant: bool = False,
 ) -> RereadOutcome:
     """Read again each pair confirmed under an instruction it would not get now.
 
@@ -1175,13 +1637,20 @@ async def reread_stale_pairs(
     ``llm.verification``, in the order given, at most ``budget`` times. A pair
     with a member missing from ``particles`` is skipped: the lapse sweep owns
     it. Read-only: the caller decides what the verdicts do to the records.
+
+    Under ``latency_tolerant`` (a consolidation run) the stale pairs within
+    the budget are gathered first and read as one set, a half-price batch
+    where the provider allows it; otherwise one at a time.
     """
     out = RereadOutcome()
     kinds: dict[str, SourceKind] = {}
     sources: dict[str, _ClaimSource] = {}
+    planned: list[tuple[ConfirmedPair, ClaimContext, ClaimContext]] = []
     for pair in pairs:
         pa, pb = particles.get(pair.a), particles.get(pair.b)
-        if pa is None or pb is None:
+        if pa is None or pb is None or pair.is_update:
+            # A change the update question settled was rejected by this
+            # reading by design; it is not the second reading's to withdraw.
             continue
         for p in (pa, pb):
             if p.id not in kinds:
@@ -1189,15 +1658,23 @@ async def reread_stale_pairs(
         observed = SourceKind.RECORD in (kinds[pa.id], kinds[pb.id])
         if (READING_OBSERVED if observed else READING_STANDING) == pair.reading:
             continue
-        if out.read >= budget or llm_circuit_open():
+        if len(planned) >= budget:
             out.deferred += 1
             continue
         for p in (pa, pb):
             if p.id not in sources:
                 sources[p.id] = await _claim_source(session, p)
-        ctx_a = _claim_context_for(pa, sources[pa.id], pb)
-        ctx_b = _claim_context_for(pb, sources[pb.id], pa)
-        verdict = await _llm_verify_contradiction(ctx_a, ctx_b)
+        planned.append(
+            (
+                pair,
+                _claim_context_for(pa, sources[pa.id], pb),
+                _claim_context_for(pb, sources[pb.id], pa),
+            )
+        )
+
+    def settle(
+        pair: ConfirmedPair, ctx_a: ClaimContext, ctx_b: ClaimContext, verdict: ProbeVerdict | None
+    ) -> None:
         out.read += 1
         if verdict is None:
             out.failed += 1
@@ -1210,4 +1687,18 @@ async def reread_stale_pairs(
             out.withdrawn += 1
             out.verdicts[pair.key] = None
             out.withdrawn_reasons[pair.key] = verdict.description
+
+    if latency_tolerant and planned and would_batch("verification", len(planned)):
+        if llm_circuit_open():
+            out.deferred += len(planned)
+            return out
+        verdicts = await read_pairs([(a, b) for _, a, b in planned], latency_tolerant=True)
+        for (pair, ctx_a, ctx_b), verdict in zip(planned, verdicts, strict=True):
+            settle(pair, ctx_a, ctx_b, verdict)
+        return out
+    for index, (pair, ctx_a, ctx_b) in enumerate(planned):
+        if llm_circuit_open():
+            out.deferred += len(planned) - index
+            break
+        settle(pair, ctx_a, ctx_b, await _llm_verify_contradiction(ctx_a, ctx_b))
     return out

@@ -26,9 +26,10 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from particles.config import get_config
+from particles.corpus.fetch import FetchedSource
 from particles.extraction.github._shared import (
     _GIST_RE,
     _PAGES_RE,
@@ -49,7 +50,13 @@ from particles.extraction.github._shared import (
     _parse_repo_url,
     _raise_for_github_error,
 )
-from particles.http import service_credential, service_credentials_withheld
+from particles.http import (
+    OtherHostAnswered,
+    require_same_host,
+    service_credential,
+    service_credentials_withheld,
+)
+from particles.ingest.importers._author import author_id_for
 from particles.url_safety import (
     Resolver,
     format_connect_pin,
@@ -84,7 +91,7 @@ class GitHubImporter:
             or _REPO_ROOT_RE.match(url)
         )
 
-    async def refetch(self, uri_r: str) -> bytes:
+    async def refetch(self, uri_r: str) -> FetchedSource:
         """Fetch the entry again for ``particles corpus refresh``.
 
         A repo file and a gist are stored as the GitHub API serves them (a
@@ -92,7 +99,7 @@ class GitHubImporter:
         the page the URI-R names, so a refresh fetches the way the deposit did.
         """
         _source_type, _uri_r, fetched = await self._fetch(uri_r)
-        return fetched.content
+        return FetchedSource(fetched.content, fetched.author_id, fetched.content_published_at)
 
     async def deposit(
         self,
@@ -173,12 +180,13 @@ async def _fetch_repo(owner: str, repo: str, branch: str | None, path: str | Non
 
     async with particles_client(extra_headers=_api_headers()) as client:
         if path is None:
-            api_url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/readme"
+            api_url = _repo_api_url(owner, repo, "readme")
         else:
-            api_url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{path}"
+            api_url = _repo_api_url(owner, repo, "contents", path)
             if branch:
-                api_url = f"{api_url}?ref={branch}"
+                api_url = f"{api_url}?ref={_ref_param(branch)}"
         resp = await _github_get(client, api_url)
+        require_same_host(resp, api_url)
         _raise_for_github_error(resp, api_url)
         api_data: dict[str, Any] = resp.json()
 
@@ -191,12 +199,18 @@ async def _fetch_repo(owner: str, repo: str, branch: str | None, path: str | Non
 
         actual_path = str(api_data.get("path") or path or "README")
 
+        # Everything about the author is asked of the repository GitHub says
+        # served the file, never of the one the address names: a renamed or
+        # transferred repository's old address names another (RC12).
+        served = _parse_repo_url(str(api_data.get("html_url") or ""))
+        s_owner, s_repo = served[:2] if served else (owner, repo)
         author_id, content_published_at = await _fetch_last_commit_meta(
-            client, owner, repo, actual_path, branch
+            client, s_owner, s_repo, actual_path, branch
         )
-
-    if author_id is None:
-        author_id = f"github:{owner}"
+        if served is None:
+            author_id = None
+        elif author_id is None and await _is_own_branch(client, s_owner, s_repo, branch):
+            author_id = author_id_for("github", s_owner)
     return _Fetched(content, author_id, content_published_at, f"repo {owner}/{repo}/{actual_path}")
 
 
@@ -214,6 +228,7 @@ async def _fetch_gist(url: str, gist_id: str) -> _Fetched:
     try:
         async with particles_client(extra_headers=_api_headers()) as client:
             resp = await get_with_retry(client, api_url, label="GitHub API")
+            require_same_host(resp, api_url)
             _raise_for_github_error(resp, api_url)
             data: dict[str, Any] = resp.json()
             comments = await _fetch_gist_comments(client, gist_id)
@@ -223,10 +238,10 @@ async def _fetch_gist(url: str, gist_id: str) -> _Fetched:
             gist_id,
             exc,
         )
-        return await _fetch_gist_via_git(url, gist_id)
+        return await _fetch_gist_via_git(gist_id)
 
     login = ((data.get("owner") or {}) if isinstance(data.get("owner"), dict) else {}).get("login")
-    author_id = f"github:{login}" if login else None
+    author_id = author_id_for("github", login)
     content_published_at = _parse_iso_utc(data.get("updated_at") or data.get("created_at"))
 
     # Embed comments in the stored envelope so extraction is reproducible
@@ -238,25 +253,24 @@ async def _fetch_gist(url: str, gist_id: str) -> _Fetched:
     )
 
 
-async def _fetch_gist_via_git(url: str, gist_id: str) -> _Fetched:
+async def _fetch_gist_via_git(gist_id: str) -> _Fetched:
     """Fallback for gists too large for the REST API.
 
     Gists are real git repos hosted at ``https://gist.github.com/{id}.git``.
     Public gists clone anonymously over HTTPS without a token. We
     synthesize a JSON envelope shaped like the REST API response so
-    ``GitHubGistExtractor`` needs no changes — losing only ``description``
-    and precise ``created_at`` (we approximate ``updated_at`` with the
+    ``GitHubGistExtractor`` needs no changes — losing ``description``, the
+    owner and precise ``created_at`` (we approximate ``updated_at`` with the
     last-commit committer date).
+
+    The owner is left out because nothing here vouches for it: the clone
+    addresses the gist by id alone, so the login in the URL can be anyone's
+    (RC12).
 
     Comments are still fetched via the REST API (a separate endpoint that
     works even when ``/gists/{id}`` returns a stable 5xx for large blobs).
     """
     from particles.http import particles_client
-
-    parsed = _parse_gist_url(url)
-    if parsed is None:
-        raise ValueError(f"Cannot parse gist URL for git fallback: {url}")
-    owner_login = parsed[0]
 
     files, last_commit_iso = await _clone_gist_files(gist_id)
 
@@ -266,7 +280,7 @@ async def _fetch_gist_via_git(url: str, gist_id: str) -> _Fetched:
     envelope = {
         "id": gist_id,
         "description": "",
-        "owner": {"login": owner_login},
+        "owner": None,
         "files": files,
         "comments": comments,
         "created_at": last_commit_iso,
@@ -276,7 +290,7 @@ async def _fetch_gist_via_git(url: str, gist_id: str) -> _Fetched:
     content = json.dumps(envelope, sort_keys=True).encode()
     return _Fetched(
         content,
-        f"github:{owner_login}",
+        None,
         _parse_iso_utc(last_commit_iso),
         f"gist {gist_id} via git fallback ({len(files)} files, {len(comments)} comments)",
     )
@@ -306,12 +320,90 @@ async def _fetch_pages(url: str, username: str, path: str) -> _Fetched:
                 content_published_at = parsed
             except (TypeError, ValueError):
                 content_published_at = None
-    return _Fetched(content, f"github:{username}", content_published_at, f"Pages {url}")
+    # GitHub vouches for the account only where ``<username>.github.io`` itself
+    # served the page. A custom domain is reached by a redirect, and whoever
+    # holds it now need not be the account (RD2, RD5).
+    try:
+        require_same_host(resp, url)
+        author_id = author_id_for("github", username)
+    except OtherHostAnswered as exc:
+        log.info("No author recorded for %s: %s", url, exc)
+        author_id = None
+    return _Fetched(content, author_id, content_published_at, f"Pages {url}")
 
 
 # ---------------------------------------------------------------------------
 # Importer-only HTTP fetchers
 # ---------------------------------------------------------------------------
+
+
+def _vouched_commit_author(commit: dict[str, Any]) -> str | None:
+    """The commit's author login, when GitHub verified that this account wrote it.
+
+    A commit's author is an email address anyone can type, and GitHub shows the
+    account it belongs to. A verified signature proves the committer only, so
+    the author counts when it is that same account, or when GitHub made the
+    commit itself (``web-flow``) for the author who was signed in (RC12).
+    """
+
+    def login(role: str) -> str | None:
+        block = commit.get(role)
+        value = block.get("login") if isinstance(block, dict) else None
+        return value if isinstance(value, str) else None
+
+    detail = commit.get("commit")
+    verification = detail.get("verification") if isinstance(detail, dict) else None
+    if not isinstance(verification, dict) or verification.get("verified") is not True:
+        return None
+    author = login("author")
+    return author if author and login("committer") in (author, "web-flow") else None
+
+
+def _repo_api_url(owner: str, repo: str, *rest: str) -> str:
+    """The API address of something in one repository, and never in another.
+
+    The HTTP client collapses ``..`` segments, so a path taken from an address
+    could otherwise name a different repository from the one the author checks
+    ask about (RC12). Each part is decoded once, checked, and quoted.
+
+    Raises:
+        ValueError: When a segment is empty, ``.`` or ``..``, or the owner or
+            repository holds a slash.
+    """
+    segments = [unquote(owner), unquote(repo)]
+    if any("/" in s for s in segments):
+        raise ValueError(f"Not a GitHub repository: {owner}/{repo}")
+    segments += [s for part in rest for s in unquote(part).split("/")]
+    if any(s in ("", ".", "..") for s in segments):
+        raise ValueError(f"Not a path in a GitHub repository: {'/'.join(segments)}")
+    return f"{GITHUB_API_BASE}/repos/" + "/".join(quote(s, safe="") for s in segments)
+
+
+def _ref_param(branch: str) -> str:
+    """A URL's ref as one query value, so it cannot add parameters of its own."""
+    return quote(unquote(branch), safe="")
+
+
+async def _is_own_branch(client: Any, owner: str, repo: str, branch: str | None) -> bool:
+    """Whether the ref is a branch of the repository, which only its writers can move.
+
+    GitHub also serves a fork's commits, by commit id, and a pull request's
+    under the parent repository's address, so any other ref says nothing about
+    the owner (RC12). No ref is the default branch. A failed lookup is a no.
+    """
+    if branch is None:
+        return True
+    if unquote(branch) in (".", ".."):
+        return False
+    url = f"{_repo_api_url(owner, repo, 'branches')}/{_ref_param(branch)}"
+    try:
+        resp = await _github_get(client, url)
+        require_same_host(resp, url)
+        found = resp.json() if resp.status_code == 200 else None
+    except Exception as exc:  # noqa: BLE001 (best-effort metadata, never a failed deposit)
+        log.warning("branches API call failed for %s/%s: %s", owner, repo, exc)
+        return False
+    return isinstance(found, dict) and found.get("name") == unquote(branch)
 
 
 async def _fetch_last_commit_meta(
@@ -321,12 +413,16 @@ async def _fetch_last_commit_meta(
     path: str,
     branch: str | None,
 ) -> tuple[str | None, datetime | None]:
-    """Return (author_id, committer_date) from the latest commit touching path."""
-    commits_url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/commits?path={path}&per_page=1"
+    """Return (author_id, committer_date) from the latest commit touching path.
+
+    The author is ``None`` unless GitHub vouches for it (:func:`_vouched_commit_author`).
+    """
+    commits_url = f"{_repo_api_url(owner, repo, 'commits')}?path={quote(path)}&per_page=1"
     if branch:
-        commits_url = f"{commits_url}&sha={branch}"
+        commits_url = f"{commits_url}&sha={_ref_param(branch)}"
     try:
         resp = await _github_get(client, commits_url)
+        require_same_host(resp, commits_url)
     except Exception as exc:
         # Best-effort metadata; never block the deposit if this fails.
         log.warning("commits API call failed for %s/%s: %s", owner, repo, exc)
@@ -337,12 +433,7 @@ async def _fetch_last_commit_meta(
     if not isinstance(commits, list) or not commits:
         return None, None
     first = commits[0]
-    author_id: str | None = None
-    author_block = first.get("author")
-    if isinstance(author_block, dict):
-        login = author_block.get("login")
-        if login:
-            author_id = f"github:{login}"
+    author_id = author_id_for("github", _vouched_commit_author(first))
     commit_block = first.get("commit") or {}
     committer = commit_block.get("committer") if isinstance(commit_block, dict) else None
     date_str = committer.get("date") if isinstance(committer, dict) else None
@@ -388,6 +479,7 @@ async def _fetch_gist_comments(client: Any, gist_id: str) -> list[dict[str, Any]
     while url is not None:
         try:
             resp = await _github_get(client, url)
+            require_same_host(resp, url)
         except Exception as exc:
             log.warning("gist comments fetch failed for %s at %s: %s", gist_id, url, exc)
             break

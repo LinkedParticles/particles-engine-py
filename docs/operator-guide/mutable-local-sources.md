@@ -368,6 +368,51 @@ Each judged pair costs one short model call plus one update reading. The
 judge's verdict is remembered, so the same pair is not judged again on the next
 extraction.
 
+### A fact the re-reading left out
+
+A re-reading of an edited note does not return every fact the note states. A
+fact the reader skips has no new claim to be compared with, so the belief
+that held it would be retired although the note still says it. Before that
+happens, each such belief is looked for in the note's new text by a fixed
+rule, with no model call: every code span, number and identifier the belief
+names must appear together in one passage, with most of the belief's words
+around them. A belief that names nothing of that kind is not judged, and is
+retired as before.
+
+The rule is in an admission period at first. Its findings are recorded and
+counted (`STILL_STATED_SHADOW` in the quality notes), and every belief is
+retired as before until you admit it. The settings live under
+`generation.still_stated` in `config.yaml`:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `enabled` | `true` | The whole check. `false` asks nothing and records nothing. |
+| `admitted` | `[]` | The rule versions whose finding keeps a belief, such as `still_stated@1`. Empty keeps the rule in its admission period. |
+
+To decide when to admit the rule, draw a sheet of its findings, label each row
+`yes` or `no` from the top (a row you cannot decide from the passage shown is a
+`no`), and record it:
+
+```bash
+particles labels sheet still-stated.csv --rung still_stated --size 100 --seed 1
+particles labels record still-stated.csv --question stated --subject still_stated@1 --audits stated --bar write@1
+particles labels standings
+```
+
+The standings line reads admit, keep watching or rejected. With no wrong
+label, 87 correct labels in a row admit the rule; each wrong label costs 39
+more. The sheet holds text from your files, so keep it outside any
+repository.
+
+Once admitted, a kept belief records the new version of the note as a source
+(`STILL_STATED` in the quality notes), `particles particle show` says which
+version states it and which rule found it, and each extraction that keeps a
+belief writes one `CLAIMS_CARRIED` event naming them. A kept belief is looked
+for again at every later version of the note, and is retired at the first one
+whose text no longer passes the rule. The rule cannot see a change that leaves
+every code span, number and identifier in place, such as an added "no longer".
+If a kept belief is wrong, retract it with `particles particle retract`.
+
 ### Only the newest pending version is extracted
 
 Deposits are free and extraction runs when you choose, so a file edited five
@@ -390,12 +435,18 @@ old versions one per night.
 
 What to know about it:
 
-- **`MUTABLE` sources only.** An `APPEND_ONLY` source (a session transcript, the
-  archive file) and a `STABLE` one are always extracted snapshot by snapshot:
-  their older snapshots are history, not superseded drafts. An `APPEND_ONLY`
-  snapshot costs only the text it adds, since extraction reads it as a delta
-  from the one before it (see
+- **`MUTABLE` sources only, with one exception.** An `APPEND_ONLY` source (a
+  session transcript, the archive file) and a `STABLE` one are always
+  extracted snapshot by snapshot: their older snapshots are history, not
+  superseded drafts. An `APPEND_ONLY` snapshot costs only the text it adds,
+  since extraction reads it as a delta from the one before it (see
   [Reindex → Append-only sources](lint-and-review.md#append-only-sources)).
+  The exception is an `APPEND_ONLY` snapshot that failed because its stored
+  text is gone from disk. No retry can read it, and a later snapshot of the
+  same source that was read holds its text, so it is marked as covered by
+  that read and stops counting as a failed extraction. Restoring the stored
+  text and naming the snapshot with `particles extract <entry> --snapshot-id
+  <id>` reads it again.
 - **A skipped snapshot is marked, not deleted.** It is recorded as `COMPLETE`
   with the id of the snapshot that replaced it, and its content stays in the
   corpus. To extract an intermediate version on purpose, name it and confirm:

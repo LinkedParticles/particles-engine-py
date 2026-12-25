@@ -73,6 +73,7 @@ from particles.corpus.store import (
     get_latest_snapshot,
     get_own_entry_by_content_hash,
     get_snapshot,
+    is_network_address,
     list_snapshots_for_entry,
 )
 from particles.db import _open_sqlite_transaction, write_transaction
@@ -264,20 +265,14 @@ def _sniffed_json(content: bytes) -> Any:
         return None
 
 
-def _is_taxonomy_definition(content: bytes, suffix: str) -> bool:
-    """Return True if ``content`` parses as a TaxonomyDefinition JSON.
+def _taxonomy_shape(data: Any) -> bool:
+    """Whether sniffed JSON is shaped as a TaxonomyDefinition.
 
     Detection is shape-only: top-level object with ``name``, ``version``,
     and a ``tags`` list. The full Pydantic validation happens later in
     the TaxonomyExtractor — bad JSON that passes this check still produces
     an extraction failure, not a wrong source-type stamp.
     """
-    if suffix != ".json":
-        return False
-    return _taxonomy_shape(_sniffed_json(content))
-
-
-def _taxonomy_shape(data: Any) -> bool:
     return (
         isinstance(data, dict)
         and isinstance(data.get("name"), str)
@@ -286,34 +281,22 @@ def _taxonomy_shape(data: Any) -> bool:
     )
 
 
-def _is_trust_lens_definition(content: bytes, suffix: str) -> bool:
-    """Return True if ``content`` declares itself a TrustLensDefinition.
+def _trust_lens_shape(data: Any) -> bool:
+    """Whether sniffed JSON declares itself a TrustLensDefinition.
 
     Detection keys on the explicit ``"kind"`` sentinel the artifact carries;
     full Pydantic validation happens later in the TrustLensExtractor.
     """
-    if suffix != ".json":
-        return False
-    return _trust_lens_shape(_sniffed_json(content))
-
-
-def _trust_lens_shape(data: Any) -> bool:
     return isinstance(data, dict) and data.get("kind") == "TrustLensDefinition"
 
 
-def _is_vocabulary_document(content: bytes, suffix: str) -> bool:
-    """Return True if ``content`` declares itself a vocabulary document.
+def _vocabulary_shape(data: Any) -> bool:
+    """Whether sniffed JSON declares itself a vocabulary document.
 
     Detection keys on the JSON-LD ``@type`` the document carries; full
     validation happens when the vocabulary sink materialises it. Checked before
     the RDF suffixes, so a ``.jsonld`` vocabulary is not read as an RDF graph.
     """
-    if suffix not in (".json", ".jsonld"):
-        return False
-    return _vocabulary_shape(_sniffed_json(content))
-
-
-def _vocabulary_shape(data: Any) -> bool:
     if not isinstance(data, dict):
         return False
     types = data.get("@type")
@@ -863,11 +846,6 @@ def walk_vault(vault_dir: Path) -> VaultWalk:
     return VaultWalk(files=files, export_dirs=export_dirs, errors=errors)
 
 
-def _iter_vault_markdown(vault_dir: Path) -> list[Path]:
-    """The ``.md`` / ``.markdown`` paths :func:`walk_vault` lists, sorted."""
-    return walk_vault(vault_dir).files
-
-
 def iter_vault_files(vault_dir: Path) -> list[Path]:
     """The Markdown files ``import vault`` would deposit (ignore policy).
 
@@ -1021,7 +999,7 @@ def _iter_clipper_markdown(captures_dir: Path) -> list[Path]:
     or ``.``) — a Clipper captures folder is an Obsidian vault folder, so
     ``.obsidian/`` settings and ``_attachments/`` scaffold must be skipped — over
     the shared :func:`_iter_tree` skeleton. Identical to
-    :func:`_iter_vault_markdown`; named separately so the two intakes' ignore
+    :func:`iter_vault_files`; named separately so the two intakes' ignore
     policies can diverge without entangling them.
     """
     return _iter_tree(captures_dir, {".md", ".markdown"}, lambda p: p.startswith(("_", ".")))
@@ -2287,7 +2265,7 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=UTC)
 
 
-def _not_after(value: datetime | None, now: datetime) -> datetime | None:
+def not_after(value: datetime | None, now: datetime) -> datetime | None:
     """``value``, or ``now`` when ``value`` is later (naive values read as UTC).
 
     No source may date itself after its deposit: a future date would order it
@@ -2431,13 +2409,18 @@ async def write_entry_and_snapshot(
     chose) never joins a ``LAZY`` one or retypes one either
     (:func:`_foreign_local_entry`; security review P19, P21).
 
+    A content-hash match never involves a network address on either side: a page
+    is identified by its address alone, and its bytes served elsewhere, or
+    deposited from a file, are another source (security review 2026-12-24-1,
+    RE7).
+
     Neither tier joins a web capture's entry for another depositor
     (:data:`CAPTURE_DEPOSITORS`). A URI-R match releases the URL from the
     capture's entry, which keeps its snapshots, tags and depositor under no
     URI-R, and this deposit gets an entry of its own under the URL (security
     review 2026-10-25-2, R13).
     """
-    content_published_at = _not_after(content_published_at, datetime.now(UTC))
+    content_published_at = not_after(content_published_at, datetime.now(UTC))
     # Check for existing entry: URI-R first, then content hash (deduplicates same
     # file deposited from different paths or re-deposited after a move) — except
     # for a keyed MUTABLE deposit, which is one project's own file.
@@ -2463,8 +2446,15 @@ async def write_entry_and_snapshot(
             await claim_named_entry(session, existing.entry_id, uri_r)
     if _own_entries_depositor.get() is not None:
         own_entries_only = True
-    if existing is None and not _identified_by_uri_alone(
-        mutability, tags, by_path=identified_by_uri
+    # A network address is one source, whoever serves the same bytes elsewhere: a
+    # deposit from one joins no other entry, and no other deposit joins its
+    # entry (security review 2026-12-24-1, RE7). Sharing one would record the
+    # first address and trust for both, and let one site's edit retire what the
+    # other still states.
+    if (
+        existing is None
+        and not is_network_address(uri_r)
+        and not _identified_by_uri_alone(mutability, tags, by_path=identified_by_uri)
     ):
         if own_entries_only:
             existing = await get_own_entry_by_content_hash(
@@ -2479,7 +2469,10 @@ async def write_entry_and_snapshot(
         else:
             # A generic deposit cannot reuse a Codex session as its source.
             existing = await get_entry_by_content_hash(
-                session, content_hash, exclude_depositor=HARNESS_SOURCES["codex"].depositor
+                session,
+                content_hash,
+                exclude_depositor=HARNESS_SOURCES["codex"].depositor,
+                exclude_network=True,
             )
         if existing is not None and _keyed_deposit_onto_global_entry(existing, tags):
             # A project's deposit must not ride an operator's global entry into
