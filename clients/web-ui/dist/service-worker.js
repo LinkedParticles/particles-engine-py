@@ -15,7 +15,7 @@
  * calls go to sibling paths (/curation, /query, /graph, …) outside this scope.
  * The network-only guard below is belt-and-suspenders.
  */
-const SHELL_CACHE = "particles-web-ui-shell-0.3.0+1c877b173240";
+const SHELL_CACHE = "particles-web-ui-shell-0.3.0+3a0026d46a62";
 const SHELL_ASSETS = [
   "./",
   "./index.html",

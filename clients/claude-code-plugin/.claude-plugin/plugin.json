@@ -1,6 +1,6 @@
 {
   "name": "particles-curation",
-  "version": "1.263.7",
+  "version": "1.303.35",
   "description": "Curate a Particles store from a pane beside the chat, and see a contested belief's card when the agent uses it.",
   "author": { "name": "The Particles authors" },
   "license": "Apache-2.0",

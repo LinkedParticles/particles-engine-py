@@ -9,7 +9,8 @@ import { test } from "node:test";
 import { type CurationCard, cardView } from "../src/index.ts";
 import { loadCards } from "./harness.mts";
 
-const SOURCE = loadCards().find((c) => c.kind === "subjectless_source") as CurationCard;
+// The card with no suggested belief: every belief it names is a row.
+const SOURCE = loadCards().find((c) => c.fixture === "28-subjectless_source") as CurationCard;
 
 /** The source card with `n` beliefs, every one briefed (as Show all returns it). */
 function full(n: number): CurationCard {

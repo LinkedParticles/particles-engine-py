@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -30,16 +30,22 @@ from sqlalchemy import (
     select,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, aliased, mapped_column
 
 from particles.config import get_config
 from particles.core.artifact_fold import ARTIFACT_REF_NAMESPACE, artifact_ref_project
 from particles.core.provisional import ProvisionalMark
 from particles.core.schema import ContributorRef, ExternalRef, Subject
+from particles.core.work_fold import CHANGE_CLASS, RELEASE_CLASS, WORK_REF_NAMESPACE
 from particles.db import Base
 from particles.sql_safety import LIKE_ESCAPE, escape_like_pattern
 from particles.store import subject_cache
 from particles.store.event_store import EventRefKind, OperatorEventType, record_event
+from particles.store.subject_graph_store import (
+    FirstPlacement,
+    pop_first_placement,
+    restore_first_placement,
+)
 from particles.store.subject_provisional import SubjectProvisionalRow, drop_marks, marks_for
 
 log = logging.getLogger(__name__)
@@ -383,6 +389,20 @@ async def lookup_subject(session: AsyncSession, ref: str) -> Subject | None:
     )
 
 
+async def get_subject_names(session: AsyncSession, subject_ids: Collection[str]) -> dict[str, str]:
+    """``canonical_name`` by subject id, one query per chunk; an unknown id is absent."""
+    ids = sorted({sid for sid in subject_ids if sid})
+    names: dict[str, str] = {}
+    for start in range(0, len(ids), _IN_CHUNK):
+        result = await session.execute(
+            select(SubjectRow.id, SubjectRow.canonical_name).where(
+                SubjectRow.id.in_(ids[start : start + _IN_CHUNK])
+            )
+        )
+        names.update({sid: name for sid, name in result.all()})
+    return names
+
+
 async def get_subject_classes(
     session: AsyncSession, subject_ids: Collection[str]
 ) -> dict[str, str | None]:
@@ -399,6 +419,38 @@ async def get_subject_classes(
         )
         classes.update(result.all())
     return classes
+
+
+async def get_subject_classes_and_links(
+    session: AsyncSession, subject_ids: Collection[str]
+) -> dict[str, tuple[str | None, list[ExternalRef]]]:
+    """Stored class and external links by subject id; an unknown id is absent.
+
+    What the effective-class read needs for a set of subjects named by id.
+    """
+    ids = sorted({sid for sid in subject_ids if sid})
+    found: dict[str, tuple[str | None, list[ExternalRef]]] = {}
+    for start in range(0, len(ids), _IN_CHUNK):
+        result = await session.execute(
+            select(SubjectRow.id, SubjectRow.subject_class, SubjectRow.external_ids_json).where(
+                SubjectRow.id.in_(ids[start : start + _IN_CHUNK])
+            )
+        )
+        for sid, subject_class, ext_json in result.all():
+            found[sid] = (subject_class, _refs_from_json(ext_json))
+    return found
+
+
+def _refs_from_json(ext_json: str | None) -> list[ExternalRef]:
+    return [
+        ExternalRef(
+            namespace=r["namespace"],
+            id=r["id"],
+            uri=r.get("uri"),
+            confidence=float(r.get("confidence", 1.0)),
+        )
+        for r in json.loads(ext_json or "[]")
+    ]
 
 
 def is_persona_source(source_type: str | None, source_tags: Collection[str] = ()) -> bool:
@@ -678,6 +730,60 @@ async def list_particle_subject_pairs(
     return [(pid, sid) for pid, sid in result.all()]
 
 
+async def list_particles_joining_subjects(
+    session: AsyncSession,
+    subject_ids: Sequence[str],
+) -> list[str]:
+    """Return the ids of the particles that name two or more of ``subject_ids``.
+
+    The graph view's link gather: the particles that join the
+    subjects one render shows. Status and lens are the caller's concern; this
+    reads the join table only. The ids are read in chunks and counted here,
+    since a ``GROUP BY … HAVING`` over one ``IN`` list cannot be split and the
+    list is as long as ``graph.max_nodes``, which an operator may raise past
+    SQLite's bound-parameter limit. Sorted, so the result is stable.
+    """
+    wanted = sorted(set(subject_ids))
+    seen: dict[str, int] = {}
+    chunk = 500
+    for i in range(0, len(wanted), chunk):
+        result = await session.execute(
+            select(ParticleSubjectRow.particle_id).where(
+                ParticleSubjectRow.subject_id.in_(wanted[i : i + chunk])
+            )
+        )
+        for (pid,) in result.all():
+            seen[pid] = seen.get(pid, 0) + 1
+    return sorted(pid for pid, count in seen.items() if count >= 2)
+
+
+async def count_active_neighbours(session: AsyncSession, subject_id: str) -> int:
+    """How many other subjects share an ACTIVE particle with ``subject_id``.
+
+    A cheap reading of the size of a subject's one-hop neighbourhood, for
+    deciding which subjects would get an overview without building one.
+    It reads status only, so it counts a little high where a
+    render's lens hides a non-asserted claim.
+    """
+    # Deferred: particle_store and subject_store import each other's rows
+    # (the cycle-break case of the root AGENTS.md § Deferred imports).
+    from particles.store.particle_store import ParticleRow
+
+    other = aliased(ParticleSubjectRow)
+    result = await session.execute(
+        select(func.count(func.distinct(other.subject_id)))
+        .select_from(ParticleSubjectRow)
+        .join(other, other.particle_id == ParticleSubjectRow.particle_id)
+        .join(ParticleRow, ParticleRow.id == ParticleSubjectRow.particle_id)
+        .where(
+            ParticleSubjectRow.subject_id == subject_id,
+            other.subject_id != subject_id,
+            ParticleRow.status == "ACTIVE",
+        )
+    )
+    return int(result.scalar_one() or 0)
+
+
 async def link_particle_to_subjects(
     session: AsyncSession, particle_id: str, subject_ids: list[str]
 ) -> None:
@@ -692,7 +798,7 @@ async def attach_subjects_in_place(
     """Link an unlinked particle to Subjects without superseding it.
 
     A subject link is an annotation, changed in place, as
-    :func:`split_subject` and :func:`merge_subjects` already change it. Writes
+    :func:`split_subject` and :func:`merge_subjects_many` already change it. Writes
     one ``particle_subjects`` row per Subject and the denormalised
     ``subject_ids_json`` in lockstep, so the particle keeps its id, its utility
     evidence, its observer scope and every card or relation naming it.
@@ -728,6 +834,81 @@ async def attach_subjects_in_place(
     row.subject_ids_json = json.dumps(ids)
     await session.flush()
     return ids
+
+
+async def replace_subject_links(
+    session: AsyncSession,
+    particle_id: str,
+    before: Sequence[str],
+    after: Sequence[str],
+) -> None:
+    """Rewrite a particle's subject links in place, as a compare-and-set.
+
+    Refuses unless the particle's ``subject_ids_json`` is exactly ``before`` (in
+    order) and its ``particle_subjects`` rows are exactly that set, so a write
+    planned against links another writer has moved since is never applied.
+    Deletes the join rows of the Subjects leaving, adds those of the Subjects
+    arriving, and writes ``subject_ids_json = after``, in lockstep as
+    :func:`split_subject` does. ``after`` may be empty. Records no event; the
+    operation that calls this records one. Caller commits.
+
+    Raises:
+        SubjectLinksChanged: The stored links are not ``before``.
+        ValueError: The particle or an arriving Subject is missing, or
+            ``after`` repeats a Subject.
+    """
+    from particles.store.particle_store import ParticleRow
+
+    if len(set(after)) != len(after):
+        raise ValueError("replace_subject_links: after repeats a subject")
+    row = await session.get(ParticleRow, particle_id)
+    if row is None:
+        raise ValueError(f"Particle {particle_id} not found")
+    stored = json.loads(row.subject_ids_json)
+    joined = set(
+        (
+            await session.execute(
+                select(ParticleSubjectRow.subject_id).where(
+                    ParticleSubjectRow.particle_id == particle_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if stored != list(before):
+        raise SubjectLinksChanged(particle_id, stored)
+    if joined != set(stored):
+        # Not a concurrent edit: the particle's two copies of its links disagree,
+        # and no retry will pass until the store is repaired.
+        raise ValueError(
+            f"Particle {particle_id}'s subject links disagree with its particle_subjects "
+            f"rows ({sorted(joined)}); the store needs repair before its subjects change."
+        )
+    leaving = set(before) - set(after)
+    arriving = [sid for sid in after if sid not in set(before)]
+    for sid in arriving:
+        if await session.get(SubjectRow, sid) is None:
+            raise ValueError(f"Subject {sid} not found")
+    for sid in leaving:
+        link = await session.get(ParticleSubjectRow, (particle_id, sid))
+        if link is not None:
+            await session.delete(link)
+    for sid in arriving:
+        session.add(ParticleSubjectRow(particle_id=particle_id, subject_id=sid))
+    row.subject_ids_json = json.dumps(list(after))
+    await session.flush()
+
+
+class SubjectLinksChanged(ValueError):
+    """A particle's stored subject links differ from what a write was planned against."""
+
+    def __init__(self, particle_id: str, stored: list[str]) -> None:
+        super().__init__(
+            f"Particle {particle_id}'s subjects changed since they were read; "
+            f"they are now {stored}."
+        )
+        self.stored = stored
 
 
 async def add_aliases(
@@ -878,9 +1059,11 @@ class MergeSourcePlan:
     """One source of a merge: who it is, which particles it links, and its refs.
 
     ``refs_carried`` are the source's ``artifact`` refs the target gains, so a
-    later qualified mention of the source's name finds the target.
-    ``refs_withheld`` are the ``artifact`` refs of another project, which
-    the merge drops as it always did.
+    later qualified mention of the source's name finds the target,
+    and its ``work`` ref when the target has none.
+    ``refs_withheld`` are the ``artifact`` refs of another project and a
+    ``work`` ref the target would hold beside a different one, which the merge
+    drops as it always did.
     """
 
     subject_id: str
@@ -981,6 +1164,9 @@ async def plan_subject_merge(
         for r in target.external_ids
         if r.namespace == ARTIFACT_REF_NAMESPACE
     }
+    # a ``work`` identity travels with a merge unless the target
+    # already is a different change or release.
+    target_work = {r.id for r in target.external_ids if r.namespace == WORK_REF_NAMESPACE}
     for source in resolved:
         for name in [source.canonical_name, *source.aliases]:
             if name.lower() not in existing_lower:
@@ -989,6 +1175,14 @@ async def plan_subject_merge(
         carried: list[ExternalRef] = []
         withheld: list[ExternalRef] = []
         for ref in source.external_ids:
+            if ref.namespace == WORK_REF_NAMESPACE and (ref.namespace, ref.id) not in held_refs:
+                if target_work:
+                    withheld.append(ref)
+                else:
+                    held_refs.add((ref.namespace, ref.id))
+                    target_work.add(ref.id)
+                    carried.append(ref)
+                continue
             if ref.namespace != ARTIFACT_REF_NAMESPACE or (ref.namespace, ref.id) in held_refs:
                 continue
             if artifact_ref_project(ref.id) in target_projects:
@@ -1052,6 +1246,12 @@ async def merge_subjects_many(
             for r in carried
         )
         target_row.external_ids_json = json.dumps(target_refs)
+        # a target that becomes a change or release takes its class.
+        work = next((r for r in carried if r.namespace == WORK_REF_NAMESPACE), None)
+        if work is not None and target_row.subject_class is None:
+            target_row.subject_class = (
+                CHANGE_CLASS if work.id.startswith("change:") else RELEASE_CLASS
+            )
 
     # Re-link particle_subjects join rows
     result = await session.execute(
@@ -1210,23 +1410,40 @@ async def restore_merged_source(
     return relinked
 
 
-async def merge_subjects(
-    session: AsyncSession, source_id: str, target_id: str, *, actor: str = "subjects-merge"
-) -> tuple[Subject, list[str], int]:
-    """Merge one source subject into target: the 1→1 form of :func:`merge_subjects_many`.
+def subject_record(subject: Subject) -> dict[str, Any]:
+    """A Subject as an event payload holds it, for an undo to recreate it."""
+    return {
+        "id": subject.id,
+        "canonical_name": subject.canonical_name,
+        "description": subject.description,
+        "aliases": list(subject.aliases),
+        "external_ids": [r.model_dump(mode="json") for r in subject.external_ids],
+        "subject_class": subject.subject_class,
+        "asserted_by": subject.asserted_by,
+        "created_at": subject.created_at.isoformat(),
+    }
 
-    Returns:
-        Tuple of (updated_target_subject, aliases_added, particles_relinked).
 
-    Raises:
-        ValueError: If either subject is not found, or source == target.
-    """
-    subject, plan = await merge_subjects_many(session, [source_id], target_id, actor=actor)
-    return subject, list(plan.aliases_added), plan.particles_relinked
+def subject_from_record(record: Mapping[str, Any], *, default_actor: str) -> Subject:
+    """The Subject a :func:`subject_record` payload describes."""
+    return Subject(
+        id=str(record["id"]),
+        canonical_name=str(record["canonical_name"]),
+        description=record.get("description"),
+        aliases=list(record.get("aliases") or []),
+        external_ids=[ExternalRef.model_validate(r) for r in record.get("external_ids") or []],
+        subject_class=record.get("subject_class"),
+        asserted_by=str(record.get("asserted_by") or default_actor),
+        created_at=datetime.fromisoformat(str(record["created_at"])),
+    )
 
 
 async def delete_subject(
-    session: AsyncSession, subject_id: str, *, actor: str = "subjects-delete"
+    session: AsyncSession,
+    subject_id: str,
+    *,
+    actor: str = "subjects-delete",
+    extra_payload: dict[str, Any] | None = None,
 ) -> tuple[Subject, int]:
     """Delete a subject and detach it from any particles still referencing it.
 
@@ -1271,6 +1488,9 @@ async def delete_subject(
     await session.delete(row)
     await drop_aliases(session, [row.id])
     await drop_marks(session, [row.id])
+    # an operator delete is the one way a first-placement row
+    # leaves, in the same transaction, named in the delete's event.
+    placement = await pop_first_placement(session, subject_id)
     await session.flush()
 
     await record_event(
@@ -1284,11 +1504,157 @@ async def delete_subject(
         payload={
             "canonical_name": deleted.canonical_name,
             "detached": len(detached_pids),
+            # enough to recreate the Subject, so a deletion the
+            # work fold's retire part made can be undone from its event.
+            "record": subject_record(deleted),
+            **({"first_placement": placement.payload()} if placement is not None else {}),
+            **(extra_payload or {}),
         },
     )
 
     subject_cache.clear(keep_negative=True)
     return deleted, len(detached_pids)
+
+
+async def restore_deleted_subject(
+    session: AsyncSession,
+    *,
+    subject: Subject,
+    particle_ids: Sequence[str],
+    actor: str,
+    payload: dict[str, Any],
+    first_placement: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Recreate a deleted Subject and relink the particles it was detached from.
+
+    A particle no longer stored is skipped. Records one ``SUBJECTS_SPLIT``
+    event carrying ``payload``, the event the fold undo also writes.
+    ``first_placement`` is the row the delete's event named, put back so the
+    undone delete leaves the first-placement record as it was.
+    Caller commits.
+
+    Returns:
+        The particle ids relinked.
+
+    Raises:
+        ValueError: A Subject with that id exists again.
+    """
+    if await session.get(SubjectRow, subject.id) is not None:
+        raise ValueError(f"Subject {subject.id} already exists; the deletion was undone already")
+    await insert_subject(session, subject)
+    if first_placement is not None:
+        restored = FirstPlacement.from_payload(first_placement)
+        if restored is not None and restored.subject_id == subject.id:
+            await restore_first_placement(session, restored)
+
+    from particles.store.particle_store import ParticleRow
+
+    relinked: list[str] = []
+    for pid in particle_ids:
+        p_row = await session.get(ParticleRow, pid)
+        if p_row is None:
+            continue
+        if await session.get(ParticleSubjectRow, (pid, subject.id)) is None:
+            session.add(ParticleSubjectRow(particle_id=pid, subject_id=subject.id))
+        ids: list[str] = json.loads(p_row.subject_ids_json)
+        if subject.id not in ids:
+            p_row.subject_ids_json = json.dumps([*ids, subject.id])
+        relinked.append(pid)
+    await session.flush()
+    await record_event(
+        session,
+        actor=actor,
+        event_type=OperatorEventType.SUBJECTS_SPLIT,
+        refs=[
+            (EventRefKind.SUBJECT, subject.id),
+            *[(EventRefKind.PARTICLE, pid) for pid in relinked],
+        ],
+        payload=payload,
+    )
+    subject_cache.clear(keep_negative=True)
+    return relinked
+
+
+async def anchor_work_subject(
+    session: AsyncSession,
+    subject_id: str,
+    *,
+    canonical_name: str,
+    ref: ExternalRef,
+    subject_class: str,
+    actor: str,
+    extra_payload: dict[str, Any] | None = None,
+) -> str:
+    """Give a stored Subject its change or release identity.
+
+    Sets the canonical name, the ``work`` ref and the class. A former name
+    becomes an alias, so a lookup by it still finds the Subject. Records one
+    ``SUBJECT_RECLASSIFIED`` event whose payload holds the Subject as it was,
+    which :func:`restore_anchored_subject` reads. Caller commits.
+
+    Returns:
+        The event id.
+
+    Raises:
+        ValueError: The Subject does not exist, or another Subject holds the ref.
+    """
+    row = await session.get(SubjectRow, subject_id)
+    if row is None:
+        raise ValueError(f"Subject {subject_id} not found")
+    holder = await find_by_external_ref(session, ref.namespace, ref.id)
+    if holder is not None and holder.id != subject_id:
+        raise ValueError(f"Subject {holder.id} already holds {ref.namespace}:{ref.id}")
+    before = row.to_model()
+    refs: list[dict[str, Any]] = json.loads(row.external_ids_json)
+    if not any(r.get("namespace") == ref.namespace and r.get("id") == ref.id for r in refs):
+        refs.append(ref.model_dump(mode="json"))
+        row.external_ids_json = json.dumps(refs)
+    aliases: list[str] = json.loads(row.aliases_json)
+    if before.canonical_name != canonical_name and before.canonical_name.lower() not in {
+        a.lower() for a in aliases
+    }:
+        aliases = [*aliases, before.canonical_name]
+    aliases = [a for a in aliases if a.lower() != canonical_name.lower()]
+    row.canonical_name = canonical_name
+    row.subject_class = subject_class
+    await _set_aliases(session, row, aliases)
+    await session.flush()
+    event = await record_event(
+        session,
+        actor=actor,
+        event_type=OperatorEventType.SUBJECT_RECLASSIFIED,
+        refs=[(EventRefKind.SUBJECT, subject_id)],
+        payload={
+            "rule": "anchor",
+            "previous": subject_record(before),
+            "ref": f"{ref.namespace}:{ref.id}",
+            **(extra_payload or {}),
+        },
+    )
+    subject_cache.clear(keep_negative=True)
+    return event.event_id
+
+
+async def restore_anchored_subject(
+    session: AsyncSession, subject_id: str, previous: Mapping[str, Any], *, actor: str
+) -> None:
+    """Put back the name, refs, aliases and class an anchor replaced.
+
+    Caller commits.
+
+    Raises:
+        ValueError: The Subject no longer exists.
+    """
+    row = await session.get(SubjectRow, subject_id)
+    if row is None:
+        raise ValueError(f"Subject {subject_id} no longer exists")
+    before = subject_from_record(previous, default_actor=actor)
+    row.canonical_name = before.canonical_name
+    row.subject_class = before.subject_class
+    row.external_ids_json = json.dumps([r.model_dump(mode="json") for r in before.external_ids])
+    await _set_aliases(session, row, list(before.aliases))
+    await session.flush()
+    subject_cache.clear(keep_negative=True)
 
 
 async def split_subject(
@@ -1635,6 +2001,29 @@ async def list_subject_classes_and_links(
             for r in json.loads(ext_json or "[]")
         ]
         rows.append((subject_class, refs))
+    return rows
+
+
+async def list_linked_subjects(
+    session: AsyncSession, namespace: str, *, active_claims_only: bool = False
+) -> list[tuple[str, str | None, list[ExternalRef]]]:
+    """Each Subject carrying a link in ``namespace``: its id, class and links.
+
+    Read by the class fill and the class-coverage read (§8).
+    ``active_claims_only`` keeps the Subjects at least one ACTIVE claim is
+    about, the population the coverage read counts.
+    """
+    stmt = select(SubjectRow.id, SubjectRow.subject_class, SubjectRow.external_ids_json).where(
+        SubjectRow.external_ids_json.contains(f'"{namespace}"', autoescape=True)
+    )
+    if active_claims_only:
+        count_sq = _active_claim_count_subquery()
+        stmt = stmt.join(count_sq, count_sq.c.subject_id == SubjectRow.id)
+    rows: list[tuple[str, str | None, list[ExternalRef]]] = []
+    for subject_id, subject_class, ext_json in (await session.execute(stmt)).all():
+        refs = _refs_from_json(ext_json)
+        if any(ref.namespace == namespace for ref in refs):
+            rows.append((subject_id, subject_class, refs))
     return rows
 
 

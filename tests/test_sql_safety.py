@@ -116,3 +116,38 @@ class TestPrefixSearchRespectsEscape:
 def test_like_escape_constant_is_backslash() -> None:
     # Smoke check: callers that pass `escape=LIKE_ESCAPE` rely on this.
     assert LIKE_ESCAPE == "\\"
+
+
+def test_every_like_over_a_value_escapes_it() -> None:
+    """A LIKE-shaped match on anything but a constant names an escape (audit claim B67).
+
+    ``startswith`` and ``contains`` on a column are LIKE matches too, so a path
+    holding ``_`` reached rows outside it.
+    """
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent / "particles"
+    methods = {"like", "ilike", "startswith", "endswith", "contains"}
+    # A module constant with no wildcard of its own to match.
+    constants = {"FILE_SCHEME", "RUNG_KIND_PREFIX", "OWNER_KIND_PREFIX"}
+    checked, bare = 0, []
+    for path in sorted(root.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text("utf-8"))):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in methods
+                and isinstance(node.func.value, ast.Attribute)
+                and isinstance(node.func.value.value, ast.Name)
+                and node.func.value.value.id.endswith("Row")
+            ):
+                continue
+            checked += 1
+            names = {n.id for a in node.args for n in ast.walk(a) if isinstance(n, ast.Name)}
+            if names <= constants | {"json", "REFERENCE_MARKER", "ORIGIN_KEY"}:
+                continue
+            if not {k.arg for k in node.keywords} & {"escape", "autoescape"}:
+                bare.append(f"{path.relative_to(root)}:{node.lineno}")
+    assert checked > 30, "control: the scan finds the store's LIKE matches"
+    assert bare == []

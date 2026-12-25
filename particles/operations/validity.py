@@ -41,12 +41,14 @@ from particles.core.validity import (
     VALID_FROM_CONFIDENCE_KEY,
     VALID_FROM_CUE_KEY,
     ProseAnchor,
+    ProseSkip,
     ValidFromBasis,
     anchor_from_prose,
     prose_rule_digest,
 )
 from particles.corpus.harvest_marks import harness_session_source, is_owner_harvest
 from particles.corpus.store import get_entry, list_entry_tag_rows, set_snapshots_published_at
+from particles.db import write_transaction
 from particles.store.event_store import EventRefKind, OperatorEventType, record_event
 from particles.store.particle_store import (
     ValidityRecordRow,
@@ -148,6 +150,66 @@ class RegenerateSummary:
         }
 
 
+async def _apply_anchor(
+    session: AsyncSession,
+    row: ValidityRecordRow,
+    anchor: ProseAnchor | ProseSkip,
+    rule: str,
+    summary: RegenerateSummary,
+    skipped: Counter[str],
+    by_basis: Counter[str],
+    by_kind: Counter[str],
+) -> None:
+    """Write one claim's prose default, or clear a stale one, and count it."""
+    try:
+        if isinstance(anchor, ProseAnchor):
+            if anchor.valid_kind is ValidKind.EVENT and row.valid_until is not None:
+                # A moment has one end: an EVENT cue on a claim that carries a
+                # boundary reads as the span's start.
+                kind = ValidKind.STATE
+            else:
+                kind = anchor.valid_kind
+            written = await set_validity_record(
+                session,
+                row.particle_id,
+                valid_from=anchor.valid_from,
+                valid_kind=kind,
+                basis=anchor.basis.value,
+                cue=anchor.cue,
+                granularity=anchor.granularity,
+                rule=rule,
+                preserve=PRESERVED_BASES,
+            )
+            if written:
+                summary.set += 1
+                by_basis[anchor.basis.value] += 1
+                by_kind[kind.value] += 1
+            else:
+                skipped["preserved"] += 1
+        elif row.valid_from is not None:
+            # A stale default whose prose no longer anchors: cleared, so the
+            # claim reads as undated rather than as placed by a rule that no
+            # longer exists.
+            written = await set_validity_record(
+                session,
+                row.particle_id,
+                valid_from=None,
+                valid_kind=None,
+                basis="",
+                preserve=PRESERVED_BASES,
+            )
+            if written:
+                summary.cleared += 1
+            else:
+                skipped["preserved"] += 1
+        else:
+            skipped[anchor.reason] += 1
+    except ValueError as exc:
+        summary.failed += 1
+        summary.failed_ids.append(row.particle_id)
+        log.warning("validity: %s", exc)
+
+
 async def regenerate_validity(
     session: AsyncSession,
     *,
@@ -164,9 +226,10 @@ async def regenerate_validity(
     ``set_validity_record`` (which re-reads the row and preserves a stated or
     operator value recorded since), a skip is counted by reason, and a stale
     default whose prose no longer yields an anchor is cleared. Commits every
-    ``validity_backfill.commit_interval`` rows and once at the end, so an
-    interrupt costs seconds. A dry run reports the scope and the census and
-    writes nothing.
+    ``validity_backfill.commit_interval`` rows, each chunk in its own write
+    transaction under the writer lock, so an interrupt costs
+    seconds and the caller's session need not hold the lock. A dry run
+    reports the scope and the census and writes nothing.
     """
     rule = prose_rule_digest()
     rows = await get_validity_records(session)
@@ -195,60 +258,31 @@ async def regenerate_validity(
 
     interval = get_config().validity_backfill.commit_interval
     cap = len(scope) if not limit else min(limit, len(scope))
+    pending: list[tuple[ValidityRecordRow, ProseAnchor | ProseSkip]] = []
+
+    async def _flush() -> None:
+        # One write transaction per chunk, under the writer lock: a
+        # concurrent writer waits for at most one chunk, and an interrupt
+        # loses one.
+        async with write_transaction(session):
+            for row, anchor in pending:
+                await _apply_anchor(session, row, anchor, rule, summary, skipped, by_basis, by_kind)
+        pending.clear()
+
     for done, row in enumerate(scope[:cap], start=1):
+        # Decided outside the lock: the cue rules are pure. An undated claim
+        # whose prose names no anchor writes nothing, so it takes no lock.
         anchor = anchor_from_prose(row.content)
-        try:
-            if isinstance(anchor, ProseAnchor):
-                if anchor.valid_kind is ValidKind.EVENT and row.valid_until is not None:
-                    # A moment has one end: an EVENT cue on a claim that
-                    # carries a boundary reads as the span's start.
-                    kind = ValidKind.STATE
-                else:
-                    kind = anchor.valid_kind
-                written = await set_validity_record(
-                    session,
-                    row.particle_id,
-                    valid_from=anchor.valid_from,
-                    valid_kind=kind,
-                    basis=anchor.basis.value,
-                    cue=anchor.cue,
-                    granularity=anchor.granularity,
-                    rule=rule,
-                    preserve=PRESERVED_BASES,
-                )
-                if written:
-                    summary.set += 1
-                    by_basis[anchor.basis.value] += 1
-                    by_kind[kind.value] += 1
-                else:
-                    skipped["preserved"] += 1
-            elif row.valid_from is not None:
-                # A stale default whose prose no longer anchors: cleared, so
-                # the claim reads as undated rather than as placed by a rule
-                # that no longer exists.
-                written = await set_validity_record(
-                    session,
-                    row.particle_id,
-                    valid_from=None,
-                    valid_kind=None,
-                    basis="",
-                    preserve=PRESERVED_BASES,
-                )
-                if written:
-                    summary.cleared += 1
-                else:
-                    skipped["preserved"] += 1
-            else:
-                skipped[anchor.reason] += 1
-        except ValueError as exc:
-            summary.failed += 1
-            summary.failed_ids.append(row.particle_id)
-            log.warning("validity: %s", exc)
+        if isinstance(anchor, ProseSkip) and row.valid_from is None:
+            skipped[anchor.reason] += 1
+        else:
+            pending.append((row, anchor))
+            if len(pending) >= interval:
+                await _flush()
         if progress is not None:
             progress(f"{done}/{cap} {row.particle_id[:8]}")
-        if done % interval == 0:
-            await session.commit()
-    await session.commit()
+    if pending:
+        await _flush()
     summary.skipped, summary.by_basis, summary.by_kind = (
         dict(skipped),
         dict(by_basis),
@@ -256,11 +290,6 @@ async def regenerate_validity(
     )
     summary.census = _census(await get_validity_records(session), rule).as_dict()
     return summary
-
-
-async def validity_census(session: AsyncSession) -> ValidityCensus:
-    """The coverage census alone (acceptance item 3)."""
-    return _census(await get_validity_records(session), prose_rule_digest())
 
 
 @dataclass(frozen=True)

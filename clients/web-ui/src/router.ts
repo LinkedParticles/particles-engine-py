@@ -8,6 +8,7 @@
  * reaches the server.
  *
  *   /app#/curate
+ *   /app#/curate?card=inconsistency:…   (one card, GET /curation/cards/{key})
  *   /app#/query?q=is+Pluto+a+planet
  *   /app#/browse?scope=subject&subject_id=…&as_of=…
  *   /app#/settings
@@ -62,9 +63,38 @@ export function routeHash(name: RouteName, params?: URLSearchParams | Record<str
   return `#/${name}${qs ? `?${qs}` : ""}`;
 }
 
-/** Navigate by setting location.hash (fires hashchange → the app re-renders). */
+/**
+ * The address an operator's own press in this app asked for, until it renders.
+ *
+ * An address alone is not a request: any page can open `/app#/query?q=…`, or
+ * move a window it opened to one, and the app holds the saved key. A route
+ * that spends on arrival (the query, and the scopes that re-run retrieval)
+ * runs only when `takeAsked` says the operator asked for it here, and
+ * otherwise fills its form and waits.
+ */
+let asked: string | null = null;
+
+/** Record a press that is about to open `hash` in this window. */
+export function markAsked(hash: string): void {
+  asked = hash;
+}
+
+/** Whether the operator asked for the address showing now. Answers once. */
+export function takeAsked(): boolean {
+  const was = asked !== null && asked === window.location.hash;
+  asked = null;
+  return was;
+}
+
+/**
+ * Navigate by setting location.hash (fires hashchange → the app re-renders).
+ * Call it from a press, never while rendering a route: it vouches that the
+ * operator asked for the address.
+ */
 export function navigate(name: RouteName, params?: URLSearchParams | Record<string, string>): void {
-  window.location.hash = routeHash(name, params);
+  const hash = routeHash(name, params);
+  markAsked(hash);
+  window.location.hash = hash;
 }
 
 /** Current route from the live location. */

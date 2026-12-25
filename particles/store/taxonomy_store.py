@@ -251,37 +251,13 @@ async def expand_tags(
 async def link_particle_to_tags(session: AsyncSession, particle_id: str, tags: list[str]) -> None:
     """Write the edge rows for a newly inserted particle's tags. Does not flush.
 
-    The insert-time counterpart of ``set_particle_tags``: ``insert_particle``
+    The insert-time counterpart of :func:`add_particle_tags`: ``insert_particle``
     persists ``Particle.tags`` into ``ParticleRow.tags_json`` and calls this so
     the edge table that tag-filtered reads use agrees with it. Duplicate tags
     collapse to one edge (the edge table is keyed on ``(particle_id, tag)``).
     """
     for tag in dict.fromkeys(tags):
         session.add(ParticleTagEdgeRow(particle_id=particle_id, tag=tag))
-
-
-async def set_particle_tags(session: AsyncSession, particle_id: str, tags: list[str]) -> None:
-    """Replace the particle's tags (canonical JSON + edge table) in one shot.
-
-    Both representations stay consistent: ``ParticleRow.tags_json`` is the
-    canonical list (round-tripped to ``Particle.tags``), and the edge
-    table is rebuilt for this particle.
-    """
-    from particles.store.particle_store import ParticleRow
-
-    row = await session.get(ParticleRow, particle_id)
-    if row is None:
-        raise ValueError(f"Particle {particle_id} not found")
-
-    deduped = list(dict.fromkeys(tags))  # preserve order, drop dupes
-    row.tags_json = json.dumps(deduped) if deduped else None
-
-    await session.execute(
-        delete(ParticleTagEdgeRow).where(ParticleTagEdgeRow.particle_id == particle_id)
-    )
-    for tag in deduped:
-        session.add(ParticleTagEdgeRow(particle_id=particle_id, tag=tag))
-    await session.flush()
 
 
 async def add_particle_tags(

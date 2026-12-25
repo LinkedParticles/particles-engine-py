@@ -322,7 +322,7 @@ def _recorded_add(command: Path) -> list[str]:
 
 def test_remove_replays_no_executable_in_a_directory_others_may_write(tmp_path: Path) -> None:
     """The replay refuses an executable whose directory any account may write in (W69)."""
-    from particles.api.cli.init import _is_recorded_mcp_add
+    from particles.api.cli.init import _recorded_mcp_add
 
     shared = tmp_path / "shared"
     shared.mkdir()
@@ -331,7 +331,7 @@ def test_remove_replays_no_executable_in_a_directory_others_may_write(tmp_path: 
     exe.write_text("#!/bin/sh\n")
     exe.chmod(0o755)
     try:
-        assert not _is_recorded_mcp_add(_recorded_add(exe), "particles")
+        assert _recorded_mcp_add(_recorded_add(exe), "particles") is None
     finally:
         shared.chmod(0o755)
 

@@ -1048,7 +1048,9 @@ def lock_entries(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     entries: list[str] = []
 
     @asynccontextmanager
-    async def _recording_lock(store: Any = "default") -> AsyncIterator[None]:
+    async def _recording_lock(
+        store: Any = "default", *, bounded: bool = False
+    ) -> AsyncIterator[None]:
         entries.append(str(store))
         yield
 

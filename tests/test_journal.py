@@ -202,10 +202,11 @@ class TestJournalPrompt:
     def test_prompt_carries_the_reference_rule(self) -> None:
         # Shared with the general extractor (0.16.0): a claim written from
         # "my flat" or "last month" must name what the entry says they are.
+        from particles.extraction.components import assemble_prompt
         from particles.extraction.general import REFERENCE_RULE
-        from particles.extraction.journal import _build_journal_prompt
+        from particles.extraction.journal import journal_prompt_components
 
-        prompt = _build_journal_prompt()
+        prompt = assemble_prompt(journal_prompt_components())
         assert REFERENCE_RULE in prompt
         # No reference date is passed on this path, so no unfilled placeholder.
         assert "{reference_date}" not in prompt
@@ -315,14 +316,13 @@ async def test_pipeline_writes_narrative_graph(db_session: AsyncSession) -> None
     import anthropic
 
     from particles import embeddings as ep
+    from particles.core.schema import RelationType
     from particles.corpus.deposit import deposit_text
     from particles.ingest.pipeline import extract_snapshot
     from particles.llm import set_client
-    from particles.operations.narrative import (
-        get_narrative_constituents,
-        get_narrative_sequence,
-    )
+    from particles.operations.narrative import get_narrative_sequence
     from particles.store.particle_store import get_active_particles_for_entry
+    from particles.store.relation_store import get_incoming
 
     mock_content = MagicMock()
     mock_content.text = _journal_payload()
@@ -359,9 +359,9 @@ async def test_pipeline_writes_narrative_graph(db_session: AsyncSession) -> None
     narrative_id = narratives[0].id
 
     # PART_OF: every claim is a constituent of the narrative.
-    constituents = await get_narrative_constituents(db_session, narrative_id)
+    constituents = await get_incoming(db_session, narrative_id, RelationType.PART_OF)
     assert len(constituents) == 3
-    assert narrative_id not in {c.id for c in constituents}
+    assert narrative_id not in constituents
 
     # SEQUENCE_IN: constituents come back in document order.
     sequence = await get_narrative_sequence(db_session, narrative_id)

@@ -75,6 +75,12 @@ def _streamify(resp: MagicMock) -> AsyncMock:
     return cm
 
 
+def _answers(resp: MagicMock, url: str) -> None:
+    """Give a response mock the URL it was asked for, as an answer with no redirect has."""
+    if isinstance(getattr(resp, "url", None), Mock):
+        resp.url = httpx.URL(url)
+
+
 def _payload_bytes(decoder: Any) -> bytes:
     """The JSON bytes of the payload a test gave a response's ``.json`` mock."""
     if not isinstance(decoder, Mock):
@@ -124,11 +130,27 @@ def set_capped_responses(
     if router is not None:
 
         def _stream(_method: str, url: str, *_a: Any, **_k: Any) -> AsyncMock:
-            return _streamify(router(url))
+            resp = router(url)
+            _answers(resp, url)
+            return _streamify(resp)
 
         client.stream = MagicMock(side_effect=_stream)
     elif side_effect is not None:
-        client.stream = MagicMock(side_effect=[_streamify(r) for r in side_effect])
+        streams = iter([(r, _streamify(r)) for r in side_effect])
+
+        def _next(_method: str, url: str, *_a: Any, **_k: Any) -> AsyncMock:
+            resp, stream = next(streams)
+            _answers(resp, url)
+            return stream
+
+        client.stream = MagicMock(side_effect=_next)
     else:
         assert return_value is not None, "pass return_value, side_effect, or router"
-        client.stream = MagicMock(return_value=_streamify(return_value))
+        only = return_value
+        stream = _streamify(only)
+
+        def _same(_method: str, url: str, *_a: Any, **_k: Any) -> AsyncMock:
+            _answers(only, url)
+            return stream
+
+        client.stream = MagicMock(side_effect=_same)

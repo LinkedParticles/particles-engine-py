@@ -544,8 +544,8 @@ class TestBatchLookupsPastVariableLimit:
     async def test_snapshot_source_meta(self, db_session: AsyncSession) -> None:
         _entry_ids, snapshot_ids = await self._seed(db_session)
         assert await get_snapshot_source_meta(db_session, snapshot_ids) == {
-            "s-1": (self.PUBLISHED, "author:1"),
-            "s-2": (self.PUBLISHED, "author:2"),
+            "s-1": (self.PUBLISHED, "author:1", "e-1"),
+            "s-2": (self.PUBLISHED, "author:2", "e-2"),
         }
 
     @pytest.mark.asyncio

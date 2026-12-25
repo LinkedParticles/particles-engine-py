@@ -85,6 +85,11 @@ ALLOWED: dict[tuple[str, RelationCreatedBy], RelationEventSite] = {
     ("operations/links_suggest.py", RelationCreatedBy.LLM_JUDGE): (
         RelationEventSite.CREATE_RELATION_VERDICT
     ),
+    # a restatement from another source, linked on an admitted
+    # judge's SAME verdict after extraction and in consolidation.
+    ("operations/restated_links.py", RelationCreatedBy.LLM_JUDGE): (
+        RelationEventSite.CREATE_RELATION_VERDICT
+    ),
     # `links dedup --apply` and its re-read variant:
     # one DUPLICATES_MERGED event per group, naming every member.
     ("operations/links_suggest.py", RelationCreatedBy.EXACT_DUPLICATE): (

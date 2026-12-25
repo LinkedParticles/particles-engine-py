@@ -6,7 +6,8 @@
 
 The MCP surface is read-only, so only ``REPORT`` mode is exposed:
 candidate pairs are listed but never LLM-judged or auto-linked. Agents drilling
-into "what duplicates does Subject X have" call this with ``subject_id``; the
+into "what duplicates does Subject X have" call this with ``subject_id``, which
+keeps the pairs with a claim linked to X; the
 ``--llm-judge`` / ``--apply`` resolution workflow lives on the CLI / HTTP API.
 
 Routed through the ``Backend`` seam: in-process locally, against
@@ -23,17 +24,22 @@ async def links_suggest(
     threshold: float | None = None,
     limit: int = 100,
 ) -> dict[str, Any]:
-    """Propose co-evidential candidate pairs within Subjects (read-only).
+    """Propose co-evidential candidate pairs (read-only).
 
-    Within each Subject, ACTIVE particles whose embeddings exceed the
-    similarity threshold and are not already linked CO_EVIDENTIAL are
-    surfaced as candidate pairs for operator review. No LLM call, no
-    mutation — this is the ``REPORT`` mode of ``particles links suggest``.
+    ACTIVE particles whose embeddings exceed the similarity threshold and are
+    not already linked CO_EVIDENTIAL are surfaced as candidate pairs for
+    operator review, whatever Subjects they are linked to. Each pair sits under
+    the first Subject its claims share, or in a cluster with no Subject when
+    they share none (``cross_subject``). No LLM call, no mutation: this is
+    the ``REPORT`` mode of ``particles links suggest``.
 
     Args:
-        subject_id: Restrict to one Subject. ``None`` scans every
-            Subject — prefer passing a ``subject_id`` to keep results focused.
-        threshold: Cosine-similarity floor (0.0–1.0). Defaults to
+        subject_id: Keep the pairs with a claim linked to this Subject.
+            ``None`` scans the whole store; prefer passing a
+            ``subject_id`` to keep results focused.
+        threshold: Cosine-similarity floor, between
+            ``links_suggest.min_threshold`` (0.5 by default) and 1.0; a value
+            outside it is refused. Defaults to
             ``links_suggest.candidate_threshold`` when omitted.
         limit: Maximum candidate pairs to include across all clusters
             (default 100). A ``truncated`` flag is added when the cap fires.

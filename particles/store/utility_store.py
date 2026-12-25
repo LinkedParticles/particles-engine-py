@@ -37,6 +37,7 @@ turns into an additive rank-lift.
 
 from __future__ import annotations
 
+import math
 import uuid
 from datetime import UTC, date, datetime
 from typing import cast
@@ -47,7 +48,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
 from particles.config import get_config
-from particles.core.scoring.utility import reinforcement_score
+from particles.core.scoring.utility import (
+    PressWeight,
+    explicit_press_weight,
+    reinforcement_score,
+)
 from particles.db import Base, _open_sqlite_transaction
 
 _IN_CHUNK = 10_000
@@ -117,9 +122,42 @@ class UtilityEventRow(Base):
     source: Mapped[str] = mapped_column(String, nullable=False, default=SOURCE_MINED)
 
 
-def channel_weight(source: str, explicit_weight: float) -> float:
-    """The read-time weight one event contributes, by channel."""
-    return explicit_weight if source == SOURCE_EXPLICIT else 1.0
+def configured_explicit_weight() -> float:
+    """The weight one explicit press carries under this store's config.
+
+    A pinned ``utility.explicit_weight`` is used as set. Otherwise
+    the weight is derived from ``utility.explicit_target_lift`` and the store's
+    default ``λ``, so a press buys the target lift whatever ``λ`` is.
+    """
+    utility = get_config().utility
+    if utility.explicit_weight is not None:
+        return utility.explicit_weight
+    return explicit_press_weight(utility.explicit_target_lift, utility.default.rank_lift)
+
+
+def explicit_weight_warnings() -> list[str]:
+    """What ``config validate`` says about a pinned press weight."""
+    utility = get_config().utility
+    weight = utility.explicit_weight
+    if weight is None:
+        return []
+    lam = utility.default.rank_lift
+    lift = lam * math.log1p(weight)
+    return [
+        f"utility.explicit_weight is pinned at {weight:g}, so a useful press buys "
+        f"{lift:.3f} of rank-lift at utility.default.rank_lift {lam:g} and moves whenever "
+        "that value is re-tuned. Set utility.explicit_target_lift instead, the lift one "
+        "press should buy, and remove explicit_weight."
+    ]
+
+
+def configured_press_weight() -> PressWeight | None:
+    """The press weight at a candidate ``λ``, for a sweep; ``None`` when pinned."""
+    utility = get_config().utility
+    if utility.explicit_weight is not None:
+        return None
+    target = utility.explicit_target_lift
+    return lambda lam: explicit_press_weight(target, lam)
 
 
 async def record_utility_events(
@@ -232,6 +270,45 @@ async def record_explicit_utility_event(
     return True
 
 
+async def get_reinforcement_parts(
+    session: AsyncSession,
+    particle_ids: list[str],
+    half_life_uses_days: float,
+    now: datetime | None = None,
+) -> dict[str, tuple[float, float]]:
+    """Return ``{particle_id: (mined, explicit)}``, each a decayed, unweighted count.
+
+    The two channels kept apart: ``mined`` is
+    ``Σ 0.5^(age/half_life)`` over mined events, ``explicit`` the same over
+    explicit presses. :func:`get_reinforcement_scores` weights and adds them; a
+    sweep that holds a press's lift re-weights ``explicit`` at each candidate
+    ``λ``. A belief with no events is absent.
+    """
+    if not particle_ids:
+        return {}
+    by_particle: dict[str, tuple[list[tuple[datetime, float]], list[tuple[datetime, float]]]] = {}
+    for start in range(0, len(particle_ids), _IN_CHUNK):
+        rows = (
+            await session.execute(
+                select(
+                    UtilityEventRow.particle_id,
+                    UtilityEventRow.observed_at,
+                    UtilityEventRow.source,
+                ).where(UtilityEventRow.particle_id.in_(particle_ids[start : start + _IN_CHUNK]))
+            )
+        ).all()
+        for pid, observed, source in rows:
+            mined, explicit = by_particle.setdefault(pid, ([], []))
+            (explicit if source == SOURCE_EXPLICIT else mined).append((observed, 1.0))
+    return {
+        pid: (
+            reinforcement_score(mined, half_life_uses_days, now),
+            reinforcement_score(explicit, half_life_uses_days, now),
+        )
+        for pid, (mined, explicit) in by_particle.items()
+    }
+
+
 async def get_reinforcement_scores(
     session: AsyncSession,
     particle_ids: list[str],
@@ -255,30 +332,27 @@ async def get_reinforcement_scores(
         half_life_uses_days: Reinforcement half-life (a lens judgment).
         now: Override for current time (used in tests).
         explicit_weight: What one explicit gesture is worth relative to
-            one mined event; defaults to ``utility.explicit_weight`` from config.
+            one mined event; defaults to :func:`configured_explicit_weight`.
     """
-    if not particle_ids:
-        return {}
-    weight = (
-        explicit_weight if explicit_weight is not None else get_config().utility.explicit_weight
+    weight = explicit_weight if explicit_weight is not None else configured_explicit_weight()
+    parts = await get_reinforcement_parts(session, particle_ids, half_life_uses_days, now)
+    return {pid: mined + weight * explicit for pid, (mined, explicit) in parts.items()}
+
+
+async def used_particle_ids_since(session: AsyncSession, cutoff: datetime) -> set[str]:
+    """The beliefs that carry a utility event, mined or explicit, at or after ``cutoff``.
+
+    A yes or no per belief: the curation queue's reach read. It
+    reads no weight and no session.
+    """
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=UTC)
+    rows = await session.execute(
+        select(UtilityEventRow.particle_id)
+        .where(UtilityEventRow.observed_at >= cutoff.astimezone(UTC))
+        .distinct()
     )
-    by_particle: dict[str, list[tuple[datetime, float]]] = {}
-    for start in range(0, len(particle_ids), _IN_CHUNK):
-        rows = (
-            await session.execute(
-                select(
-                    UtilityEventRow.particle_id,
-                    UtilityEventRow.observed_at,
-                    UtilityEventRow.source,
-                ).where(UtilityEventRow.particle_id.in_(particle_ids[start : start + _IN_CHUNK]))
-            )
-        ).all()
-        for pid, observed, source in rows:
-            by_particle.setdefault(pid, []).append((observed, channel_weight(source, weight)))
-    return {
-        pid: reinforcement_score(events, half_life_uses_days, now)
-        for pid, events in by_particle.items()
-    }
+    return {particle_id for (particle_id,) in rows}
 
 
 async def clear_utility_events(session: AsyncSession, source: str | None = None) -> int:

@@ -47,6 +47,45 @@ from tests._client_fixtures import (  # noqa: F401
     reset_client_state,
     restore_logger_levels,
 )
+from tests._seam_guard import SeamGuard
+
+_SEAM_GUARD = SeamGuard()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item: pytest.Item) -> Generator[None, None, None]:
+    """Record the ``particles`` functions before any fixture can patch them."""
+    _SEAM_GUARD.record()
+    return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(
+    item: pytest.Item, nextitem: pytest.Item | None
+) -> Generator[None, None, None]:
+    """Fail a test whose teardown left a ``particles`` function replaced.
+
+    Runs after every fixture has torn down, so whatever ``monkeypatch``,
+    ``unittest.mock.patch`` and the fixtures' own cleanup put back is already
+    back. A function still replaced here stays replaced for every later test on
+    the worker, so the guard restores it and fails this test, the one that
+    leaked it (``tests/_seam_guard.py``). The restore runs even when a
+    fixture's own teardown raised, so that error is reported and the leak still
+    goes no further.
+    """
+    try:
+        result = yield
+    finally:
+        leaked = _SEAM_GUARD.restore_leaks()
+    if leaked:
+        pytest.fail(
+            "teardown left these functions replaced (restored now): "
+            + ", ".join(leaked)
+            + ". Patch a seam through one undo stack: monkeypatch in the fixture"
+            " as well as the test, never unittest.mock.patch around a yield.",
+            pytrace=False,
+        )
+    return result
 
 
 @pytest.fixture(scope="module", autouse=True)

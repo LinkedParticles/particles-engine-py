@@ -800,3 +800,67 @@ async def test_batch_that_sent_no_temperature_does_not_learn(
     assert out == [None] * 4
     assert client.messages.batches.create.call_count == 1
     assert _NO_TEMPERATURE_MODEL not in _TEMPERATURE_UNSUPPORTED
+
+
+# ---------------------------------------------------------------------------
+# would_batch and the seam's failure report
+# ---------------------------------------------------------------------------
+
+
+def test_would_batch_applies_complete_manys_own_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _batch_config(tmp_path, monkeypatch, min_requests=4)
+    assert llm.would_batch("verification", 4) is True
+    assert llm.would_batch("verification", 3) is False
+    _batch_config(tmp_path, monkeypatch, enabled=False, min_requests=4)
+    assert llm.would_batch("verification", 40) is False
+
+
+def test_would_batch_is_false_inside_a_spent_batch_wait_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from particles.llm.batch_budget import BatchWaitBudget, batch_wait_budget
+
+    _batch_config(tmp_path, monkeypatch, min_requests=1)
+    with batch_wait_budget(BatchWaitBudget(budget_seconds=10.0, min_remaining_seconds=5.0)) as b:
+        b.charge(9.0, requests=1, cut_short=False)
+        assert llm.would_batch("verification", 10) is False
+
+
+@pytest.mark.asyncio
+async def test_llm_call_many_reports_why_each_request_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from particles.llm.breaker import _llm_call_many
+    from particles.llm.registry import RequestFailure
+
+    async def served(
+        purpose: str, requests: list[CompletionRequest], **kwargs: Any
+    ) -> tuple[list[str | None], str]:
+        kwargs["failures_out"].extend([None, RequestFailure.EMPTY, RequestFailure.UNAVAILABLE])
+        return ["ok", None, None], "anthropic:m"
+
+    monkeypatch.setattr(llm, "complete_many_with_provider_model", served)
+    failures: list[RequestFailure | None] = []
+    out = await _llm_call_many(_REQUESTS[:3], purpose="verification", failures_out=failures)
+    assert out == ["ok", None, None]
+    assert failures == [None, RequestFailure.EMPTY, RequestFailure.UNAVAILABLE]
+
+
+@pytest.mark.asyncio
+async def test_llm_call_many_reads_a_silent_adapters_none_as_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from particles.llm.breaker import _llm_call_many
+    from particles.llm.registry import RequestFailure
+
+    async def served(
+        purpose: str, requests: list[CompletionRequest], **kwargs: Any
+    ) -> tuple[list[str | None], str]:
+        return ["ok", None], "local:m"
+
+    monkeypatch.setattr(llm, "complete_many_with_provider_model", served)
+    failures: list[RequestFailure | None] = []
+    await _llm_call_many(_REQUESTS[:2], purpose="verification", failures_out=failures)
+    assert failures == [None, RequestFailure.UNAVAILABLE]

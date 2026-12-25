@@ -26,12 +26,24 @@ from particles.core.probe_verdict import ProbeKind, VerdictKey
 from particles.core.rung_ladder import RungStamp
 from particles.db import write_transaction
 from particles.store.probe_verdict_store import (
+    RecordedReading,
+    all_verdicts,
+    lookup_readings,
     lookup_verdicts,
     record_rung_verdicts,
     record_verdicts,
 )
 
-__all__ = ["model_label", "recall", "recording_suspended", "remember", "remember_rungs"]
+__all__ = [
+    "RecordedReading",
+    "model_label",
+    "recall",
+    "recall_all",
+    "recall_readings",
+    "recording_suspended",
+    "remember",
+    "remember_rungs",
+]
 
 #: False inside :func:`recording_suspended`: the ledger is read, never written.
 _RECORDING: ContextVar[bool] = ContextVar("particles_probe_ledger_recording", default=True)
@@ -67,6 +79,20 @@ async def recall(
     return await lookup_verdicts(session, kind, prompt_hash, keys)
 
 
+async def recall_all(
+    session: AsyncSession, kind: ProbeKind, prompt_hash: str
+) -> dict[VerdictKey, bool]:
+    """Every verdict recorded under ``prompt_hash``: :func:`recall` without the key list."""
+    return await all_verdicts(session, kind, prompt_hash)
+
+
+async def recall_readings(
+    session: AsyncSession, kind: ProbeKind, prompt_hash: str, keys: Iterable[VerdictKey]
+) -> dict[VerdictKey, RecordedReading]:
+    """:func:`recall` with each verdict's recorded reason, model and time."""
+    return await lookup_readings(session, kind, prompt_hash, keys)
+
+
 async def remember(
     session: AsyncSession,
     kind: ProbeKind,
@@ -76,12 +102,14 @@ async def remember(
     purpose: str,
     rung: RungStamp | None = None,
     temperature: str | None = None,
+    answers: Mapping[VerdictKey, str] | None = None,
 ) -> int:
     """Record fresh verdicts and commit them under the writer lock.
 
     ``rung`` stamps the rows with the ladder rung that asked.
     ``temperature`` is what the answering calls sent, as the caller's
     :func:`particles.llm.observe_sampling` block saw it.
+    ``answers`` is each verdict's reason, kept in the row.
 
     Committed at once, so a pass that stops part-way (the breaker opened, the
     process died) keeps what it paid for. Anything the session holds
@@ -99,6 +127,7 @@ async def remember(
             model=model_label(purpose),
             rung=rung,
             temperature=temperature,
+            answers=answers,
         )
 
 

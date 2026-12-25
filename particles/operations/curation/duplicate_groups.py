@@ -135,12 +135,19 @@ def group_pairs(
     rank: Mapping[str, ElectionKey],
     rulings: GroupRulings,
     subject_names: Mapping[str, str] | None = None,
+    members: Iterable[str] = (),
+    subjects: Mapping[str, Sequence[str]] | None = None,
 ) -> list[CurationCard]:
     """One ``duplicate_group`` card per connected group of unwithheld pairs (§1).
 
     ``linked`` maps a claim to its ``CO_EVIDENTIAL`` component, so claims an
     earlier ``merge`` joined are one node. ``rank`` holds each claim's election
     key; a claim without one ranks after every claim with one, by id.
+    ``members`` are claims a card already showed: each is shown again with
+    its node, though no edge names it, because a built card's ``pairs`` omit
+    the pairs inside a linked set. ``subjects`` maps a claim to the Subjects it
+    is linked to; a card's ``subject_ids`` are its pairs' Subjects, then every
+    other Subject a member holds. Without it, only the pairs'.
     """
     kept = [
         e for e in edges if not withheld(e.a, e.b) and node_of(e.a, linked) != node_of(e.b, linked)
@@ -167,6 +174,8 @@ def group_pairs(
     for e in edges:
         for pid in (e.a, e.b):
             claims_of.setdefault(node_of(pid, linked), set()).add(pid)
+    for pid in members:
+        claims_of.setdefault(node_of(pid, linked), set()).add(pid)
     cards = [
         _card(
             group,
@@ -177,6 +186,7 @@ def group_pairs(
             rank=rank,
             rulings=rulings,
             subject_names=subject_names or {},
+            subjects=subjects or {},
         )
         for group in by_root.values()
     ]
@@ -197,6 +207,7 @@ def _card(
     rank: Mapping[str, ElectionKey],
     rulings: GroupRulings,
     subject_names: Mapping[str, str],
+    subjects: Mapping[str, Sequence[str]],
 ) -> CurationCard:
     """The card for one component's edges and the claims its nodes hold."""
     members = sorted(claims, key=lambda p: sort_key(p, rank))
@@ -216,22 +227,18 @@ def _card(
 
     ordered = [survivor_node] + sorted((n for n in nodes if n != survivor_node), key=node_order)
     particle_ids = [pid for node in ordered for pid in nodes[node]]
-    subject_ids = list(dict.fromkeys(e.subject_id for e in edges if e.subject_id))
-    sims = [e.similarity for e in edges]
-    names = [subject_names.get(s, s) for s in subject_ids[:2]]
-    where = " in " + ", ".join(f"'{n}'" for n in names) if names else ""
-    if len(subject_ids) > 2:
-        where += f" and {len(subject_ids) - 2} more"
-    span = f"{min(sims):.2f}" if min(sims) == max(sims) else f"{min(sims):.2f}–{max(sims):.2f}"
+    subject_ids = list(
+        dict.fromkeys(
+            [e.subject_id for e in edges if e.subject_id]
+            + [sid for pid in particle_ids for sid in subjects.get(pid, ())]
+        )
+    )
     pairs = sorted(edges, key=lambda e: (e.a, e.b))
     return CurationCard(
         kind=CardKind.DUPLICATE_GROUP,
         particle_ids=particle_ids,
         subject_ids=subject_ids,
-        diagnostic=(
-            f"{len(particle_ids)} possible duplicates{where} "
-            f"({len(pairs)} similar pair{'s' if len(pairs) != 1 else ''}, similarity {span})"
-        ),
+        diagnostic=group_diagnostic(len(particle_ids), pairs, subject_ids, subject_names),
         suggested_gestures=gestures_for(CardKind.DUPLICATE_GROUP),
         verdict=_group_verdict(pairs),
         pairs=pairs,
@@ -239,6 +246,51 @@ def _card(
         prior_rulings=rulings.restricted(particle_ids) or None,
         survivor_id=survivor,
     )
+
+
+def group_diagnostic(
+    members: int,
+    pairs: Sequence[DuplicateEdge],
+    subject_ids: Sequence[str],
+    subject_names: Mapping[str, str],
+) -> str:
+    """A group card's line: how many members, where, how many pairs, how similar."""
+    names = [subject_names.get(s, s) for s in subject_ids[:2]]
+    where = " in " + ", ".join(f"'{n}'" for n in names) if names else ""
+    if len(subject_ids) > 2:
+        where += f" and {len(subject_ids) - 2} more"
+    sims = [e.similarity for e in pairs]
+    span = f"{min(sims):.2f}" if min(sims) == max(sims) else f"{min(sims):.2f}–{max(sims):.2f}"
+    # say when claims were filed under different Subjects.
+    crossed = sum(e.cross_subject for e in pairs)
+    apart = ""
+    if crossed:
+        apart = (
+            ", filed under different subjects"
+            if crossed == len(pairs)
+            else f", {crossed} of them across subjects"
+        )
+    return (
+        f"{members} possible duplicates{where} "
+        f"({len(pairs)} similar pair{'s' if len(pairs) != 1 else ''}, similarity {span}{apart})"
+    )
+
+
+def cross_subject_counts(cards: Iterable[CurationCard]) -> dict[str, int]:
+    """The carded pairs whose sides share no Subject, and the groups holding one.
+
+    Read off a collection's ``duplicate_group`` cards, so a stored collection
+    and a live one count the same way. A collection built before the pairs
+    carried the flag counts none.
+    """
+    pairs = groups = 0
+    for card in cards:
+        if card.kind is not CardKind.DUPLICATE_GROUP:
+            continue
+        crossed = sum(e.cross_subject for e in card.pairs or [])
+        pairs += crossed
+        groups += bool(crossed)
+    return {"pairs": pairs, "groups": groups}
 
 
 def _group_verdict(pairs: list[DuplicateEdge]) -> DuplicateVerdict | None:
@@ -262,18 +314,25 @@ def regroup(
     rulings: GroupRulings,
     rank: Mapping[str, ElectionKey] | None = None,
     withheld: Callable[[str, str], bool] | None = None,
+    subject_names: Mapping[str, str] | None = None,
+    subjects: Mapping[str, Sequence[str]] | None = None,
 ) -> CurationCard | None:
     """A served group card with post-build links, rulings and retirements applied (§6).
 
     Pairs with a member outside ``active`` (when given) or a pair a ruling
     withholds drop out, and members since linked become one node. The card
-    keeps the component holding its survivor, so a split's named side waits
-    for the next build. ``None`` when fewer than two nodes remain. When the
-    survivor itself has gone, ``rank`` (the election keys of the remaining
-    members) decides which component stands; without it the card's own order
-    does. Leverage and the diagnostic are the build's. The input is not
+    keeps the component holding its survivor, so the side of a split without
+    the survivor waits for the next build, unless that component no longer
+    holds two nodes: then another component stands, chosen and elected by the card's own order, and
+    the card takes its survivor and key. ``None`` when fewer than two nodes
+    remain. When the survivor itself has gone, ``rank`` (the election keys of
+    the remaining members) decides which component stands; without it the
+    card's own order does. Leverage is the build's; the
+    diagnostic is the regrouped card's, its subjects named from
+    ``subject_names`` (ids where a name is missing). The input is not
     mutated. ``withheld`` defaults to the rulings' own reading; the shell
     passes one that also reads the old ``duplicate_pair`` keys (§5).
+    ``subjects`` is :func:`group_pairs`'.
     """
     order = {pid: i for i, pid in enumerate(card.particle_ids)}
     edges = [e for e in card.pairs or [] if active is None or (e.a in active and e.b in active)]
@@ -287,7 +346,13 @@ def regroup(
     else:
         keys = {pid: (False, None, None, f"{i:09d}") for pid, i in order.items()}
     cards = group_pairs(
-        edges, linked=linked, withheld=withheld or rulings.withholds, rank=keys, rulings=rulings
+        edges,
+        linked=linked,
+        withheld=withheld or rulings.withholds,
+        rank=keys,
+        rulings=rulings,
+        members=[pid for pid in card.particle_ids if active is None or pid in active],
+        subjects=subjects,
     )
     if not cards:
         return None
@@ -311,8 +376,57 @@ def regroup(
             "survivor_id": chosen.survivor_id,
             "subject_ids": chosen.subject_ids,
             "verdict": chosen.verdict,
+            "diagnostic": group_diagnostic(
+                len(chosen.particle_ids),
+                chosen.pairs or [],
+                chosen.subject_ids,
+                subject_names or {},
+            ),
             "particles": [],
         }
+    )
+
+
+def split_reply(
+    served: CurationCard, classes: Sequence[Sequence[str]], after: CurationCard | None
+) -> str:
+    """The reply to a ``split`` on ``served``: what the queue now shows.
+
+    ``classes`` is the ruling, the named set first; ``after`` is the card the
+    queue serves for the same stored group once the ruling is recorded, or
+    ``None``. The card keeps the side holding its survivor, or passes to
+    another part under a new key, so the reply names what the
+    card now holds and its key rather than implying the named claims left it.
+    """
+    head = (
+        f"Split {len(classes[0])} belief(s) off {served.key}; the two sides are never "
+        "grouped together again."
+    )
+    if after is None:
+        return (
+            f"{head} No part of the group has a pair left to ask about, so the card leaves "
+            "the queue."
+        )
+    kept = set(after.particle_ids)
+    rest = {pid for pid in served.particle_ids if pid not in kept}
+    linked = {pid: frozenset(s) for s in served.linked_sets or [] for pid in s}
+    ruling = GroupRulings((tuple(frozenset(c) for c in classes),))
+    waiting = group_pairs(
+        [e for e in served.pairs or [] if e.a in rest and e.b in rest],
+        linked=linked,
+        withheld=ruling.withholds,
+        rank={},
+        rulings=ruling,
+    )
+    where = "under the same key" if after.key == served.key else f"under {after.key}"
+    then = (
+        "wait for the next build, which groups them on their own"
+        if waiting
+        else "have no pair left to ask about"
+    )
+    return (
+        f"{head} The card now holds {len(kept)} belief(s) {where}; "
+        f"the other {len(rest)} belief(s) of this card {then}."
     )
 
 
@@ -387,4 +501,5 @@ def split_card(
         withheld=lambda _a, _b: False,
         rank=order,
         rulings=rulings,
+        members=card.particle_ids,
     )

@@ -40,6 +40,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.config import get_config
+from particles.corpus.fetch import FetchedSource
 from particles.extraction.reddit import (
     _REDDIT_SHARE_URL_RE,
     _REDDIT_URL_RE,
@@ -53,7 +54,15 @@ from particles.extraction.reddit import (
     _iter_comments,
     _resolve_reddit_redirect,
 )
-from particles.http import ResponseTooLarge, SourceFetchError, get_capped, particles_client
+from particles.http import (
+    OtherHostAnswered,
+    ResponseTooLarge,
+    SourceFetchError,
+    get_capped,
+    particles_client,
+    require_same_host,
+)
+from particles.ingest.importers._author import author_id_for
 
 log = logging.getLogger(__name__)
 
@@ -114,7 +123,7 @@ class RedditImporter:
             return None
         return url
 
-    async def refetch(self, uri_r: str) -> bytes:
+    async def refetch(self, uri_r: str) -> FetchedSource:
         """Fetch the thread again for ``particles corpus refresh``.
 
         The URI-R is the reddit.com permalink, an HTML page, while the stored
@@ -122,7 +131,7 @@ class RedditImporter:
         to fetch the way ``deposit`` does. Archive scores settle about 36 hours
         after posting, and this is how a deposit made before then picks them up.
         """
-        return await _fetch_thread(await _canonical_permalink(uri_r))
+        return _read_thread(await _fetch_thread(await _canonical_permalink(uri_r)))[0]
 
     async def deposit(
         self,
@@ -135,26 +144,10 @@ class RedditImporter:
         from particles.corpus.deposit import save_blob, sha256, write_entry_and_snapshot
 
         canonical = await _canonical_permalink(url)
-        content = await _fetch_thread(canonical)
+        fetched, data = _read_thread(await _fetch_thread(canonical))
+        content = fetched.content
         content_hash = sha256(content)
         archive_path = save_blob(content, content_hash)
-
-        # Extract post author and publication timestamp
-        author_id: str | None = None
-        content_published_at: datetime | None = None
-        data: Any = None
-        try:
-            data = json.loads(content)
-            post = _get_post(data)
-            if post:
-                raw_author = post.get("author", "")
-                if raw_author and raw_author not in ("[deleted]", "[removed]"):
-                    author_id = f"reddit:u/{raw_author}"
-                created_utc = post.get("created_utc")
-                if created_utc is not None:
-                    content_published_at = datetime.fromtimestamp(float(created_utc), tz=UTC)
-        except Exception:
-            pass
 
         # The archive reports a score of 0 or 1 until its second pass, about
         # 36 hours after a comment is made, and the extractor drops comments
@@ -185,8 +178,8 @@ class RedditImporter:
             "Deposited Reddit thread %s (%d bytes, author=%s, published=%s)",
             canonical,
             len(content),
-            author_id,
-            content_published_at,
+            fetched.author_id,
+            fetched.content_published_at,
         )
         return await write_entry_and_snapshot(
             session=session,
@@ -200,9 +193,29 @@ class RedditImporter:
             deposited_by=deposited_by,
             tags=tags,
             warc_record_type=WarcRecordType.RESPONSE,
-            author_id=author_id,
-            content_published_at=content_published_at,
+            author_id=fetched.author_id,
+            content_published_at=fetched.content_published_at,
         )
+
+
+def _read_thread(content: bytes) -> tuple[FetchedSource, Any]:
+    """The thread with its post's author and time, and its JSON."""
+    author_id: str | None = None
+    content_published_at: datetime | None = None
+    data: Any = None
+    try:
+        data = json.loads(content)
+        post = _get_post(data)
+        if post:
+            raw_author = post.get("author", "")
+            if raw_author and raw_author not in ("[deleted]", "[removed]"):
+                author_id = author_id_for("reddit", f"u/{raw_author}")
+            created_utc = post.get("created_utc")
+            if created_utc is not None:
+                content_published_at = datetime.fromtimestamp(float(created_utc), tz=UTC)
+    except Exception:
+        pass
+    return FetchedSource(content, author_id, content_published_at), data
 
 
 async def _canonical_permalink(url: str) -> str:
@@ -380,7 +393,11 @@ async def _arctic_shift_request(
     are neither ``httpx`` errors nor caught here, so each keeps its own meaning.
     """
     try:
-        return await get_capped(client, url, params=params)
+        resp = await get_capped(client, url, params=params)
+        require_same_host(resp, url)
+        return resp
+    except OtherHostAnswered as exc:
+        raise SourceFetchError(f"The Arctic Shift archive moved: {exc}", url=url) from exc
     except ResponseTooLarge as exc:
         raise SourceFetchError(
             f"The Arctic Shift archive response was too large: {exc}", url=url

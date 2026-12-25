@@ -121,8 +121,8 @@ A memory layer is an *input-shaping* attack surface: it does not merely hold
 data, it shapes what the agent believes and does next, so a poisoned claim is
 an instruction on a delay timer.
 
-**Fifteen adversarial audits have covered this code, and each returned
-GO-WITH-FIXES.** The verdicts are quoted as given.
+**Nineteen adversarial audits have covered this code. Seventeen returned
+GO-WITH-FIXES, and two returned NO-GO.** The verdicts are quoted as given.
 
 | Audit | Code audited | Verdict | Fixes shipped in |
 |---|---|---|---|
@@ -141,6 +141,10 @@ GO-WITH-FIXES.** The verdicts are quoted as given.
 | 2026-10-31, the twelfth delta audit: the eleventh audit's fixes and the claims on this page and the pages it links, with the earlier findings re-checked where their code changed | `v1.223.6` | GO-WITH-FIXES, with five Medium findings and 13 of 69 claim rows that did not hold | `1.223.7`; claims restated in `1.223.8` |
 | 2026-10-31, the thirteenth delta audit: the twelfth audit's fixes and the claims on this page and the pages it links, with the earlier findings re-checked where their code changed | `v1.223.8` | GO-WITH-FIXES, with four Medium findings, one regression and 8 of 69 claim rows that did not hold | `1.223.9`; claims restated in `1.223.10` |
 | 2026-10-31, the fourteenth and last delta audit: the thirteenth audit's fixes and the claims on this page and the pages it links, with the earlier findings re-checked where their code changed | `v1.223.10` | GO-WITH-FIXES, with four Medium findings and 7 of 69 claim rows that did not hold | `1.223.11`; claims restated in `1.223.12` |
+| 2026-11-17, the first full audit before a release: the whole tree, read fresh with no earlier finding given to the auditors | `v1.263.2` | GO-WITH-FIXES, with four Medium findings and 2 of 79 claim checks that overstated | `1.263.3` to `1.263.5` |
+| 2026-12-21, the second full audit before a release, run the same way | `v1.303.1` | NO-GO, with three Critical and two High findings and 9 of 96 claim checks that overstated | `v1.303.1` was not published; the fixes began in `1.303.3` |
+| 2026-12-23, the third full audit before a release, run the same way | `v1.303.15` | NO-GO, with one High and fourteen Medium findings and 13 of 105 claim checks that overstated | `v1.303.15` was not published; `1.303.16` to `1.303.23` |
+| 2026-12-24, the fourth full audit before a release, run the same way | `v1.303.23` | GO-WITH-FIXES, with fifteen Medium findings and 10 of 106 claim checks that overstated | `v1.303.23` was not published; the fixes are in the first release published after it |
 
 Not every release in those ranges contains the releases numbered before it:
 `1.212.0`, `1.214.8` and `1.215.0` were tagged before their merge. Every

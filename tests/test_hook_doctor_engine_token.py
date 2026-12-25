@@ -276,7 +276,10 @@ def test_a_reader_key_for_the_mcp_server_notes_the_write_tools(
     _serve(monkeypatch, _engine({key: ("mcp:claude-code", "reader")}))
     ok, lines = _lines()
     assert ok
-    assert any("a reader key (the MCP write tools answer 403)" in line for line in lines)
+    assert any(
+        "a reader key (the MCP write tools answer 403, and no served result is recorded)" in line
+        for line in lines
+    )
 
 
 def test_a_wrong_principal_is_a_warning(client: Path, monkeypatch: pytest.MonkeyPatch) -> None:

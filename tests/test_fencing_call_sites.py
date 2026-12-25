@@ -97,6 +97,10 @@ SITES: dict[tuple[str, str, str], tuple[str, str]] = {
         VIA,
         "sends the request _build_llm_request fenced",
     ),
+    ("particles.extraction.general", "_recheck_empty_reply", "complete_extraction"): (
+        VIA,
+        "re-sends the request _build_llm_request fenced",
+    ),
     ("particles.extraction.general", "_pooled_group_complete", "complete_group"): (
         VIA,
         "each pooled request is one _build_llm_request fenced",
@@ -138,6 +142,10 @@ SITES: dict[tuple[str, str, str], tuple[str, str]] = {
         FENCED,
         "forwards the system turn duplicate_judge.judge_request built",
     ),
+    ("particles.operations.stitch", "_judge_call", "_llm_call"): (
+        FENCED,
+        "forwards the system turn stitch_judge built; each side fenced with its nonce",
+    ),
     ("particles.ingest.restatement", "_judge", "run_judge"): (
         VIA,
         "run_judge sends duplicate_judge.judge_request's fenced request",
@@ -149,6 +157,10 @@ SITES: dict[tuple[str, str, str], tuple[str, str]] = {
     ("particles.ingest.second_reading", "_llm_verify_contradiction", "_llm_call"): (
         FENCED,
         "sends _verify_request",
+    ),
+    ("particles.ingest.second_reading", "read_pairs", "_llm_call_many"): (
+        VIA,
+        "each request is a fenced _verify_request",
     ),
     # -- operations -----------------------------------------------------------
     ("particles.operations.abstraction", "_synthesize_claim", "_llm_call"): (
@@ -199,6 +211,10 @@ SITES: dict[tuple[str, str, str], tuple[str, str]] = {
     ("particles.operations.reconcile", "_has_contradiction_signal", "_llm_call"): (
         FENCED,
         "pipeline._contradiction_prompt fences both claims",
+    ),
+    ("particles.operations.graph_titles", "request_titles", "complete_with_provider_model"): (
+        VIA,
+        "sends the system= and the fenced claims render_request built with fenced_prompt",
     ),
     ("particles.operations.utility_mining", "MatcherGroup.request", "CompletionRequest"): (
         FENCED,

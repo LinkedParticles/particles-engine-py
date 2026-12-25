@@ -15,9 +15,11 @@ lineage, off switch) with a stubbed extractor and scripted model answers.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -568,3 +570,71 @@ class TestLineageWrite:
         assert await set_supersedes_if_unset(db_session, new.id, other.id)
         assert not await _apply_restatement_lineage(db_session, old.id, new.id)
         assert not await _apply_restatement_lineage(db_session, old.id, old.id)
+
+    @pytest.mark.parametrize("side", ["earlier", "new"])
+    @pytest.mark.parametrize("source", ["HUMAN_REVIEW", "AGENT_ASSERTED"])
+    async def test_an_asserted_claim_is_never_replaced_by_a_reading(
+        self, db_session: Any, side: str, source: str
+    ) -> None:
+        """RC15: the lineage write applies the asserter rule every update route has."""
+        from particles.core.scoring.confidence import CalibrationSource
+        from particles.ingest.pipeline import _apply_restatement_lineage
+        from particles.store.particle_store import get_particle, insert_particle
+
+        claims = {"earlier": _claim(PODCAST), "new": _claim(WEEKLY)}
+        asserted = claims[side]
+        claims[side] = asserted.model_copy(
+            update={
+                "confidence": asserted.confidence.model_copy(
+                    update={"calibration_source": CalibrationSource(source)}
+                )
+            }
+        )
+        for claim in claims.values():
+            await insert_particle(db_session, claim)
+        await db_session.flush()
+        assert not await _apply_restatement_lineage(
+            db_session, claims["earlier"].id, claims["new"].id
+        )
+        kept = await get_particle(db_session, claims["earlier"].id)
+        assert kept is not None and kept.status is Status.ACTIVE
+
+
+@pytest.mark.parametrize("source", ["HUMAN_REVIEW", "SELF_REPORTED_V2"])
+async def test_no_update_route_may_retire_an_operator_claim(db_session: Any, source: str) -> None:
+    """The gate every update route asks refuses, whatever the route checked first."""
+    from particles.core.scoring.confidence import CalibrationSource
+    from particles.ingest.retirement_cap import admits_retirement
+    from particles.store.particle_store import insert_particle
+
+    plain = _claim(PODCAST)
+    mine = plain.model_copy(
+        update={
+            "id": str(uuid.uuid4()),
+            "confidence": plain.confidence.model_copy(
+                update={"calibration_source": CalibrationSource(source)}
+            ),
+        }
+    )
+    for claim in (plain, mine):
+        await insert_particle(db_session, claim)
+    await db_session.flush()
+    assert await admits_retirement(db_session, None, pair=("a", "b"), retired_id=plain.id)
+    assert not await admits_retirement(db_session, None, pair=("a", "b"), retired_id=mine.id)
+
+
+def test_every_update_retirement_asks_the_gate() -> None:
+    """A module that writes an update retirement also calls ``admits_retirement``."""
+    root = Path(__file__).resolve().parent.parent / "particles"
+    writers = [
+        p
+        for p in root.rglob("*.py")
+        if re.search(
+            r"update_particle_status\([^()]*?StatusReason\.SUPERSEDED_BY_UPDATE",
+            p.read_text("utf-8"),
+        )
+    ]
+    assert {p.name for p in writers} >= {"pipeline.py", "paraphrases.py", "reconcile.py"}
+    for path in writers:
+        text = path.read_text("utf-8")
+        assert text.count("admits_retirement(") >= 1, path

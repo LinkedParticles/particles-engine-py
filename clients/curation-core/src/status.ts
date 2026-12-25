@@ -15,7 +15,7 @@ const REASON_NOTES: Record<string, string> = {
   TRUST_DEMOTED: "its source lost trust",
   LOWER_TRUST_SOURCE: "a more trusted source said otherwise",
   SUPERSEDED_BY_REINDEX: "replaced when its source was extracted again",
-  SUPERSEDED_BY_UPDATE: "a newer claim from the same source replaced it",
+  SUPERSEDED_BY_UPDATE: "a claim from a later-dated source replaced it",
   SUPERSEDED_BY_REANCHOR: "replaced by a restatement dated to the state it described",
   DOCUMENT_SUPERSEDED: "its source document was superseded",
   VALIDITY_EXPIRED: "its validity period ended",

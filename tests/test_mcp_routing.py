@@ -228,6 +228,30 @@ class TestMcpReadRouting:
         assert "/graph" in engine
         assert result["url"].startswith("https://engine.test/app#/browse?scope=subject")
 
+    def test_graph_view_carries_view_and_part_to_the_engine(self, engine: list[str]) -> None:
+        """The overview parameters ride the request and the deep link."""
+        import uuid
+
+        from particles.core.schema import Subject
+        from particles.mcp.tools.graph import graph_view
+        from particles.store.subject_store import insert_subject
+
+        async def _seed_subject() -> str:
+            subj = Subject(id=str(uuid.uuid4()), canonical_name="Viewed", asserted_by="test")
+            async with session_scope() as session:
+                await insert_subject(session, subj)
+                await session.commit()
+            return subj.id
+
+        sid = asyncio.run(_seed_subject())
+        result = asyncio.run(graph_view(subject_id=sid, view="groups"))
+        assert result["view"] == "groups" and result["groups"] == []
+        assert "view=groups" in result["url"]
+        # The tool's own default is the web UI's, so the link does not repeat it.
+        assert "view=" not in asyncio.run(graph_view(subject_id=sid))["url"]
+        with pytest.raises(Exception, match="names no subject one hop"):
+            asyncio.run(graph_view(subject_id=sid, part=str(uuid.uuid4())))
+
 
 class TestMcpWriteRouting:
     """Belief writes run §6.6 reconciliation engine-side when routed."""

@@ -15,6 +15,7 @@ candidate's class and two prices, and the run-record block the pass fills
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
@@ -22,6 +23,7 @@ from pydantic import BaseModel, Field
 from particles.config import get_config
 from particles.core.spend_budget import RoundCandidate
 from particles.operations.extraction_reads import SnapshotRead, plan_reads
+from particles.operations.pass_one_order import OrderPolicy, queue_class
 from particles.operations.spend_estimate import snapshot_price
 
 if TYPE_CHECKING:
@@ -41,6 +43,8 @@ class ExtractRound(BaseModel):
     """One round as the run record keeps it."""
 
     klass: str
+    #: Pass 1's queue class the round read.
+    queue_class: str = ""
     bounded: bool
     admitted: int
     charged_usd: float
@@ -128,11 +132,13 @@ async def price_candidates(
     *,
     batched: bool,
 ) -> list[RoundCandidate]:
-    """Each head's class and two prices, planned as the extractor will read it.
+    """Each head's classes and two prices, planned as the extractor will read it.
 
     ``cache`` keeps a head's prices between rounds: a head that was not read
     keeps its entry's state, so its plan still holds. ``batched`` prices at the
     batch discount, since a budgeted pooled round submits its snapshots as one set.
+    The rate class and the queue class are read from the head each
+    call, never from the cache, since a round can change an entry's state.
     """
     missing = [h for h in heads if h.snapshot_id not in cache]
     if missing:
@@ -147,7 +153,11 @@ async def price_candidates(
                 estimate_usd=price.estimate_usd,
                 worst_case_usd=price.worst_case_usd,
             )
-    return [cache[h.snapshot_id] for h in heads]
+    policy = OrderPolicy.from_config()
+    return [
+        replace(cache[h.snapshot_id], klass=class_of(h), queue_class=queue_class(h, policy))
+        for h in heads
+    ]
 
 
 def render_budget_clause(summary: ExtractBudgetSummary) -> str:

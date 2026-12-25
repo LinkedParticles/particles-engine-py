@@ -20,6 +20,8 @@ import pytest
 
 from particles.core.schema import (
     AssertionModality,
+    CandidateCluster,
+    CoEvidentialCandidate,
     Confidence,
     JudgeVerdictKind,
     Particle,
@@ -490,13 +492,17 @@ async def test_store_wide_scan_issues_one_embedding_fetch(
 
 @pytest.mark.asyncio
 async def test_single_subject_scan_keeps_the_targeted_query(db_session: AsyncSession) -> None:
-    """`--subject X` still issues one targeted join, not a store-wide scan.
+    """With the per-Subject scan, `--subject X` issues one targeted join.
 
     The batch path is for the store-wide scan; making a single-Subject lookup
     read every ACTIVE particle would trade one N+1 for a different regression.
+    The cross-Subject scan reads every claim by design, since a
+    partner may be filed under another Subject.
     """
     import particles.store.candidate_cache as cc
+    from particles.config import get_config
 
+    get_config().links_suggest.cross_subject = False
     subj = await _seed_pair(db_session)
     real = cc.load_active_candidates
     calls: list[str | None] = []
@@ -721,3 +727,219 @@ async def test_withhold_refuses_a_rung_it_cannot_run(db_session: AsyncSession) -
     )
     with pytest.raises(ValueError, match="pure or local rung"):
         await suggest_co_evidential(db_session, withhold=model_rung)
+
+
+# --------------------------------------------------------------------------- #
+# the Subject is not a candidacy rule                              #
+# --------------------------------------------------------------------------- #
+
+
+async def _seed_split_pair(
+    session: AsyncSession,
+    *,
+    content_a: str = "The store lives at /data/particles.db.",
+    content_b: str = "The particles database is at /data/particles.db.",
+) -> tuple[Subject, Subject]:
+    """Two near-identical claims extraction filed under two different Subjects."""
+    one = Subject(canonical_name="particles.db", asserted_by="test")
+    two = Subject(canonical_name="particles-engine-py", asserted_by="test")
+    await insert_subject(session, one)
+    await insert_subject(session, two)
+    await insert_particle(
+        session, _mk_particle(content_a, _PID_A, one.id), embedding=_EMB_A.tolist()
+    )
+    await insert_particle(
+        session, _mk_particle(content_b, _PID_B, two.id), embedding=_EMB_B.tolist()
+    )
+    await session.commit()
+    return one, two
+
+
+@pytest.mark.asyncio
+async def test_a_pair_on_disjoint_subjects_is_a_cross_subject_candidate(
+    db_session: AsyncSession,
+) -> None:
+    await _seed_split_pair(db_session)
+
+    report = await suggest_co_evidential(db_session)
+
+    assert report.total_candidates == 1
+    [cluster] = report.clusters
+    assert cluster.subject_id is None
+    [pair] = cluster.candidates
+    assert {pair.particle_a, pair.particle_b} == {_PID_A, _PID_B}
+    assert pair.cross_subject is True
+
+
+@pytest.mark.asyncio
+async def test_a_crossed_pair_on_disjoint_subjects_is_withheld(db_session: AsyncSession) -> None:
+    from particles.core.ladders import IDENTIFIER_CROSS
+
+    await _seed_split_pair(db_session, content_a=_CROSSED[0], content_b=_CROSSED[1])
+
+    report = await suggest_co_evidential(db_session, withhold=IDENTIFIER_CROSS)
+
+    assert report.total_candidates == 0
+    assert report.withheld == {"identifier_cross@1": 1}
+
+
+@pytest.mark.asyncio
+async def test_the_off_switch_restores_the_per_subject_scan(db_session: AsyncSession) -> None:
+    from particles.config import get_config
+
+    get_config().links_suggest.cross_subject = False
+    await _seed_split_pair(db_session)
+
+    report = await suggest_co_evidential(db_session)
+
+    assert report.total_candidates == 0
+
+
+@pytest.mark.asyncio
+async def test_a_shared_subject_pair_is_reported_under_it(db_session: AsyncSession) -> None:
+    subj = await _seed_pair(db_session)
+
+    report = await suggest_co_evidential(db_session)
+
+    [cluster] = report.clusters
+    assert cluster.subject_id == subj.id
+    assert cluster.subject_name == "Acme Corp"
+    assert cluster.candidates[0].cross_subject is False
+
+
+@pytest.mark.asyncio
+async def test_a_subject_scan_keeps_a_pair_with_one_side_in_it(db_session: AsyncSession) -> None:
+    one, two = await _seed_split_pair(db_session)
+
+    for sid in (one.id, two.id):
+        report = await suggest_co_evidential(db_session, subject_id=sid)
+        assert report.total_candidates == 1
+        assert report.clusters[0].subject_id is None
+        assert report.clusters[0].candidates[0].cross_subject is True
+
+
+@pytest.mark.asyncio
+async def test_a_subject_scan_leaves_out_pairs_with_no_side_in_it(
+    db_session: AsyncSession,
+) -> None:
+    await _seed_split_pair(db_session)
+    third = Subject(canonical_name="Unrelated", asserted_by="test")
+    await insert_subject(db_session, third)
+    await db_session.commit()
+
+    report = await suggest_co_evidential(db_session, subject_id=third.id)
+
+    assert report.total_candidates == 0
+
+
+@pytest.mark.asyncio
+async def test_a_subjectless_claim_is_paired(db_session: AsyncSession) -> None:
+    subj = Subject(canonical_name="particles.db", asserted_by="test")
+    await insert_subject(db_session, subj)
+    await insert_particle(
+        db_session,
+        _mk_particle("The store lives at /data/particles.db.", _PID_A, subj.id),
+        embedding=_EMB_A.tolist(),
+    )
+    loose = _mk_particle("The particles database is at /data/particles.db.", _PID_B, subj.id)
+    loose = loose.model_copy(update={"subject_ids": []})
+    await insert_particle(db_session, loose, embedding=_EMB_B.tolist())
+    await db_session.commit()
+
+    report = await suggest_co_evidential(db_session)
+
+    assert report.total_candidates == 1
+    assert report.clusters[0].candidates[0].cross_subject is True
+
+
+@pytest.mark.asyncio
+async def test_apply_leaves_a_cross_subject_pair_unlinked(db_session: AsyncSession) -> None:
+    """such a pair reaches the curator through a card only, unjudged."""
+    await _seed_split_pair(db_session)
+
+    with patch("particles.operations._llm._llm_call", return_value='{"p0": "PARAPHRASE"}') as judge:
+        report = await suggest_co_evidential(db_session, mode=SuggestMode.APPLY)
+
+    judge.assert_not_called()
+    assert report.clusters[0].candidates[0].verdict is None
+    assert report.judged_pairs == 0
+    assert report.applied_pairs == 0
+    assert await get_co_evidential_group(db_session, _PID_A) == {_PID_A}
+    assert any("share no Subject" in w for w in report.warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_fan_out_warning_reaches_the_report(db_session: AsyncSession) -> None:
+    from particles.config import get_config
+
+    get_config().links_suggest.max_cluster_size = 1
+    subj = await _seed_pair(db_session)
+
+    with patch("particles.operations.links_suggest._judge_batch", return_value=[]):
+        report = await suggest_co_evidential(
+            db_session, subject_id=subj.id, mode=SuggestMode.LLM_JUDGE
+        )
+
+    assert any("fanned out" in w for w in report.warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("threshold", [0.0, -1.0, 0.49, 1.01])
+async def test_a_threshold_outside_the_request_bounds_is_refused(
+    db_session: AsyncSession, threshold: float
+) -> None:
+    """a low threshold would return most pairs in the store."""
+    from particles.operations.links_suggest import ThresholdOutOfRange
+
+    await _seed_split_pair(db_session)
+    with pytest.raises(ThresholdOutOfRange):
+        await suggest_co_evidential(db_session, threshold=threshold)
+
+
+@pytest.mark.asyncio
+async def test_the_scan_stops_at_max_pairs_and_says_so(db_session: AsyncSession) -> None:
+    """one request materialises at most ``max_pairs`` pairs."""
+    from particles.config import get_config
+
+    await _seed_split_pair(db_session)
+    get_config().links_suggest.max_pairs = 1
+    report = await suggest_co_evidential(db_session, threshold=0.5)
+    assert report.total_candidates <= 1
+    assert any("links_suggest.max_pairs" in w for w in report.warnings)
+
+
+def test_the_judge_budget_reads_shared_subject_pairs_first() -> None:
+    """one request judges at most ``max_judged_pairs`` pairs."""
+    from particles.operations.links_suggest import _within_judge_budget
+
+    def cand(a: str, b: str, *, crossed: bool = False) -> CoEvidentialCandidate:
+        return CoEvidentialCandidate(
+            particle_a=a, particle_b=b, similarity=0.95, cross_subject=crossed
+        )
+
+    crossed = CandidateCluster(
+        subject_id=None, subject_name=None, candidates=[cand("x1", "x2", crossed=True)]
+    )
+    shared = CandidateCluster(
+        subject_id="s", subject_name="S", candidates=[cand("a", "b"), cand("c", "d")]
+    )
+    warnings: list[str] = []
+    kept = _within_judge_budget([crossed, shared], 2, warnings)
+    assert [c.subject_id for c in kept] == ["s"]
+    assert sum(len(c.candidates) for c in kept) == 2
+    assert any("max_judged_pairs" in w for w in warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_zero_judge_budget_calls_no_model(db_session: AsyncSession) -> None:
+    """the budget bounds the provider calls, whatever the scan found."""
+    from particles.config import get_config
+
+    await _seed_split_pair(db_session)
+    get_config().links_suggest.max_judged_pairs = 0
+    with patch("particles.operations._llm._llm_call", return_value="{}") as judge:
+        report = await suggest_co_evidential(db_session, mode=SuggestMode.LLM_JUDGE)
+    judge.assert_not_called()
+    assert report.judged_pairs == 0
+    assert report.total_candidates == 1
+    assert any("max_judged_pairs" in w for w in report.warnings)

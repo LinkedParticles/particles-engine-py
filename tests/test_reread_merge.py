@@ -202,6 +202,12 @@ class TestAdmission:
         # The guard-blocked false SAME counts against the judge, not the rule.
         assert (low.rule_labelled, low.rule_correct) == (99, 99)
 
+    def test_score_labels_takes_the_strata_named(self) -> None:
+        rows = [{"stratum": "mid", "label": "same", "guard": ""} for _ in range(100)]
+        (mid,) = rm.score_labels(rows, ("mid",))
+        assert (mid.stratum, mid.labelled, mid.passes) == ("mid", 100, True)
+        assert [s.labelled for s in rm.score_labels(rows)] == [0, 0]
+
     def test_too_few_labels_never_pass(self) -> None:
         (high, _low) = rm.score_labels([{"stratum": "high", "label": "y"}] * 50)
         assert not high.passes
@@ -342,6 +348,33 @@ class TestCensus:
         with _finder((1, 2, 0.96)):
             report = await rm.census_reread(db_session)
         assert report.population_pairs == 0
+
+    async def test_a_pair_sharing_no_subject_forms_no_pair(self, db_session: AsyncSession) -> None:
+        """such a pair reaches the curator through a card only."""
+        await _seed(db_session)
+        report = SuggestReport(
+            mode=SuggestMode.REPORT,
+            clusters=[
+                CandidateCluster(
+                    subject_id=None,
+                    candidates=[
+                        CoEvidentialCandidate(
+                            particle_a=_pid(1),
+                            particle_b=_pid(2),
+                            similarity=0.96,
+                            cross_subject=True,
+                        )
+                    ],
+                )
+            ],
+        )
+
+        async def fake(*_args: Any, **_kwargs: Any) -> SuggestReport:
+            return report
+
+        with patch("particles.operations.links_suggest.suggest_co_evidential", fake):
+            census = await rm.census_reread(db_session)
+        assert census.population_pairs == 0
 
 
 class TestJudge:

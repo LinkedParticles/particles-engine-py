@@ -6,7 +6,7 @@ hand-rolling the HTTP / MCP surface. It lives in `particles.integrations` and is
 gated behind an optional extra:
 
 ```bash
-pip install particles[langchain]   # installs langchain-core>=0.3
+pip install particles[langchain]   # installs langchain-core
 ```
 
 The adapter imports `langchain_core` lazily, so the base install never pays its

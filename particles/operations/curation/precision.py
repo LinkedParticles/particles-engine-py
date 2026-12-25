@@ -16,12 +16,16 @@ nothing: :func:`curation_precision` is the gather shell and
 Per card kind, over a window, each card gets its strongest recorded outcome:
 
 - **acted**: a resolving gesture or ruling landed on the card (affirm,
-  supersede, retract, merge, deposit, assign-subject, relink, accept, a
+  supersede, retract, merge, deposit, assign-subject, accept-subject, accept, a
   review that prefers a side or discards both);
 - **dismissed**: the operator said the card was wrong or not worth a ruling
   (dismiss, reject, a ``BOTH_VALID`` review on a conflict record);
 - **snoozed**: undecided (snooze, or a ``DEFER`` review);
 - **open**: in the current collection and untouched in the window;
+- **dormant**: open and untouched, and not offered, because no session has
+  reached its beliefs. Counted in the denominator, in a column of
+  its own, and never as dismissed or expired, so the reach rule cannot make
+  the report look better;
 - **expired**: in an older retained collection but gone from the current one,
   or a conflict record the system closed without a ruling, untouched.
 
@@ -66,6 +70,7 @@ from particles.store.event_store import (
 from particles.store.relation_store import is_verdict_link
 
 from .cards import CardKind, CurationCard
+from .reach import apply_reach
 from .snapshot import load_collection
 
 log = logging.getLogger(__name__)
@@ -117,7 +122,7 @@ RIGHT_MEANS: dict[CardKind, tuple[str, str]] = {
         "the orphan was not worth a ruling",
     ),
     CardKind.GATED_SUBJECTS: (
-        "the batch was relinked",
+        "the batch was relinked (a card no build emits any more)",
         "the batch was not worth relinking",
     ),
     CardKind.SUBJECTLESS_SOURCE: (
@@ -158,11 +163,27 @@ RIGHT_MEANS: dict[CardKind, tuple[str, str]] = {
     ),
     CardKind.DEMOTION: (
         "the replacement was affirmed as right",
-        "both claims hold, so the retirement was wrong",
+        "both claims hold, or the retired claim was restored, so the retirement was wrong",
     ),
     CardKind.RANK_LIFT: (
         "the rank-lift was re-checked and changed",
         "the alert was not worth a re-calibration",
+    ),
+    CardKind.UPDATE_STARVED: (
+        "the sources were attributed and the sweep qualified pairs again",
+        "the store is meant to run with anonymous sources",
+    ),
+    CardKind.RETRACTED_RESTATEMENT: (
+        "the belief was retracted as a copy of the retracted claim",
+        "the two claims are different, or the belief stands",
+    ),
+    CardKind.UNEXAMINED_RELIANCE: (
+        "the owner ruled on its members: affirmed, retired, replaced or retracted",
+        "the beliefs did not need a ruling",
+    ),
+    CardKind.STRANDED_REGION: (
+        "a stranded subject was merged or a belief linked, as the candidate proposed",
+        "the region is about something the rest of the store does not hold",
     ),
 }
 
@@ -172,6 +193,7 @@ PRECISION_EVENTS: frozenset[OperatorEventType] = frozenset(
         OperatorEventType.BELIEF_AFFIRMED,
         OperatorEventType.CURATION_CARD_SNOOZED,
         OperatorEventType.DEPOSIT_SUGGESTION_DISMISSED,
+        OperatorEventType.UNEXAMINED_BELIEFS_RETIRED,
         OperatorEventType.ABSTRACTION_RESOLVED,
         OperatorEventType.REVIEW_RESOLVED,
         OperatorEventType.INCONSISTENCY_CLOSED,
@@ -182,6 +204,10 @@ PRECISION_EVENTS: frozenset[OperatorEventType] = frozenset(
         OperatorEventType.PARTICLE_SUPERSEDED,
         OperatorEventType.SUBJECT_LINK_CONFIRMED,
         OperatorEventType.EXTRACT_RUN,
+        OperatorEventType.RETIREMENT_RESTORED,
+        # a stitch card's merge and link, read by their card key.
+        OperatorEventType.SUBJECTS_MERGED,
+        OperatorEventType.PARTICLE_SUBJECT_CHANGED,
     }
 )
 
@@ -262,6 +288,9 @@ def _standing_key(ev: OperatorEvent) -> str | None:
     match ev.event_type:
         case OperatorEventType.BELIEF_AFFIRMED:
             key = payload.get("card_key")
+            if isinstance(key, str) and kind_of_key(key) is CardKind.UNEXAMINED_RELIANCE:
+                # Member-scoped: the card can come back with new beliefs.
+                return None
             return key if isinstance(key, str) else None
         case OperatorEventType.CURATION_CARD_SNOOZED:
             key = payload.get("card_key")
@@ -269,6 +298,10 @@ def _standing_key(ev: OperatorEvent) -> str | None:
                 # A source dismissal rules on its beliefs, not the source: the
                 # card can come back with new ones.
                 if kind_of_key(key) is CardKind.SUBJECTLESS_SOURCE:
+                    return None
+                # A ``separate`` ruling names subjects; the card comes back
+                # when a new subject joins the region.
+                if kind_of_key(key) is CardKind.STRANDED_REGION:
                     return None
                 return key
             return None
@@ -309,8 +342,14 @@ def classify_event(
         return by_membership(outcome)
 
     match ev.event_type:
-        case OperatorEventType.BELIEF_AFFIRMED:
+        case OperatorEventType.BELIEF_AFFIRMED | OperatorEventType.UNEXAMINED_BELIEFS_RETIRED:
             return stamped_or_membership(Outcome.ACTED)
+
+        case OperatorEventType.SUBJECTS_MERGED | OperatorEventType.PARTICLE_SUBJECT_CHANGED:
+            # Only a stitch card's merge or link is a gesture on a card;
+            # an undo names the event it reverses, not a card.
+            key = payload.get("stitch_card")
+            return [(key, Outcome.ACTED)] if isinstance(key, str) and key else []
 
         case OperatorEventType.CURATION_CARD_SNOOZED:
             key = payload.get("card_key")
@@ -366,6 +405,9 @@ def classify_event(
 
         case OperatorEventType.SUBJECTS_RELINKED:
             if payload.get("batch"):
+                # A batch run rules on no card: it is credited only to the
+                # batch card an older collection offered it from (
+                # which no build emits since).
                 return [(_GATED_KEY, Outcome.ACTED)]
             relinked = [(f"{CardKind.NO_SUBJECT.value}:{pid}", Outcome.ACTED) for pid in refs]
             return relinked + [p for p in by_membership(Outcome.ACTED) if p not in relinked]
@@ -397,12 +439,27 @@ def classify_event(
                 return [(_FAILED_KEY, Outcome.ACTED)]
             return []
 
+        case OperatorEventType.RETIREMENT_RESTORED:
+            # A restore rules the retirement wrong under either ruling,
+            # which is the demotion card's dismissed outcome.
+            retired, replacement = payload.get("retired_id"), payload.get("replacement_id")
+            if not isinstance(retired, str) or not isinstance(replacement, str):
+                return []
+            key = f"{CardKind.DEMOTION.value}:" + "|".join(sorted((retired, replacement)))
+            return [(key, Outcome.DISMISSED)]
+
         case (
             OperatorEventType.PARTICLE_RETRACTED
             | OperatorEventType.PARTICLE_SUPERSEDED
             | OperatorEventType.SUBJECT_LINK_CONFIRMED
         ):
-            return stamped_or_membership(Outcome.ACTED)
+            # On a demotion card a replacement that was retracted or replaced
+            # did not stand, so the retirement was wrong: never its acted
+            # outcome, which is the replacement affirmed as right.
+            return [
+                (k, Outcome.DISMISSED if kind_of_key(k) is CardKind.DEMOTION else o)
+                for k, o in stamped_or_membership(Outcome.ACTED)
+            ]
 
     return []
 
@@ -418,6 +475,8 @@ def summarise_precision(
     standing_before: Sequence[OperatorEvent] = (),
     snapshots_read: int = 0,
     snapshot_built_at: datetime | None = None,
+    dormant_keys: Collection[str] = (),
+    reach_applied: bool = False,
 ) -> CurationPrecision:
     """Queue precision over ``[since, until]`` as a pure function of plain values.
 
@@ -428,7 +487,9 @@ def summarise_precision(
     ``deposited_urls`` are the URLs now in the corpus, which turns a permanent
     URL dismissal into a deposit. ``standing_before`` are affirmations and
     permanent dismissals recorded before the window: those cards were already
-    ruled on, so they leave the open set.
+    ruled on, so they leave the open set. ``dormant_keys`` are the open cards
+    the reach rule holds back: an untouched one is counted as
+    dormant in place of open, and a touched one keeps its outcome.
 
     Each card takes its strongest outcome in the window (:class:`Outcome`
     order), so a card snoozed and later retracted counts once, as acted. The
@@ -494,7 +555,8 @@ def summarise_precision(
 
     def bucket(kind: CardKind) -> dict[str, int]:
         return per_kind.setdefault(
-            kind, {"acted": 0, "dismissed": 0, "snoozed": 0, "open": 0, "expired": 0}
+            kind,
+            {"acted": 0, "dismissed": 0, "snoozed": 0, "open": 0, "dormant": 0, "expired": 0},
         )
 
     for key, outcome in outcomes.items():
@@ -502,10 +564,11 @@ def summarise_precision(
         if kind is None:  # pragma: no cover — filtered above
             continue
         bucket(kind)[outcome.name.lower()] += 1
+    asleep = set(dormant_keys)
     for key in untouched_open:
         kind = kind_of_key(key)
         if kind is not None:
-            bucket(kind)["open"] += 1
+            bucket(kind)["dormant" if key in asleep else "open"] += 1
     for key in untouched_expired:
         kind = kind_of_key(key)
         if kind is not None:
@@ -529,10 +592,11 @@ def summarise_precision(
 
     totals = {
         field: sum(getattr(r, field) for r in rows)
-        for field in ("offered", "acted", "dismissed", "snoozed", "open", "expired")
+        for field in ("offered", "acted", "dismissed", "snoozed", "open", "dormant", "expired")
     }
     decided = totals["acted"] + totals["dismissed"]
     return CurationPrecision(
+        reach_applied=reach_applied,
         since=since,
         until=until,
         kinds=rows,
@@ -573,6 +637,9 @@ async def curation_precision(
     open_cards = load_collection(rows[0]) if rows else []
     retired_cards = [card for row in rows[1:] for card in load_collection(row)]
 
+    # which open cards the reach rule holds back today.
+    reach, _, asleep = await apply_reach(session, open_cards)
+
     deposited: set[str] = set()
     for ev in events:
         if ev.event_type is not OperatorEventType.DEPOSIT_SUGGESTION_DISMISSED:
@@ -596,6 +663,8 @@ async def curation_precision(
         standing_before=standing,
         snapshots_read=len(rows),
         snapshot_built_at=_as_utc(rows[0].built_at) if rows else None,
+        dormant_keys={c.key for c in asleep},
+        reach_applied=reach.applied,
     )
     if summary.offered == 0 and summary.events_read == 0:
         return None
@@ -631,11 +700,18 @@ def render_precision_lines(report: CurationPrecision, *, meanings: bool = True) 
         )
     else:
         lines.append("  No card was ruled on in this window, so there is no precision to report.")
+    dormant = f"{report.dormant:,} dormant untouched + " if report.reach_applied else ""
+    noun = "carded" if report.reach_applied else "offered"
     lines.append(
-        f"  Denominator: {report.offered:,} cards offered = {decided:,} decided + "
-        f"{report.snoozed:,} snoozed + {report.open:,} open untouched + "
+        f"  Denominator: {report.offered:,} cards {noun} = {decided:,} decided + "
+        f"{report.snoozed:,} snoozed + {report.open:,} open untouched + {dormant}"
         f"{report.expired:,} expired untouched."
     )
+    if report.reach_applied:
+        lines.append(
+            "  A dormant card is open, but no session has reached its beliefs, so the "
+            "queue did not offer it. It is never counted as dismissed or expired."
+        )
     if report.unattributed_events:
         lines.append(
             f"  {report.unattributed_events:,} resolving event(s) in the window named no card "
@@ -656,29 +732,30 @@ def render_precision_lines(report: CurationPrecision, *, meanings: bool = True) 
     if not report.kinds:
         return lines
 
+    def cells(row: CurationPrecisionKind | CurationPrecision, name: str) -> str:
+        asleep = f" {row.dormant:>7,}" if report.reach_applied else ""
+        precision = f"{row.precision:.2f}" if row.precision is not None else "n/a"
+        return (
+            f"  {name:<22} {row.offered:>8,} {row.acted:>6,} {row.dismissed:>9,} "
+            f"{row.snoozed:>7,} {row.open:>7,}{asleep} {row.expired:>7,} {precision:>9}"
+        )
+
+    dormant_head = f" {'dormant':>7}" if report.reach_applied else ""
     header = (
         f"  {'kind':<22} {'offered':>8} {'acted':>6} {'dismissed':>9} "
-        f"{'snoozed':>7} {'open':>7} {'expired':>7} {'precision':>9}"
+        f"{'snoozed':>7} {'open':>7}{dormant_head} {'expired':>7} {'precision':>9}"
     )
     lines.append("")
     lines.append(header)
     for row in report.kinds:
-        precision = f"{row.precision:.2f}" if row.precision is not None else "n/a"
-        lines.append(
-            f"  {row.kind:<22} {row.offered:>8,} {row.acted:>6,} {row.dismissed:>9,} "
-            f"{row.snoozed:>7,} {row.open:>7,} {row.expired:>7,} {precision:>9}"
-        )
-    lines.append(
-        f"  {'all kinds':<22} {report.offered:>8,} {report.acted:>6,} {report.dismissed:>9,} "
-        f"{report.snoozed:>7,} {report.open:>7,} {report.expired:>7,} "
-        f"{(f'{report.precision:.2f}' if report.precision is not None else 'n/a'):>9}"
-    )
+        lines.append(cells(row, row.kind))
+    lines.append(cells(report, "all kinds"))
     if report.acted + report.dismissed + report.snoozed:
         lines.append(
             f"  Shares of the denominator: acted {_share(report.acted, report.offered)}, "
             f"dismissed {_share(report.dismissed, report.offered)}, "
             f"snoozed {_share(report.snoozed, report.offered)}, "
-            f"untouched {_share(report.open + report.expired, report.offered)}."
+            f"untouched {_share(report.open + report.dormant + report.expired, report.offered)}."
         )
     if meanings:
         lines.append("")

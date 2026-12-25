@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from particles.config import get_config
 from particles.core.schema import ApplicabilityClause, ExternalRef, Subject
+from particles.core.work_fold import WorkPlacement
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -116,6 +117,10 @@ class RecognizeContext:
     token_class: str
     namespace_key: str
     source_type: str | None = None
+    # the identity the gate placed a change or release name at.
+    # Set only for those names, whose ``namespace_key`` may be empty: a name
+    # that spells its own repository needs no project to be placed.
+    work_ref: WorkPlacement | None = None
 
 
 @runtime_checkable
@@ -171,12 +176,15 @@ def _make_authorities() -> list[SubjectAuthority]:
     from particles.ingest.authorities._shared import PatternAuthority
     from particles.ingest.authorities.artifact import ArtifactAuthority
     from particles.ingest.authorities.wikidata import WikidataAuthority
+    from particles.ingest.authorities.work import WorkAuthority
 
     # Built in the historical _NAMESPACE_PATTERNS order; PRIORITY encodes that
     # order so recognize() arbitration is deterministic.
     raw: list[SubjectAuthority] = [
         # contextual only, so it sees qualified names and nothing else.
         ArtifactAuthority(),  # PRIORITY = 5
+        # contextual only, for the change and release names the gate placed.
+        WorkAuthority(),  # PRIORITY = 6
         PatternAuthority(
             namespace="numista",
             pattern=re.compile(r"\bN#\s*(\d+)\b", re.I),

@@ -37,7 +37,7 @@ def test_the_lock_recorder_sees_every_module_s_writer_lock(
     import particles.db as db
 
     @contextlib.asynccontextmanager
-    async def _recording(store: str = "default") -> AsyncIterator[None]:
+    async def _recording(store: str = "default", *, bounded: bool = False) -> AsyncIterator[None]:
         yield
 
     monkeypatch.setattr(db, "write_lock", _recording)

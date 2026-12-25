@@ -43,6 +43,17 @@ more pairs per census than the ledger holds probe answers. A rung row records
 a decision, never an abstention: an abstaining rung is counted on the run
 record and leaves no row.
 
+**The owner's labels**. The owner's verdict on a pair, or on one
+claim for the per-claim episode question, is a row too, under
+a kind per question (``owner:<question>``, stamped ``operator@1``),
+with the label set it belongs to as its version
+(:class:`~particles.core.probe_verdict.LabelSet`): the population the sheet was
+drawn from, the verdict it audits, and the bar it is read on. An admission bar
+counts these rows (:func:`owner_standings`); agreement with a model probe is
+reported apart and admits nothing. Every reuse path filters on an exact
+``probe_kind``, so no owner row is ever read as a probe's answer;
+:func:`verdicts_for_pair` lists it as one more recorded answer about the pair.
+
 The functions flush and never commit: the caller owns the transaction.
 """
 
@@ -69,20 +80,37 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
-from particles.core.probe_verdict import RUNG_KIND_PREFIX, ProbeKind, VerdictKey, rung_kind
-from particles.core.rung_ladder import RungStamp
+from particles.core.probe_verdict import (
+    OWNER_KIND_PREFIX,
+    OWNER_STAMP,
+    RUNG_KIND_PREFIX,
+    LabelSet,
+    ProbeKind,
+    VerdictKey,
+    owner_kind,
+    owner_verdict,
+    rung_kind,
+)
+from particles.core.rung_ladder import QuestionKind, RungStamp
 from particles.db import Base
 from particles.llm.usage import NO_SAMPLING
 
 __all__ = [
     "POSITIVE_VERDICTS",
+    "newest_rung_verdicts",
+    "OwnerStanding",
     "ProbeVerdictRow",
+    "RecordedReading",
     "ShadowStanding",
+    "all_verdicts",
     "count_verdicts",
     "lookup_answer",
+    "lookup_readings",
     "lookup_stamped_verdicts",
     "lookup_verdicts",
+    "owner_standings",
     "record_answer",
+    "record_owner_labels",
     "record_verdict",
     "record_rung_verdicts",
     "record_stamped_verdicts",
@@ -92,8 +120,12 @@ __all__ = [
 ]
 
 #: The ladder verdicts a row's ``verdict`` boolean reads as True: the answer
-#: that would act (a contradiction, a same slot, one claim, an entailment).
-POSITIVE_VERDICTS = frozenset({"yes", "changes", "fixed", "same", "entailed"})
+#: that would act (a contradiction, a same slot, one claim, an entailment, a
+#: claim that reports only its session's moment, a claim that adds nothing to
+#: what its session was told).
+POSITIVE_VERDICTS = frozenset(
+    {"yes", "changes", "fixed", "same", "entailed", "session_bound", "told"}
+)
 
 #: Pairs per ``IN`` clause: two bound parameters each, well under SQLite's limit.
 _CHUNK = 400
@@ -106,12 +138,16 @@ class ProbeVerdictRow(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     probe_kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    prompt_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: A probe's prompt hash, a rung's version, or an owner label set's tag
+    #: (``subject/audits/bar``), which may carry a model reading's full stamp.
+    prompt_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     hash_a: Mapped[str] = mapped_column(String(64), nullable=False)
     hash_b: Mapped[str] = mapped_column(String(64), nullable=False)
     verdict: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    #: The full answer when a kind has more than a yes or no to say (JSON text),
-    #: else ``None``. Only :attr:`ProbeKind.SUBJECT_LINK` writes it.
+    #: The full answer when a kind has more than a yes or no to say, else
+    #: ``None``: :attr:`ProbeKind.SUBJECT_LINK` writes JSON text, and
+    #: :attr:`ProbeKind.SECOND_READING` the reading's one-sentence reason,
+    #: which lint quotes on a pair the reading settled.
     answer: Mapped[str | None] = mapped_column(Text, nullable=True)
     model: Mapped[str] = mapped_column(String, nullable=False)
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -169,6 +205,35 @@ async def lookup_verdicts(
     return {key: verdict for key, (_, verdict) in found.items()}
 
 
+async def all_verdicts(
+    session: AsyncSession, kind: ProbeKind, prompt_hash: str
+) -> dict[VerdictKey, bool]:
+    """The newest recorded verdict for every key answered under ``prompt_hash``.
+
+    :func:`lookup_verdicts` without the key list, for a caller whose keys
+    outnumber the ledger's rows: a census holding nine million candidate
+    pairs against some ten thousand recorded answers reads the answers once
+    and matches them itself. Reads every row of one kind and prompt.
+    """
+    rows = await session.execute(
+        select(
+            ProbeVerdictRow.id,
+            ProbeVerdictRow.hash_a,
+            ProbeVerdictRow.hash_b,
+            ProbeVerdictRow.verdict,
+        ).where(
+            ProbeVerdictRow.probe_kind == kind.value,
+            ProbeVerdictRow.prompt_hash == prompt_hash,
+        )
+    )
+    found: dict[VerdictKey, tuple[int, bool]] = {}
+    for row_id, hash_a, hash_b, verdict in rows:
+        key = (hash_a, hash_b)
+        if key not in found or row_id > found[key][0]:
+            found[key] = (row_id, verdict)
+    return {key: verdict for key, (_, verdict) in found.items()}
+
+
 async def record_verdicts(
     session: AsyncSession,
     kind: ProbeKind,
@@ -179,12 +244,15 @@ async def record_verdicts(
     now: datetime | None = None,
     rung: RungStamp | None = None,
     temperature: str | None = None,
+    answers: Mapping[VerdictKey, str] | None = None,
 ) -> int:
     """Append each verdict whose key has no record, or whose newest record differs.
 
     ``rung`` stamps the rows with the ladder rung that asked.
     ``temperature`` is what the answering calls sent, as
-    :func:`particles.llm.observe_sampling` observed it.
+    :func:`particles.llm.observe_sampling` observed it. ``answers``, when
+    given, is stored in each written row's ``answer`` column by key: the
+    second reading's reason.
     Returns the number of rows written. Flushes; the caller commits.
     """
     if not verdicts:
@@ -202,6 +270,7 @@ async def record_verdicts(
             recorded_at=at,
             rung=None if rung is None else str(rung),
             temperature=temperature,
+            answer=None if answers is None else answers.get(key),
         )
         for key, verdict in verdicts.items()
         if known.get(key) is not verdict
@@ -209,6 +278,90 @@ async def record_verdicts(
     session.add_all(rows)
     await session.flush()
     return len(rows)
+
+
+@dataclass(frozen=True)
+class RecordedReading:
+    """The newest recorded verdict for one key, with what the row says about it."""
+
+    verdict: bool
+    #: The row's ``answer`` text, ``None`` on a row that stored none.
+    answer: str | None
+    #: ``provider/model`` that answered.
+    model: str
+    recorded_at: datetime
+
+
+async def lookup_readings(
+    session: AsyncSession,
+    kind: ProbeKind,
+    prompt_hash: str,
+    keys: Iterable[VerdictKey],
+) -> dict[VerdictKey, RecordedReading]:
+    """:func:`lookup_verdicts` with each newest row's answer, model and time.
+
+    What lint reads to report a pair a recorded second reading rejected
+    without asking again.
+    """
+    wanted = list(dict.fromkeys(keys))
+    found: dict[VerdictKey, tuple[int, RecordedReading]] = {}
+    for start in range(0, len(wanted), _CHUNK):
+        chunk = wanted[start : start + _CHUNK]
+        rows = await session.execute(
+            select(
+                ProbeVerdictRow.id,
+                ProbeVerdictRow.hash_a,
+                ProbeVerdictRow.hash_b,
+                ProbeVerdictRow.verdict,
+                ProbeVerdictRow.answer,
+                ProbeVerdictRow.model,
+                ProbeVerdictRow.recorded_at,
+            ).where(
+                ProbeVerdictRow.probe_kind == kind.value,
+                ProbeVerdictRow.prompt_hash == prompt_hash,
+                tuple_(ProbeVerdictRow.hash_a, ProbeVerdictRow.hash_b).in_(chunk),
+            )
+        )
+        for row_id, hash_a, hash_b, verdict, answer, model, recorded_at in rows:
+            key = (hash_a, hash_b)
+            if key not in found or row_id > found[key][0]:
+                at = recorded_at if recorded_at.tzinfo else recorded_at.replace(tzinfo=UTC)
+                found[key] = (row_id, RecordedReading(verdict, answer, model, at))
+    return {key: reading for key, (_, reading) in found.items()}
+
+
+async def keys_newest_answered(
+    session: AsyncSession, kind: ProbeKind, prompt_hash: str, verdict: bool
+) -> list[tuple[VerdictKey, datetime]]:
+    """Every key whose newest row of ``kind`` under ``prompt_hash`` says ``verdict``.
+
+    Newest first, by when that row was recorded; shadow rows are not read.
+    What the census reads to find the second readings that rejected a pair,
+    the backlog of census changes. Reads every row of one kind
+    and prompt, which grows with the pairs that kind was ever asked.
+    """
+    rows = await session.execute(
+        select(
+            ProbeVerdictRow.id,
+            ProbeVerdictRow.hash_a,
+            ProbeVerdictRow.hash_b,
+            ProbeVerdictRow.verdict,
+            ProbeVerdictRow.recorded_at,
+        ).where(
+            ProbeVerdictRow.probe_kind == kind.value,
+            ProbeVerdictRow.prompt_hash == prompt_hash,
+            ProbeVerdictRow.shadow.is_(False),
+        )
+    )
+    newest: dict[VerdictKey, tuple[int, bool, datetime]] = {}
+    for row_id, hash_a, hash_b, said, recorded_at in rows:
+        key = (hash_a, hash_b)
+        if key not in newest or row_id > newest[key][0]:
+            at = recorded_at if recorded_at.tzinfo else recorded_at.replace(tzinfo=UTC)
+            newest[key] = (row_id, said, at)
+    found = [(key, at, row_id) for key, (row_id, said, at) in newest.items() if said is verdict]
+    found.sort(key=lambda item: (item[1], item[2]), reverse=True)
+    return [(key, at) for key, at, _ in found]
 
 
 async def lookup_stamped_verdicts(
@@ -505,6 +658,36 @@ async def _newest_rung_verdicts(
     return {key: value for key, (_, value) in found.items()}
 
 
+async def newest_rung_verdicts(
+    session: AsyncSession, stamp: RungStamp, keys: Sequence[VerdictKey], *, shadow: bool
+) -> dict[VerdictKey, str]:
+    """The newest verdict ``stamp`` recorded for each of ``keys``, shadow or admitted rows."""
+    return await _newest_rung_verdicts(session, rung_kind(stamp.name), stamp.version, shadow, keys)
+
+
+async def rung_verdict_keys(
+    session: AsyncSession, stamp: RungStamp, verdict: str, *, shadow: bool
+) -> list[VerdictKey]:
+    """The inputs whose newest verdict from ``stamp`` is ``verdict``, oldest first.
+
+    The population a rung's labelling sheet is drawn from: each input once,
+    at the verdict the rung last gave it.
+    """
+    rows = await session.execute(
+        select(ProbeVerdictRow.hash_a, ProbeVerdictRow.hash_b, ProbeVerdictRow.rung_verdict)
+        .where(
+            ProbeVerdictRow.probe_kind == rung_kind(stamp.name),
+            ProbeVerdictRow.prompt_hash == stamp.version,
+            ProbeVerdictRow.shadow == shadow,
+        )
+        .order_by(ProbeVerdictRow.id)
+    )
+    newest: dict[VerdictKey, str | None] = {}
+    for hash_a, hash_b, value in rows:
+        newest[(hash_a, hash_b)] = value
+    return [key for key, value in newest.items() if value == verdict]
+
+
 async def record_rung_verdicts(
     session: AsyncSession,
     stamp: RungStamp,
@@ -555,7 +738,12 @@ async def record_rung_verdicts(
 
 @dataclass(frozen=True)
 class ShadowStanding:
-    """A shadow rung's running precision for one verdict it returns."""
+    """A shadow rung's agreement with the model probe, for one verdict it returns.
+
+    Agreement, never precision: the probe has no measured
+    accuracy against the owner, so this line admits nothing. The rung's
+    admission is read on the owner's labels (:func:`owner_standings`).
+    """
 
     rung: str
     """The rung's stamp, ``name@version``."""
@@ -563,31 +751,30 @@ class ShadowStanding:
     """The verdict value this line measures (``yes``, ``no``, …)."""
     recorded: int
     """Inputs the rung gave this verdict on."""
-    labelled: int
-    """…of those, inputs the labels cover: the bar's input count."""
-    correct: int
-    """…of those, inputs where the label agrees."""
+    probe_labelled: int
+    """…of those, inputs a probe answered."""
+    probe_agreed: int
+    """…of those, inputs where the probe's answer agrees."""
 
     @property
-    def precision(self) -> float | None:
-        """``correct / labelled``, or ``None`` with no labelled input yet."""
-        return self.correct / self.labelled if self.labelled else None
+    def agreement(self) -> float | None:
+        """``probe_agreed / probe_labelled``, or ``None`` with no probe answer yet."""
+        return self.probe_agreed / self.probe_labelled if self.probe_labelled else None
 
 
 async def shadow_standings(
     session: AsyncSession,
     label_kinds: Sequence[ProbeKind] = (ProbeKind.SECOND_READING, ProbeKind.CONTRADICTION),
 ) -> list[ShadowStanding]:
-    """Each shadow rung's running precision against the probes' answers.
+    """Each shadow rung's agreement with the probes' answers.
 
     A shadow rung's verdicts accrue night after night beside the probe's
-    answers on the same inputs. The label of an input is the newest answer of
-    the first kind in ``label_kinds`` that answered it, under any prompt
-    version: for the contradiction ladder, the second reading where one ran,
-    else the census probe. A shadow ``no`` is correct when the label is NO,
-    any other verdict when it is YES. The owner's labels in the kept fixture
-    are keyed on particle ids, not contents, and are joined by the milestone's
-    benchmark, not here.
+    answers on the same inputs. The answer for an input is the newest of the
+    first kind in ``label_kinds`` that answered it, under any prompt version:
+    for the contradiction ladder, the second reading where one ran, else the
+    census probe. The census is the only writer of shadow rows and asks the
+    contradiction question, which is what the default kinds answer. A shadow
+    ``no`` agrees when the answer is NO, any other verdict when it is YES.
     """
     rows = (
         await session.execute(
@@ -641,6 +828,127 @@ async def shadow_standings(
             cell[1] += 1
             cell[2] += int(labels[key] == (value in POSITIVE_VERDICTS))
     return [
-        ShadowStanding(rung=rung, verdict=value, recorded=r, labelled=lab, correct=ok)
+        ShadowStanding(rung=rung, verdict=value, recorded=r, probe_labelled=lab, probe_agreed=ok)
         for (rung, value), (r, lab, ok) in sorted(tally.items())
+    ]
+
+
+async def record_owner_labels(
+    session: AsyncSession,
+    question: QuestionKind,
+    label_set: LabelSet,
+    labels: Mapping[VerdictKey, str],
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Append the owner's labels of one label set, one row per pair or claim.
+
+    ``labels`` maps each pair's key (:func:`~particles.core.probe_verdict.owner_key`),
+    or each claim's for a one-claim question
+    (:func:`~particles.core.probe_verdict.owner_claim_key`),
+    to the owner's verdict in ``question``'s vocabulary
+    (:func:`~particles.core.probe_verdict.owner_verdict`). A label equal to the
+    newest one already recorded for its key in the same label set adds
+    nothing, so recording a sheet again is idempotent; a changed label adds a
+    row, and the newest is the one counted. Returns the rows written. Flushes;
+    the caller commits. Raises ``ValueError`` when ``label_set.audits`` or a
+    label is not a verdict of ``question``.
+    """
+    kind = owner_kind(question)
+    # A set that audits a verdict outside the question's vocabulary would score
+    # every label wrong; so would a label outside it.
+    if owner_verdict(question, label_set.audits) != label_set.audits:
+        raise ValueError(f"{label_set.tag}: audits is not a {question} verdict")
+    for value in labels.values():
+        if owner_verdict(question, value) != value:
+            raise ValueError(f"{value!r} is not a {question} verdict; fold it with owner_verdict")
+    if not labels:
+        return 0
+    wanted = list(dict.fromkeys(labels))
+    known = await _newest_rung_verdicts(session, kind, label_set.tag, False, wanted)
+    at = now or datetime.now(UTC)
+    rows = [
+        ProbeVerdictRow(
+            probe_kind=kind,
+            prompt_hash=label_set.tag,
+            hash_a=key[0],
+            hash_b=key[1],
+            verdict=value in POSITIVE_VERDICTS,
+            model=OWNER_STAMP,
+            recorded_at=at,
+            rung=OWNER_STAMP,
+            rung_verdict=value,
+            shadow=False,
+            temperature=NO_SAMPLING,
+        )
+        for key, value in labels.items()
+        if known.get(key) != value
+    ]
+    session.add_all(rows)
+    await session.flush()
+    return len(rows)
+
+
+@dataclass(frozen=True)
+class OwnerStanding:
+    """One label set's tally of the owner's labels: what its bar reads."""
+
+    question: str
+    """The question the labels answer (``duplicate``, ``contradiction``, …)."""
+    label_set: LabelSet
+    labelled: int
+    """Pairs the owner labelled in this set, each counted once at its newest label."""
+    correct: int
+    """…of those, labels that agree with the verdict the set audits."""
+
+
+async def owner_standings(session: AsyncSession) -> list[OwnerStanding]:
+    """Every label set's tally of the owner's labels, ready for its bar (§5).
+
+    A pair's label is its newest row in the set. A row whose version is not a
+    label-set tag, or names a bar this build does not know, is skipped rather
+    than read on the wrong bar.
+    """
+    rows = (
+        await session.execute(
+            select(
+                ProbeVerdictRow.id,
+                ProbeVerdictRow.probe_kind,
+                ProbeVerdictRow.prompt_hash,
+                ProbeVerdictRow.hash_a,
+                ProbeVerdictRow.hash_b,
+                ProbeVerdictRow.rung_verdict,
+            ).where(ProbeVerdictRow.probe_kind.startswith(OWNER_KIND_PREFIX))
+        )
+    ).all()
+    newest: dict[tuple[str, str, VerdictKey], tuple[int, str]] = {}
+    for row_id, kind, tag, hash_a, hash_b, value in rows:
+        if value is None:
+            continue
+        slot = (kind, tag, (hash_a, hash_b))
+        if slot not in newest or row_id > newest[slot][0]:
+            newest[slot] = (row_id, value)
+    sets: dict[str, LabelSet | None] = {}
+    tally: dict[tuple[str, str], list[int]] = {}
+    for (kind, tag, _), (_, value) in newest.items():
+        if tag not in sets:
+            try:
+                sets[tag] = LabelSet.parse(tag)
+            except ValueError:
+                sets[tag] = None
+        label_set = sets[tag]
+        if label_set is None:
+            continue
+        cell = tally.setdefault((kind, tag), [0, 0])
+        cell[0] += 1
+        cell[1] += int(value == label_set.audits)
+    return [
+        OwnerStanding(
+            question=kind.removeprefix(OWNER_KIND_PREFIX),
+            label_set=label_set,
+            labelled=labelled,
+            correct=correct,
+        )
+        for (kind, tag), (labelled, correct) in sorted(tally.items())
+        if (label_set := sets[tag]) is not None
     ]

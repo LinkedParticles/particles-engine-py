@@ -6,9 +6,10 @@
 
 Two callers share one write. The batch path recovers the names the non-entity
 gate stripped from existing orphans and relinks them, scoped by
-their project (``particles subjects relink-gated``, the ``gated_subjects``
-curation card). The per-card path attaches the one Subject an operator chose
-(the ``assign-subject`` gesture). Neither supersedes: a subject link is an
+their project (``particles subjects relink-gated``). The per-card path
+attaches the Subject an operator chose (the ``assign-subject`` gesture) or
+the ones the plan recovered for that one belief and the operator accepted
+(``accept-subject``). Neither supersedes: a subject link is an
 annotation, changed in place, so the belief keeps its id, its
 utility evidence and its observer scope.
 
@@ -40,9 +41,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from particles.config import SubjectGateConfig, get_config
 from particles.core.observer_scope import project_keys
 from particles.core.schema import ParticleType
+from particles.core.work_fold import parse_work_id
 from particles.extraction.subject_gate import (
     GATED_SUBJECTS_KEY,
     QUALIFY,
+    SUPPRESS,
     classify_non_entity,
     is_qualifiable,
 )
@@ -68,7 +71,15 @@ class RecoveredName:
 
 
 def _qualifies(name: str, cfg: SubjectGateConfig) -> str | None:
-    """The gate class of ``name`` when the gate is configured to qualify it."""
+    """The gate class of ``name`` when the gate is configured to qualify it.
+
+    A commit, branch or task id the gate suppresses is never
+    recovered, even when its shape is also a qualified class's
+    (``task_1e3b6538`` reads as a snake_case symbol).
+    """
+    work_id = parse_work_id(name, branch_prefixes=cfg.work_ids.branch_prefixes)
+    if work_id is not None and cfg.dispositions.get(work_id.token_class) == SUPPRESS:
+        return None
     token_class = classify_non_entity(name, cli_binaries=cfg.cli_binaries, allowlist=cfg.allowlist)
     if token_class is None or cfg.dispositions.get(token_class) != QUALIFY:
         return None
@@ -162,8 +173,8 @@ async def plan_gated_relink(
     Walks the ACTIVE particles with no subject link that ``subject_expected``
     says should have one, so DOCUMENT_META and non-asserted claims
     are never touched. ``tiers`` defaults to ``subject_gate.relink_tiers``.
-    ``particle_ids`` narrows the walk (a test seam and a future per-entry
-    card). No write, no LLM, no network.
+    ``particle_ids`` narrows the walk (the ``accept-subject`` write plans one
+    belief). No write, no LLM, no network.
     """
     from particles.corpus.store import list_entry_tag_rows
     from particles.store.particle_store import ParticleRow
@@ -194,7 +205,14 @@ async def plan_gated_relink(
     if not rows:
         return plan
 
-    entries = {eid: (uri, tags) for eid, uri, tags in await list_entry_tag_rows(session)}
+    # A narrowed plan (one belief, for ``accept-subject``) reads only the
+    # entries its beliefs cite, since it runs inside the writer lock.
+    cited = (
+        {eid for row in rows if (eid := _first_source_entry(row[5]))}
+        if particle_ids is not None
+        else None
+    )
+    entries = {eid: (uri, tags) for eid, uri, tags in await list_entry_tag_rows(session, cited)}
     keys: dict[str, str | None] = {}
 
     for pid, content, ptype, props_json, sc_json, prov_json in rows:
@@ -347,14 +365,24 @@ async def relink_subjects(
     *,
     actor: str,
     names: list[str] | None = None,
+    suggested: Sequence[RecoveredName] | None = None,
 ) -> RelinkResult:
     """Attach operator-chosen Subjects to one unlinked belief in place.
 
     The ``assign-subject`` write. ``names`` are the operator's spellings, used
     only to bind the structured claim's subject term. Raises ``ValueError``
     when the particle is missing or already linked. Does not commit.
+
+    ``suggested`` is set by ``accept-subject``: the names the
+    relink plan recovered, which the operator accepted. They are recorded on
+    the event as ``[[name, gate class], …]``. The event stays the per-belief
+    one (``batch`` false, ``subject_ids``), so Undo reads it as it reads an
+    assign's.
     """
     linked = await _attach_and_bind(session, particle_id, subject_ids, names or [])
+    payload: dict[str, object] = {"batch": False, "relinked": 1, "subject_ids": linked}
+    if suggested is not None:
+        payload["suggested"] = [[r.name, r.token_class] for r in suggested]
     event = await record_event(
         session,
         actor=actor,
@@ -363,7 +391,7 @@ async def relink_subjects(
             (EventRefKind.PARTICLE, particle_id),
             *[(EventRefKind.SUBJECT, sid) for sid in linked],
         ],
-        payload={"batch": False, "relinked": 1, "subject_ids": linked},
+        payload=payload,
     )
     return RelinkResult(relinked=[particle_id], subjects=linked, event_id=event.event_id)
 

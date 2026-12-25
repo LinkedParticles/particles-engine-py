@@ -56,7 +56,7 @@ from particles.render.article_synthesis.render import (
     render_synthesised_article,
 )
 from particles.render.article_synthesis.topic import SynthesisTopic
-from particles.render.escape import prose_text
+from particles.render.escape import prose_text, without_format_chars
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -155,7 +155,7 @@ def _rebuild_cached_article(
     frontmatter, _h1, prose, _references = split_rendered_article(cached)
     if frontmatter.get("synthesis") != "llm":
         return None
-    prose = _strip_inline_footnote_defs(prose)
+    prose = _strip_inline_footnote_defs(without_format_chars(prose))
     seen, invalid = validate_citations(prose, {_short_id(p.id) for p in particles})
     if invalid or not seen:
         return None
@@ -390,6 +390,11 @@ async def render_article(
                 exc,
             )
             break  # No point retrying when the seam itself is broken.
+
+        # Every check below reads the text the article will carry. An invisible
+        # character inside a marker would hide it from them and be dropped when
+        # the body is neutralized (security review 2026-12-23-1, RD13).
+        llm_body = without_format_chars(llm_body)
 
         # Strip any inline footnote definitions the LLM emitted in
         # violation of the prompt. The exporter appends the canonical

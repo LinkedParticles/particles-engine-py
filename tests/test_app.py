@@ -197,6 +197,29 @@ async def _add_subject(name: str = "Test") -> str:
     return subj.id
 
 
+async def _add_abstraction_candidate(premise_ids: list[str]) -> str:
+    """Record a pending ``ABSTRACTION_CANDIDATE`` event over the premises."""
+    from particles.db import session_scope
+    from particles.store.event_store import EventRefKind, OperatorEventType, record_event
+
+    async with session_scope() as session:
+        event = await record_event(
+            session,
+            actor="consolidation:abstraction",
+            event_type=OperatorEventType.ABSTRACTION_CANDIDATE,
+            refs=[(EventRefKind.PARTICLE, pid) for pid in premise_ids],
+            payload={
+                "claim": "General claim.",
+                "rationale": "because",
+                "premise_ids": premise_ids,
+                "subject_ids": ["subj-1"],
+                "confidence_value": 0.6,
+            },
+        )
+        await session.commit()
+    return str(event.event_id)
+
+
 async def _add_active_particle(*, content: str = "A claim.") -> str:
     from particles.db import session_scope
     from particles.store.particle_store import insert_particle
@@ -214,6 +237,36 @@ async def _add_active_particle(*, content: str = "A claim.") -> str:
         await insert_particle(session, p)
         await session.commit()
     return p.id
+
+
+async def _add_retired_pair() -> tuple[str, str]:
+    """A claim retired as replaced and the ACTIVE claim whose ``supersedes`` names it."""
+    from particles.core.status import StatusReason
+    from particles.db import session_scope
+    from particles.store.particle_store import insert_particle, update_particle_status
+
+    def claim(content: str, supersedes: str | None = None) -> Particle:
+        return Particle(
+            id=str(uuid.uuid4()),
+            content=content,
+            confidence=Confidence(value=0.9, calibration_source=CalibrationSource.EXTRACTOR_DIRECT),
+            uncertainty_nature=UncertaintyNature.EPISTEMIC,
+            asserted_by="test",
+            asserted_at=datetime.now(UTC),
+            status=Status.ACTIVE,
+            supersedes=supersedes,
+        )
+
+    retired = claim("The build is at version 1.")
+    replacement = claim("The build is at version 2.", supersedes=retired.id)
+    async with session_scope() as session:
+        await insert_particle(session, retired)
+        await insert_particle(session, replacement)
+        await update_particle_status(
+            session, retired.id, Status.PROVENANCE_STALE, StatusReason.SUPERSEDED_BY_UPDATE
+        )
+        await session.commit()
+    return retired.id, replacement.id
 
 
 async def _add_conflict_trio() -> tuple[str, str, str]:
@@ -591,6 +644,96 @@ class TestCuration:
         body = client.get("/curation", params={"semantic": False}).json()
         assert body["withheld"] == {"identifier_cross@1": 0}
 
+    def test_response_carries_the_reach_block(self, client: TestClient) -> None:
+        # off as compiled, so every open card is offered and the
+        # block says the rule was not applied.
+        body = client.get("/curation", params={"semantic": False}).json()
+        assert body["reach"] == {
+            "applied": False,
+            "awake": body["open_count"],
+            "dormant": 0,
+            "window_days": 90,
+            "reason": "disabled",
+            "awake_by_kind": {},
+            "dormant_by_kind": {},
+        }
+
+    def test_dormant_lists_the_cards_no_session_has_reached(self, client: TestClient) -> None:
+        from particles.config import get_config
+
+        get_config().curation.reach.enabled = True
+        met = _run_async(_add_active_particle())
+        unmet = _run_async(_add_active_particle())
+
+        async def _show() -> None:
+            from particles.db import session_scope
+            from particles.store.session_exposure_store import (
+                SessionExposure,
+                ShownBelief,
+                record_session_exposure,
+            )
+
+            async with session_scope(write=True) as session:
+                await record_session_exposure(
+                    session,
+                    SessionExposure(
+                        session_id="s-1",
+                        recorded_at=datetime.now(UTC),
+                        source="startup",
+                        action="full",
+                        project_key="",
+                        observer_scope_applied=False,
+                        beliefs=[ShownBelief(particle_id=met, shown_as="digest")],
+                    ),
+                )
+                await session.commit()
+
+        _run_async(_show())
+
+        def ids(body: dict[str, Any]) -> set[str]:
+            return {pid for card in body["cards"] for pid in card["particle_ids"]}
+
+        # The two claims have no subject and no suggestion, so their cards are
+        # listed only when the kind is asked for.
+        asked = {"semantic": False, "kind": "no_subject"}
+        awake = client.get("/curation", params=asked).json()
+        asleep = client.get("/curation", params={**asked, "dormant": True}).json()
+        assert awake["reach"]["applied"] is True
+        assert awake["reach"]["awake"] + awake["reach"]["dormant"] == awake["open_count"]
+        assert met in ids(awake) and unmet not in ids(awake)
+        assert unmet in ids(asleep) and met not in ids(asleep)
+        assert asleep["open_count"] == awake["open_count"]
+        # By key, a dormant card opens like any other.
+        key = next(c["key"] for c in asleep["cards"] if unmet in c["particle_ids"])
+        assert client.get(f"/curation/cards/{key}").status_code == 200
+
+    def test_session_bound_is_counted_and_listed_on_request(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the count rides every response; the flag lists the claims.
+        import particles.api.app as app_module
+
+        seen: list[bool] = []
+        real = app_module.build_curation_queue
+
+        async def _spy(session: Any, **kwargs: Any) -> Any:
+            seen.append(kwargs["session_bound"])
+            return await real(session, **kwargs)
+
+        monkeypatch.setattr(app_module, "build_curation_queue", _spy)
+        body = client.get("/curation", params={"semantic": False}).json()
+        assert body["session_bound"] == 0
+        assert "session_bound_ids" not in body
+        listed = client.get("/curation", params={"semantic": False, "session_bound": True})
+        assert listed.status_code == 200 and listed.json()["cards"] == []
+        assert seen == [False, True]
+        for extra in ({"dormant": True}, {"kind": "duplicate_group"}):
+            refused = client.get(
+                "/curation", params={"semantic": False, "session_bound": True, **extra}
+            )
+            assert refused.status_code == 400
+        assert seen == [False, True]
+
     def test_card_lookup_is_404_for_a_key_no_open_card_has(self, client: TestClient) -> None:
         # the one-card read; a key with a colon rides the path.
         resp = client.get("/curation/cards/subjectless_source:nope")
@@ -655,6 +798,21 @@ class TestCuration:
         assert card["suggested_gestures"] == ["resolve", "snooze"]
         assert card["resolve_actions"] == ["PREFER_A", "PREFER_B", "BOTH_VALID", "DISCARD"]
         assert "leverage" in card
+
+    def test_a_retirement_card_is_listed_only_on_request(self, client: TestClient) -> None:
+        # the claim is already retired, so its card asks for a label
+        # and not a decision. The queue leaves it out and says how many there are.
+        retired_id, replacement_id = _run_async(_add_retired_pair())
+        body = client.get("/curation", params={"semantic": False}).json()
+        assert "demotion" not in [c["kind"] for c in body["cards"]]
+        assert body["on_request"]["demotion"] == 1
+        assert body["open_count"] == body["count"]
+
+        asked = client.get("/curation", params={"semantic": False, "kind": "demotion"}).json()
+        [card] = asked["cards"]
+        assert card["particle_ids"] == [retired_id, replacement_id]
+        assert asked["open_count"] == 1
+        assert asked["on_request"] == {}
 
     def test_kind_filter_restricts_card_kinds(self, client: TestClient) -> None:
         _run_async(_add_inconsistency())
@@ -1200,6 +1358,14 @@ async def _seed_two_source_citation(url: str) -> None:
         await session.commit()
 
 
+class TestLinksSuggestBounds:
+    def test_a_threshold_below_the_floor_is_a_422(self, client: TestClient) -> None:
+        """a low threshold would return most pairs in the store."""
+        resp = client.post("/links/suggest", json={"threshold": 0.0})
+        assert resp.status_code == 422
+        assert "threshold" in resp.json()["detail"]
+
+
 class TestCorpusLinksSuggest:
     def test_suggest_empty(self, client: TestClient) -> None:
         resp = client.post("/corpus/links/suggest", json={})
@@ -1263,6 +1429,20 @@ class TestLint:
         assert resp.status_code == 200
         body = resp.json()
         assert "findings" in body
+
+    def test_verify_reaches_the_operation(self, client: TestClient) -> None:
+        """``verify`` defaults on and ``false`` is passed through."""
+        from unittest.mock import AsyncMock, patch
+
+        from particles.core.schema import LintReport
+
+        run = AsyncMock(return_value=LintReport())
+        with patch("particles.api.app.run_lint", run):
+            assert client.post("/lint", json={"semantic": False}).status_code == 200
+            assert run.await_args.kwargs["verify"] is True
+            body = {"semantic": False, "verify": False}
+            assert client.post("/lint", json=body).status_code == 200
+            assert run.await_args.kwargs["verify"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -1490,6 +1670,15 @@ class TestSubjects:
         get_resp = client.get(f"/subjects/{sid}")
         assert get_resp.status_code == 200
         assert get_resp.json()["canonical_name"] == "Marie Curie"
+
+    @pytest.mark.parametrize(
+        "name", ["p-26e4eca9", "26e4eca9", "26e4eca9-1234-4abc-8def-0123456789ab"]
+    )
+    def test_create_refuses_a_record_id_name(self, client: TestClient, name: str) -> None:
+        resp = client.post("/subjects", json={"canonical_name": name})
+        assert resp.status_code == 422
+        assert "not a subject name" in resp.text
+        assert client.get("/subjects").json() == []
 
     def test_get_unknown_subject_404(self, client: TestClient) -> None:
         resp = client.get(f"/subjects/{uuid.uuid4()}")
@@ -2132,6 +2321,32 @@ def _extracted_particle(
     )
 
 
+async def _insert_retirement(retired: Particle, winner: Particle) -> None:
+    """Two extracted claims, the first retired by update in favour of the second."""
+    from particles.core.status import StatusReason
+    from particles.db import session_scope
+    from particles.ingest.conflict_plan import plan_update_event
+    from particles.store.event_store import record_event
+    from particles.store.particle_store import insert_particle, update_particle_status
+
+    async with session_scope() as session:
+        await insert_particle(session, retired)
+        await insert_particle(session, winner)
+        await update_particle_status(
+            session, retired.id, Status.PROVENANCE_STALE, StatusReason.SUPERSEDED_BY_UPDATE
+        )
+        event = plan_update_event(retired.id, winner.id, route="ladder")
+        await record_event(
+            session,
+            actor=event.actor,
+            event_type=event.event_type,
+            reason=event.reason,
+            refs=list(event.refs),
+            payload=dict(event.payload),
+        )
+        await session.commit()
+
+
 @pytest.mark.usefixtures("operator_key")
 class TestOperatorCurationWrites:
     """Operator-scoped curation writes + subject-assign."""
@@ -2149,6 +2364,37 @@ class TestOperatorCurationWrites:
 
     def test_operator_retract_disabled_403(self, client: TestClient) -> None:
         resp = client.post("/particles/some-id/retract", json={"reason": "x"})
+        assert resp.status_code == 403
+
+    def test_operator_restore_returns_a_retired_claim(
+        self, client: TestClient, belief_writes_enabled: None, tmp_path: Path
+    ) -> None:
+        # The curation card's road back for a wrong retirement.
+        from particles.config import get_config
+
+        get_config().benchmark.runs_dir = str(tmp_path / "runs")
+        retired = _extracted_particle("The window is 14 days.")
+        winner = _extracted_particle("The window is 30 days.")
+        _run_async(_insert_retirement(retired, winner))
+
+        assert client.post(f"/particles/{retired.id}/restore", json={}).status_code == 422
+        resp = client.post(f"/particles/{retired.id}/restore", json={"replacement": "wrong"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["retired_id"] == retired.id and body["replacement_id"] == winner.id
+        assert body["ruling"] == "wrong" and body["retracted"] is True
+        successor = client.get(f"/particles/{body['successor_id']}").json()
+        assert successor["status"] == Status.ACTIVE.value
+        assert successor["content"] == retired.content
+        assert client.get(f"/particles/{winner.id}").json()["status"] == Status.RETRACTED.value
+        # Restored once; the winner was never such a retirement.
+        again = client.post(f"/particles/{retired.id}/restore", json={"replacement": "holds"})
+        assert again.status_code == 400 and "already restored" in again.json()["detail"]
+        other = client.post(f"/particles/{winner.id}/restore", json={"replacement": "holds"})
+        assert other.status_code == 400
+
+    def test_operator_restore_disabled_403(self, client: TestClient) -> None:
+        resp = client.post("/particles/some-id/restore", json={"replacement": "wrong"})
         assert resp.status_code == 403
 
     def test_operator_supersede_extracted_belief(
@@ -2220,6 +2466,16 @@ class TestOperatorCurationWrites:
         )
         assert resp.status_code == 403
 
+    def test_assign_subject_refuses_a_record_id_name(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        target = _extracted_particle("An orphaned claim.")
+        _run_async(_insert(target))
+        resp = client.post(f"/particles/{target.id}/subjects", json={"subject_name": "p-26e4eca9"})
+        assert resp.status_code == 400
+        assert "not a subject name" in resp.json()["detail"]
+        assert client.get("/subjects").json() == []
+
     def test_assign_subject_by_id_links_in_place(
         self, client: TestClient, belief_writes_enabled: None
     ) -> None:
@@ -2271,6 +2527,150 @@ class TestOperatorCurationWrites:
     def test_assign_subject_disabled_403(self, client: TestClient) -> None:
         resp = client.post("/particles/x/subjects", json={"subject_name": "Y"})
         assert resp.status_code == 403
+
+    def test_change_subject_swap_and_undo(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        """the assign answers its event, the change swaps, Undo inverts each."""
+        first = client.post("/subjects", json={"canonical_name": "First Pick"}).json()
+        second = client.post("/subjects", json={"canonical_name": "Second Pick"}).json()
+        target = _extracted_particle("A claim about the wrong subject.")
+        _run_async(_insert(target))
+        assigned = client.post(f"/particles/{target.id}/subjects", json={"subject_id": first["id"]})
+        assert assigned.status_code == 200
+        assign_body = assigned.json()
+        assert assign_body["subject_id"] == first["id"] and assign_body["event_id"]
+
+        changed = client.post(
+            f"/particles/{target.id}/subjects/change",
+            json={"from_subject_id": first["id"], "to_subject_id": second["id"]},
+        )
+        assert changed.status_code == 200, changed.text
+        body = changed.json()
+        assert body["before"] == [first["id"]] and body["after"] == [second["id"]]
+        assert body["added_subject_name"] == "Second Pick" and not body["subjectless"]
+        same = client.get(f"/particles/{target.id}").json()
+        assert same["id"] == target.id and same["subject_ids"] == [second["id"]]
+
+        undone = client.post(
+            f"/particles/{target.id}/subjects/undo", json={"event_id": body["event_id"]}
+        )
+        assert undone.status_code == 200
+        assert undone.json()["after"] == [first["id"]]
+        assert undone.json()["undoes"] == body["event_id"]
+        # Then the assign, which returns the belief to the subjectless queue.
+        unassigned = client.post(
+            f"/particles/{target.id}/subjects/undo", json={"event_id": assign_body["event_id"]}
+        )
+        assert unassigned.status_code == 200 and unassigned.json()["subjectless"] is True
+        assert client.get(f"/particles/{target.id}").json()["subject_ids"] == []
+        events = client.get("/events", params={"type": "PARTICLE_SUBJECT_CHANGED"}).json()
+        assert len(events) == 3
+
+    def test_change_subject_400_and_409(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        a = client.post("/subjects", json={"canonical_name": "Subject A"}).json()
+        b = client.post("/subjects", json={"canonical_name": "Subject B"}).json()
+        c = client.post("/subjects", json={"canonical_name": "Subject C"}).json()
+        target = _extracted_particle("A linked claim.", subject_ids=[a["id"]])
+        _run_async(_insert(target))
+        url = f"/particles/{target.id}/subjects/change"
+        # A link the belief does not have, and no target at all.
+        assert (
+            client.post(url, json={"from_subject_id": b["id"], "remove": True}).status_code == 400
+        )
+        assert client.post(url, json={"from_subject_id": a["id"]}).status_code == 400
+        first = client.post(url, json={"from_subject_id": a["id"], "to_subject_id": b["id"]})
+        client.post(url, json={"from_subject_id": b["id"], "to_subject_id": c["id"]})
+        # The first change's Undo is refused: the links moved since.
+        stale = client.post(
+            f"/particles/{target.id}/subjects/undo", json={"event_id": first.json()["event_id"]}
+        )
+        assert stale.status_code == 409
+        assert client.get(f"/particles/{target.id}").json()["subject_ids"] == [c["id"]]
+
+    def test_accept_suggested_subject_links_refuses_and_undoes(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        """link what the card showed, or 409 with the current suggestion."""
+        from particles.core.schema import Mutability, ProvenanceRef, ProvenanceRefType
+        from particles.corpus.deposit import deposit_text_versioned
+        from particles.db import session_scope
+
+        async def _seed() -> Particle:
+            async with session_scope() as session:
+                entry_id, _snap, _same = await deposit_text_versioned(
+                    session,
+                    text="a transcript",
+                    uri_r="claude-code://session/accept",
+                    source_type="CONVERSATION",
+                    mutability=Mutability.APPEND_ONLY,
+                    tags=["claude-code", "project:k1"],
+                )
+                await session.commit()
+            orphan = _extracted_particle("`codec.py` is the core of the format.").model_copy(
+                update={
+                    "provenance": [
+                        ProvenanceRef(
+                            type=ProvenanceRefType.SOURCE,
+                            corpus_entry_id=entry_id,
+                            snapshot_id=None,
+                        )
+                    ]
+                }
+            )
+            await _insert(orphan)
+            return orphan
+
+        target = _run_async(_seed())
+        url = f"/particles/{target.id}/subjects/accept"
+        stale = client.post(
+            url,
+            json={"shown": [{"name": "old.py", "token_class": "filename", "namespace_key": "k1"}]},
+        )
+        assert stale.status_code == 409, stale.text
+        current = stale.json()["suggested_subjects"]
+        assert [(s["name"], s["class_label"], s["subject_id"]) for s in current] == [
+            ("codec.py", "file", None)
+        ]
+        assert isinstance(stale.json()["detail"], str)
+        assert client.get(f"/particles/{target.id}").json()["subject_ids"] == []
+
+        shown = [{k: s[k] for k in ("name", "token_class", "namespace_key")} for s in current]
+        accepted = client.post(url, json={"shown": shown})
+        assert accepted.status_code == 200, accepted.text
+        body = accepted.json()
+        linked = client.get(f"/particles/{target.id}").json()["subject_ids"]
+        assert body["subject_ids"] == linked and len(linked) == 1
+        assert body["subjects"][0]["subject_id"] == linked[0]
+
+        # The claim is linked now: the same request is a moved suggestion, with none left.
+        again = client.post(url, json={"shown": shown})
+        assert again.status_code == 409 and again.json()["suggested_subjects"] == []
+
+        undone = client.post(
+            f"/particles/{target.id}/subjects/undo", json={"event_id": body["event_id"]}
+        )
+        assert undone.status_code == 200 and undone.json()["subjectless"] is True
+        assert client.post(url, json={"shown": []}).status_code == 422
+        # A belief that does not exist is refused as such, never as a moved suggestion.
+        missing = client.post(
+            "/particles/00000000-0000-4000-8000-00000000dead/subjects/accept",
+            json={"shown": shown},
+        )
+        assert missing.status_code == 400, missing.text
+
+    def test_accept_suggested_subject_disabled_403(self, client: TestClient) -> None:
+        shown = [{"name": "a.py", "token_class": "filename", "namespace_key": "k"}]
+        assert client.post("/particles/x/subjects/accept", json={"shown": shown}).status_code == 403
+
+    def test_change_subject_disabled_403(self, client: TestClient) -> None:
+        resp = client.post(
+            "/particles/x/subjects/change", json={"from_subject_id": "s", "remove": True}
+        )
+        assert resp.status_code == 403
+        assert client.post("/particles/x/subjects/undo", json={"event_id": "e"}).status_code == 403
 
     def test_affirm_records_event(self, client: TestClient, belief_writes_enabled: None) -> None:
         target = _extracted_particle()
@@ -2370,6 +2770,106 @@ class TestOperatorCurationWrites:
         )
         assert resp.status_code == 403
 
+    def test_unexamined_gesture_disabled_403(self, client: TestClient) -> None:
+        resp = client.post(
+            "/curation/unexamined",
+            json={"card_key": "unexamined_reliance:e-1", "gesture": "affirm", "members": ["a"]},
+        )
+        assert resp.status_code == 403
+
+    def test_unexamined_gesture_needs_its_key(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        resp = client.post(
+            "/curation/unexamined",
+            json={"card_key": "stale:p-a", "gesture": "affirm", "members": ["a"]},
+        )
+        assert resp.status_code == 400
+
+    def test_unexamined_gesture_on_a_closed_card_is_400(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        # the members are read from the served card; none is open.
+        resp = client.post(
+            "/curation/unexamined",
+            json={"card_key": "unexamined_reliance:gone", "gesture": "preview", "members": ["a"]},
+        )
+        assert resp.status_code == 400
+        assert "No open card" in resp.json()["detail"]
+
+    def test_unexamined_preview_writes_nothing_and_retire_needs_a_reason(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        from datetime import UTC, datetime
+        from unittest.mock import AsyncMock, patch
+
+        from particles.operations.curation.cards import (
+            CardKind,
+            CurationCard,
+            MemberExposure,
+            gestures_for,
+        )
+        from particles.operations.curation.unexamined import RetireLine
+
+        served = CurationCard(
+            kind=CardKind.UNEXAMINED_RELIANCE,
+            particle_ids=["p-one"],
+            corpus_entry_id="e-1",
+            diagnostic="test",
+            suggested_gestures=gestures_for(CardKind.UNEXAMINED_RELIANCE),
+            exposures={"p-one": MemberExposure(sessions=12, last_at=datetime.now(UTC))},
+        )
+        line = AsyncMock(
+            return_value=[RetireLine("p-one", "a belief", 12, "Shown to 12 sessions in 90 days.")]
+        )
+        with (
+            patch("particles.api.app.served_unexamined", AsyncMock(return_value=served)),
+            patch("particles.api.app.retire_preview", line),
+        ):
+            preview = client.post(
+                "/curation/unexamined",
+                json={"card_key": served.key, "gesture": "preview", "members": ["p-one"]},
+            )
+            retire = client.post(
+                "/curation/unexamined",
+                json={"card_key": served.key, "gesture": "retire", "members": ["p-one"]},
+            )
+        assert preview.status_code == 200
+        assert preview.json()["preview"][0]["grounds"].startswith("Shown to 12")
+        assert retire.status_code == 400
+        assert "reason" in retire.json()["detail"]
+
+    def test_stranded_region_gesture_disabled_403(self, client: TestClient) -> None:
+        resp = client.post(
+            "/curation/stranded-region",
+            json={"card_key": "stranded_region:s", "gesture": "separate"},
+        )
+        assert resp.status_code == 403
+
+    def test_stranded_region_gesture_needs_a_region_key(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        resp = client.post(
+            "/curation/stranded-region", json={"card_key": "stale:p-a", "gesture": "separate"}
+        )
+        assert resp.status_code == 400
+
+    def test_stranded_region_gesture_on_a_region_no_snapshot_holds_is_400(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        resp = client.post(
+            "/curation/stranded-region",
+            json={"card_key": "stranded_region:s-gone", "gesture": "separate"},
+        )
+        assert resp.status_code == 400
+        assert "latest graph snapshot" in resp.json()["detail"]
+
+    def test_stitch_undo_of_another_event_is_400(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        resp = client.post("/curation/stranded-region/undo", json={"event_id": "e-missing"})
+        assert resp.status_code == 400
+
     def test_duplicate_group_gesture_needs_a_group_key(
         self, client: TestClient, belief_writes_enabled: None
     ) -> None:
@@ -2394,6 +2894,85 @@ class TestOperatorCurationWrites:
             )
         assert resp.status_code == 400
         assert "not an open duplicate group" in resp.json()["detail"]
+
+    def test_abstraction_gesture_disabled_403(self, client: TestClient) -> None:
+        resp = client.post(
+            "/curation/abstraction",
+            json={"card_key": "proposed_abstraction:ev-1", "gesture": "accept"},
+        )
+        assert resp.status_code == 403
+
+    def test_abstraction_gesture_needs_an_abstraction_key(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        resp = client.post(
+            "/curation/abstraction", json={"card_key": "stale:p-a", "gesture": "reject"}
+        )
+        assert resp.status_code == 400
+
+    def test_abstraction_gesture_on_an_unknown_candidate_is_400(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        resp = client.post(
+            "/curation/abstraction",
+            json={"card_key": "proposed_abstraction:gone", "gesture": "accept"},
+        )
+        assert resp.status_code == 400
+        assert "No abstraction candidate event" in resp.json()["detail"]
+
+    def test_rejecting_an_abstraction_records_the_verdict_once(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        premises = [_run_async(_add_active_particle(content=f"Specific {i}.")) for i in range(3)]
+        key = f"proposed_abstraction:{_run_async(_add_abstraction_candidate(premises))}"
+        body = {"card_key": key, "gesture": "reject", "reason": "too vague"}
+        resp = client.post("/curation/abstraction", json=body)
+        assert resp.status_code == 200
+        assert resp.json()["card_key"] == key
+        (event,) = client.get("/events", params={"type": "ABSTRACTION_RESOLVED"}).json()
+        assert event["payload"]["resolution"] == "rejected"
+        assert event["reason"] == "too vague"
+        assert event["actor"] == "http:/curation/abstraction"
+        # a candidate is ruled on once.
+        again = client.post("/curation/abstraction", json={**body, "gesture": "accept"})
+        assert again.status_code == 400
+        assert "already rejected" in again.json()["detail"]
+
+    def test_accepting_an_abstraction_asserts_the_derived_belief(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from particles.store.particle_store import insert_particle
+
+        premises = [_run_async(_add_active_particle(content=f"Specific {i}.")) for i in range(3)]
+        key = f"proposed_abstraction:{_run_async(_add_abstraction_candidate(premises))}"
+
+        async def fake_reconcile(session: Any, particle: Any, *args: Any, **kwargs: Any) -> Any:
+            await insert_particle(session, particle)
+            return particle
+
+        with (
+            patch("particles.ingest.pipeline.gather_reconcile", new=AsyncMock()),
+            patch("particles.ingest.pipeline.apply_reconcile", new=fake_reconcile),
+        ):
+            resp = client.post("/curation/abstraction", json={"card_key": key, "gesture": "accept"})
+        assert resp.status_code == 200
+        assert "3 premise link(s)" in resp.json()["message"]
+        (event,) = client.get("/events", params={"type": "ABSTRACTION_RESOLVED"}).json()
+        assert event["payload"]["resolution"] == "accepted"
+        derived = client.get(f"/particles/{event['payload']['particle_id']}").json()
+        assert derived["content"] == "General claim."
+
+    def test_accepting_an_abstraction_with_a_retired_premise_is_400(
+        self, client: TestClient, belief_writes_enabled: None
+    ) -> None:
+        premises = [_run_async(_add_active_particle(content=f"Specific {i}.")) for i in range(2)]
+        event_id = _run_async(_add_abstraction_candidate([*premises, "p-gone"]))
+        key = f"proposed_abstraction:{event_id}"
+        resp = client.post("/curation/abstraction", json={"card_key": key, "gesture": "accept"})
+        assert resp.status_code == 400
+        assert "stale" in resp.json()["detail"]
 
     def test_snooze_disabled_403(self, client: TestClient) -> None:
         resp = client.post("/curation/snooze", json={"card_key": "k"})
@@ -2843,6 +3422,87 @@ class TestGraphProjectionManifest:
         # the client only renders).
         assert 0.0 < data["particles"][pid]["effective_confidence"] <= 1.0
         assert data["census"]["rendered_subjects"] == len(data["nodes"])
+
+    def test_view_groups_returns_the_overview(self, client: TestClient) -> None:
+        a_id, b_id, _pid = _run_async(_seed_graph_pair())
+        resp = client.get(
+            "/graph", params={"scope": "subject", "subject_id": a_id, "view": "groups"}
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["view"] == "groups"
+        assert [n["subject_id"] for n in data["nodes"]] == [a_id]
+        assert [(g["kind"], g["part"], g["member_count"]) for g in data["groups"]] == [
+            ("ungrouped", b_id, 1)
+        ]
+        assert data["census"]["grouped_subjects"] == 1
+        # Without view the route answers as it did before.
+        plain = client.get("/graph", params={"scope": "subject", "subject_id": a_id}).json()
+        assert plain["view"] == "subjects" and plain["groups"] == []
+        assert {n["subject_id"] for n in plain["nodes"]} == {a_id, b_id}
+
+    def test_part_opens_one_part_and_refuses_a_stranger(self, client: TestClient) -> None:
+        a_id, b_id, pid = _run_async(_seed_graph_pair())
+        base = {"scope": "subject", "subject_id": a_id}
+        resp = client.get("/graph", params={**base, "part": b_id, "part_kind": "group"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert {n["subject_id"] for n in data["nodes"]} == {a_id, b_id}
+        assert pid in data["particles"]
+        assert data["groups"][0]["kind"] == "ungrouped"
+        assert any(
+            "was in a group and is now in the ungrouped part" in x for x in data["disclosures"]
+        )
+        stranger = client.get("/graph", params={**base, "part": str(uuid.uuid4())})
+        assert stranger.status_code == 422
+        assert "names no subject one hop" in stranger.text
+
+    def test_members_and_notices_ride_the_route(self, client: TestClient) -> None:
+        """``members`` is validated and passed on, and every line of
+        ``disclosures`` comes back classified in ``notices``."""
+        a_id, b_id, _pid = _run_async(_seed_graph_pair())
+        base = {"scope": "subject", "subject_id": a_id}
+        opened = client.get("/graph", params={**base, "part": b_id, "members": "all"})
+        assert opened.status_code == 200
+        data = opened.json()
+        group = data["groups"][0]
+        assert [m["subject_id"] for m in group["members"]] == [b_id]
+        assert group["members"][0]["unread"] is False
+        assert group["caption"].startswith("linked only to ")
+        assert [n["text"] for n in data["notices"]] == data["disclosures"]
+        assert data["notices"][0]["kind"] == "scope" and data["notices"][0]["short"] is None
+        bogus = client.get("/graph", params={**base, "part": b_id, "members": "bogus"})
+        assert bogus.status_code == 422 and "members" in bogus.text
+        # A render that is not a neighbourhood view carries notices too, and
+        # none of them is a scope notice.
+        plain = client.get("/graph", params=base).json()
+        assert [n["text"] for n in plain["notices"]] == plain["disclosures"]
+        assert not [n for n in plain["notices"] if n["kind"] == "scope"]
+
+    def test_view_and_part_are_validated(self, client: TestClient) -> None:
+        a_id, b_id, _pid = _run_async(_seed_graph_pair())
+        base = {"scope": "subject", "subject_id": a_id}
+        for params, needle in (
+            ({**base, "view": "bogus"}, "view"),
+            ({**base, "part": b_id, "part_kind": "bogus"}, "part_kind"),
+            ({**base, "view": "groups", "hops": 2}, "at one hop"),
+            ({**base, "part": b_id, "depth": 3}, "depth"),
+            ({**base, "depth": 2}, "pass part with it"),
+            ({**base, "part": b_id, "depth": 2, "view": "groups"}, "no third level"),
+            ({**base, "part_kind": "group"}, "pass part with it"),
+            ({"scope": "query", "q": "alpha", "view": "groups"}, "subject scope only"),
+        ):
+            resp = client.get("/graph", params=params)
+            assert resp.status_code == 422, params
+            assert needle in resp.text, params
+        # A part has two views. One with no groups of its own
+        # answers with its subjects and a note, never an error.
+        asked = client.get("/graph", params={**base, "view": "groups", "part": b_id})
+        assert asked.status_code == 200
+        body = asked.json()
+        assert body["view"] == "subjects" and body["enclosing"] is None
+        assert "no groups of its own" in body["disclosures"][-1]
+        assert body["groups"][0]["member_links"] == 0
 
     def test_graph_shares_the_rate_limit_budget(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
@@ -3392,3 +4052,106 @@ class TestNoThirdPartyScriptPages:
 
     def test_the_schema_is_still_served(self, client: TestClient) -> None:
         assert client.get("/openapi.json").json()["info"]["title"] == "Particles API"
+
+
+# --- GET /particles/{id} resolves an id prefix and the p- display form ------
+# The local backend resolves a prefix (LocalBackend.particle_detail) and the
+# MCP particle_show tool documents one. Over the engine the tool sent the
+# prefix to this route verbatim, which looked it up exactly, so every prefix
+# and every p-XXXXXXXX id printed in MEMORY.md answered "not found".
+
+
+@pytest.fixture
+def prefix_client(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Generator[Any, None, None]:
+    """A keyed engine over a file store with its tables created."""
+    import particles._orm_modules  # noqa: F401
+    from particles.config import reset_config
+    from particles.db import Base, get_engine
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'api.db'}")
+    monkeypatch.setenv("PARTICLES_BLOB_DIR", str(tmp_path / "blobs"))
+    reset_config()
+
+    async def create() -> None:
+        async with get_engine().begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+    asyncio.run(create())
+    yield keyed_engine_client(monkeypatch)
+
+
+def _prefix_seed(*ids: str) -> None:
+    from particles.db import session_scope
+    from particles.store.particle_store import insert_particle
+    from tests._observer_scope import source
+
+    async def run() -> None:
+        async with session_scope() as session:
+            for pid in ids:
+                entry_id, snapshot_id = await source(session, f"src {pid[:8]}", ["web"])
+                await insert_particle(
+                    session,
+                    Particle(
+                        id=pid,
+                        content=f"Claim {pid}.",
+                        confidence=Confidence(
+                            value=0.8, calibration_source=CalibrationSource.EXTRACTOR_DIRECT
+                        ),
+                        uncertainty_nature=UncertaintyNature.EPISTEMIC,
+                        asserted_by="test",
+                        provenance=[
+                            ProvenanceRef(
+                                type=ProvenanceRefType.SOURCE,
+                                corpus_entry_id=entry_id,
+                                snapshot_id=snapshot_id,
+                            )
+                        ],
+                    ),
+                    None,
+                )
+            await session.commit()
+
+    asyncio.run(run())
+
+
+PREFIX_PID = "724db7b8-0000-4000-8000-000000000001"
+
+
+@pytest.mark.parametrize(
+    "form",
+    [PREFIX_PID, PREFIX_PID[:8], f"p-{PREFIX_PID[:8]}", f"p:{PREFIX_PID[:12]}", f"p-{PREFIX_PID}"],
+)
+def test_an_id_prefix_or_display_form_resolves(prefix_client: Any, form: str) -> None:
+    _prefix_seed(PREFIX_PID)
+    resp = prefix_client.get(f"/particles/{form}")
+    assert resp.status_code == 200
+    assert resp.json()["id"] == PREFIX_PID
+
+
+def test_an_unknown_prefix_is_404(prefix_client: Any) -> None:
+    _prefix_seed(PREFIX_PID)
+    assert prefix_client.get("/particles/ffffffff").status_code == 404
+
+
+def test_a_prefix_under_eight_characters_is_not_searched(prefix_client: Any) -> None:
+    _prefix_seed(PREFIX_PID)
+    assert prefix_client.get("/particles/724db7b").status_code == 404
+
+
+def test_an_ambiguous_prefix_is_404(prefix_client: Any) -> None:
+    other = "724db7b8-0000-4000-8000-000000000002"
+    _prefix_seed(PREFIX_PID, other)
+    assert prefix_client.get("/particles/724db7b8").status_code == 404
+    assert prefix_client.get(f"/particles/{other}").json()["id"] == other
+
+
+def test_like_wildcards_in_the_id_match_literally(prefix_client: Any) -> None:
+    _prefix_seed(PREFIX_PID)
+    assert prefix_client.get("/particles/724db7b_").status_code == 404
+    assert prefix_client.get("/particles/724db7%25").status_code == 404
+
+
+def test_the_source_route_resolves_a_prefix(prefix_client: Any) -> None:
+    _prefix_seed(PREFIX_PID)
+    assert prefix_client.get(f"/particles/p-{PREFIX_PID[:8]}/source").status_code == 200
+    assert prefix_client.get("/particles/ffffffff/source").status_code == 404

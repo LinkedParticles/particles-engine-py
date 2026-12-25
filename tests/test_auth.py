@@ -602,7 +602,15 @@ _OPERATOR_ROUTES: list[tuple[str, str, dict[str, object]]] = [
         {"content": "c", "subject_names": ["S"], "confidence": 0.5, "reason": "r"},
     ),
     ("POST", "/particles/p-missing/retract", {"reason": "r"}),
+    ("POST", "/particles/p-missing/restore", {"replacement": "wrong"}),
     ("POST", "/particles/p-missing/subjects", {"subject_name": "S"}),
+    ("POST", "/particles/p-missing/subjects/change", {"from_subject_id": "s", "remove": True}),
+    ("POST", "/particles/p-missing/subjects/undo", {"event_id": "e"}),
+    (
+        "POST",
+        "/particles/p-missing/subjects/accept",
+        {"shown": [{"name": "a.py", "token_class": "filename", "namespace_key": "k"}]},
+    ),
     ("POST", "/curation/affirm", {"particle_id": "p-missing"}),
     ("POST", "/curation/snooze", {"card_key": "contested:p-missing"}),
     (
@@ -610,6 +618,22 @@ _OPERATOR_ROUTES: list[tuple[str, str, dict[str, object]]] = [
         "/curation/duplicate-group",
         {"card_key": "duplicate_group:p-missing", "gesture": "dismiss"},
     ),
+    (
+        "POST",
+        "/curation/abstraction",
+        {"card_key": "proposed_abstraction:e-missing", "gesture": "reject"},
+    ),
+    (
+        "POST",
+        "/curation/unexamined",
+        {"card_key": "unexamined_reliance:e-missing", "gesture": "affirm", "members": ["p"]},
+    ),
+    (
+        "POST",
+        "/curation/stranded-region",
+        {"card_key": "stranded_region:s-missing", "gesture": "separate"},
+    ),
+    ("POST", "/curation/stranded-region/undo", {"event_id": "e-missing"}),
     ("POST", "/review/p-missing", {"action": "DEFER", "reviewer_id": "operator"}),
     ("POST", "/corpus/e-missing/retract", {"reason": "r", "dry_run": False}),
     ("POST", "/subjects/relink-gated", {"dry_run": False}),
@@ -761,10 +785,24 @@ class TestOperatorRoutesRefuseDevKey:
         assert gated == {
             "/particles/{particle_id}/supersede",
             "/particles/{particle_id}/retract",
+            # restore a claim an automatic rung retired as replaced.
+            "/particles/{particle_id}/restore",
             "/particles/{particle_id}/subjects",
+            # change or remove one subject link, and its Undo.
+            "/particles/{particle_id}/subjects/change",
+            "/particles/{particle_id}/subjects/undo",
+            # link the subjects a card suggested for one belief.
+            "/particles/{particle_id}/subjects/accept",
             "/curation/affirm",
             "/curation/snooze",
             "/curation/duplicate-group",
+            # accept or reject a proposed generalization.
+            "/curation/abstraction",
+            # affirm or retire members of an unexamined_reliance card.
+            "/curation/unexamined",
+            # merge, link or rule separate on a stitch card, and the undo.
+            "/curation/stranded-region",
+            "/curation/stranded-region/undo",
             "/review/{particle_id}",
             "/trust/rules",
             "/trust/statements",

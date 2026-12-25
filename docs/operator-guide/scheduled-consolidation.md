@@ -28,6 +28,19 @@ The pass list, in order:
    how many still have no vector; `particles quality` shows the same count
    between runs. A belief that restates one already held stays a second copy
    until the duplicate finders put the pair on the curation queue.
+
+   **Pass 1c, validity** *(zero-LLM)*: the `particles validity` pass over
+   the whole store. An undated claim whose prose names one absolute date
+   behind a recognised cue (`on <date>`, `since <date>`, `as of <date>`,
+   `in <year>`) gets that date as its `valid_from`, so `query --during` can
+   place it; a default written under an earlier cue rule is regenerated; a
+   date the extractor stated or an operator set is never changed. A claim
+   extracted tonight is therefore dated in the same run, and an edit to the
+   cue rules takes effect on the next run. It runs on structural-only nights
+   too, and commits every `validity_backfill.commit_interval` (200) writes.
+   The report's `world time` line says how many claims it dated and what
+   share of ACTIVE claims now carry a date; `validity_backfill.consolidate:
+   false` leaves the pass to the hand-run verb.
 2. **Reconcile** *(LLM, capped)*: the cross-entry document-supersession
    sweep. Each candidate pair costs one
    replacement-signal probe, spent highest-similarity-first under
@@ -46,6 +59,36 @@ The pass list, in order:
    also needs the contradiction probe to agree. Setting
    `reconciliation.update_supersession.same_slot_admits: false` restores the
    contradiction probe in front of every pair, the behaviour before 1.187.0.
+   A pair qualifies only when both claims come from one source lineage and
+   carry a date; in the `multi` regime the lineage must also name an author,
+   a contributor set or the owner's harvest. The run record counts the
+   same-subject pairs that reached that check (`update_gathered_pairs`), those
+   it refused (`update_order_declined`) and, of those, the ones only the
+   attribution requirement refused (`update_attribution_declined`). The report's
+   update line prints the last of these, for example `200 of 200 gathered
+   pair(s) declined by attribution`, so a night that probed nothing because no
+   pair named its author is told from a night with nothing to probe.
+   On a store with project scopes, the pairs that passed that check and were
+   then declined because the newer claim is not in view everywhere the older
+   one is are counted apart (`update_observer_declined`), and the update line
+   prints that count when it is not zero.
+   When that happens on `consolidation.update_starved_days` UTC days running
+   (default 3), the run records `update_starved` (the streak's length in days
+   and the run it began with), logs a warning, prints an `update starved` line
+   and raises one `update_starved` card in the curation queue. A run that
+   qualified a pair ends the streak. A run that skipped the pass, or whose
+   gather reached no pair, leaves it as it was. Several runs on one day count
+   as one day. The card stands for one streak: snoozing it keeps it away until
+   the streak ends and another begins. Its remedy is to record an author on
+   the sources you deposit: a text deposit (`particles deposit --text
+   --deposited-by`, or an agent's key) records its depositor as the author,
+   while a file or URL deposit carries only the author its source names.
+   This qualifies the pairs future deposits form; stored sources keep the
+   author they were deposited with. Setting the store to the `single` regime would
+   also qualify the stored pairs, but it changes how every contradiction
+   between sources resolves and is refused on a store with MCP writes enabled
+   (see [Configuration](configuration.md)), so the card does not offer it.
+   The warning never changes what the sweep does.
 
    **Paraphrases** *(LLM, capped)*: one value is often stated more than once
    ("the user lives in Delhi, in Lajpat Nagar" and "the user's home is in
@@ -90,6 +133,32 @@ The pass list, in order:
    report's line reads, for example,
    `re-anchor        2 update(s) examined, 1 dependent claim(s) restated`.
    Skipped (disclosed) on degraded runs.
+
+   **Pass 2e, restated links** *(LLM, capped, off by default)*: a claim from
+   one source that restates a claim from another, in a similarity band you
+   admitted (`links_suggest.cross_source.admitted`), is put to the duplicate
+   judge and linked as co-evidential on a `SAME` verdict. Both claims stay
+   active and the link adds no confidence. At most
+   `links_suggest.cross_source.max_per_run` questions a night (default 500);
+   extraction also runs it for each snapshot's new claims. Skipped
+   (disclosed) while nothing is admitted and on degraded runs. See
+   [Co-evidential curation](co-evidential.md#restatements-from-another-source-automatic-links).
+
+   **Pass 2f, subject classes** *(zero-LLM, network, capped)*: a subject
+   linked to a Wikidata item takes its class from the item's first
+   instance-of value, read from a local cache at read time and never written
+   on the subject. A class you set with `particles subjects set-class` wins,
+   and both are shown. The pass fetches the cache rows that are missing, then
+   the labels of class items that have none, then the rows older than
+   `subjects.wikidata_class_ttl_days` (90 by default, 0 never expires),
+   oldest first, up to `subjects.wikidata_class_max_items_per_run` items a
+   night (default 500, 0 turns the pass off). An expired row is still served,
+   with its fetch date, until a refetch replaces it. A refetch that
+   `network.egress` refuses, or that Wikidata does not answer, keeps the old
+   row. The report's line reads, for example,
+   `subject classes: fetched 12 (11 unchanged, 1 changed); 0 left`.
+   `particles subjects fill-classes` runs the same fill by hand and prints how
+   many linked subjects have a class.
 3. **Census** *(LLM, capped + scoped, weekly)*: the audit's contradiction
    probe + duplicate scan, capped at `audit.max_contradiction_probes` and
    scoped to what changed since the previous census (see
@@ -98,11 +167,37 @@ The pass list, in order:
    As in `particles audit`, a flagged pair counts only once a second reading
    on `llm.verification` confirms it (`audit.verify_contradictions`, at most
    `audit.max_contradiction_verifications` readings). The probes go out as
-   one batch; the second readings follow one at a time, at full price. The
+   one batch at half price, and the second readings follow as a second batch
+   at the same rate, or one at a time at full price when the run's batch-wait
+   budget is nearly spent or there are too few to batch. The
    report's contradictions line shows both counts, for example
    `contradictions   3  [first pass flagged 22 claim pairs, a second reading confirmed 4]`.
    The headline counts disagreements: confirmed pairs that share a claim
    count once.
+
+   Under the cap, a share of it (`audit.reached_probe_share`, default 0.5)
+   goes first to pairs with a claim a session was shown, served or used
+   within `curation.reach.window_days`, highest similarity first, after the
+   cross-scope reservation. A pair of two such claims is checked
+   even when neither changed since the last census, so a stale claim that
+   sessions keep reading is compared with the claims that correct it. The
+   share applies whether or not `curation.reach.enabled` is on, and a store
+   with no exposure record keeps the plain order. The census line counts
+   these pairs, for example
+   `contradiction probe capped: probed 200 of 4,812 candidate pairs (cap reached:
+   audit.max_contradiction_probes = 200)` followed by
+   `of them 100 of 371 pairs with a side a session reached`. Set the share
+   to 0 for the order before.
+
+   A pair the second reading rejects is often a change: one claim records a
+   value the other replaced, which the second reading does not count as a
+   contradiction. Each such pair, this census's and the ones the ledger
+   recorded before, is asked whether a value changed, earlier claim first,
+   at most `audit.max_census_change_readings` (default 25) a
+   census. A pair whose two observations overlap in time is not asked. A
+   change, or a fixed value given two answers, goes to pass 3b below; any
+   other answer leaves both claims as they are. `audit.census_changes_to_update:
+   false` turns this off.
 
    Every answer the probe and the second reading give is kept in the
    probe-verdict ledger, keyed by both claims' wording and the prompt's
@@ -112,11 +207,20 @@ The pass list, in order:
    `contradiction probe: 812 pair(s) skipped as previously cleared`. The
    same ledger serves the update sweep (`particles reconcile --updates`), whose
    report gains a `previously_cleared` count. The update sweep probes its
-   qualifying pairs by content cosine, highest first, under
-   `consolidation.max_update_probes`. When the cap stops it, the report says
-   so on one line, for example `update probe: 100 of 1,002 pairs probed; cap
-   100 reached`, and the run record carries the same counts, the order, and a
-   pointer to the ledger rows that hold each probed pair's verdict.
+   qualifying pairs under `consolidation.max_update_probes` in two steps.
+   Near-identical restatements, pairs at or above
+   `consolidation.update_probe_restatement_ceiling` (default 0.95), go after
+   every other pair, because they almost never hold an update; within each
+   group the pairs go by content cosine, highest first. Setting
+   `consolidation.update_probe_min_gap_hours` above 0 adds a middle group:
+   pairs whose two observations sit closer than that many hours go after the
+   pairs dated further apart and before the restatements. It is 0 (off) by
+   default. When the cap stops the sweep, the report says so on one line, for
+   example `update probe: 100 of 1,002 pairs probed; cap 100 reached`, with
+   the pairs left in each group, and the run record carries the same counts
+   (`update_tier_pairs`, `update_tier_probed`, `update_tier_not_reached`),
+   the order, and a pointer to the ledger rows that hold each probed pair's
+   verdict.
 
    **Pass 3b, disclosure** *(zero-LLM)*: a contradiction the second reading
    confirmed between claims from two different sources becomes one open
@@ -135,6 +239,27 @@ The pass list, in order:
    Claims from one note are never opened this way, and neither is a pair whose
    claims no single project sees. `particles audit` reports what is already
    disclosed and opens nothing.
+
+   A change the census found opens the same kind of record, marked
+   `conflict:origin: census_update`, whose first line says a value changed
+   between two sources. It opens after every confirmed contradiction under
+   the same cap, so a change never displaces a contradiction. It retires
+   nothing: in review you say which value holds, or that both do. A record
+   whose change the update sweep's own gates would have accepted is marked
+   `conflict:admitted: true`.
+
+   **Pass 3c, stitch** *(zero-LLM)*: measures how the subject graph holds
+   together. Every subject some ACTIVE belief names is a node, and
+   every belief that names two or more subjects connects them. The largest
+   connected part is the main body; every other part is an island. A belief
+   whose removal would cut subjects off the main body is load-bearing. The
+   pass runs over the whole store every night, writes a snapshot of the
+   graph (the latest two are kept), and records where each new subject
+   landed the first night it appeared. Its second half looks for a real link
+   that would rejoin each stranded region, records each check's verdict, and
+   raises a `stranded_region` curation card once an admitted check says yes.
+   It changes no belief, subject or link; the card's gestures do.
+   See [The subject graph](#the-subject-graph).
 4. **Curation-queue refresh**: the queue, computed from the *same*
    card collection the census already paid for; the report ends with the
    morning's worklist. On a night without a census it ranks the last
@@ -167,8 +292,32 @@ The pass list, in order:
    store on every run, and the lifecycle transitions since the previous run
    split into autonomous and gesture. See
    [The closure measure](#the-closure-measure).
-9. **Record + report**: one `CONSOLIDATION_RUN` operator event per run,
-   readable afterwards through [Auditing](auditing.md).
+9. **Group titles**: writes a title for each group of a graph overview that
+   has none, for the `graph.max_titled_anchors` most-connected subjects.
+   One request per subject that has a group without a title, on
+   the `llm.group_title` purpose. A request sends that purpose's provider the
+   names of each group's most-linked members and the text of the claims
+   chosen about them: up to 32 claims a group at the defaults
+   (`graph.title_members` × `graph.title_claims_per_member`, plus
+   `graph.title_joining_claims`). The claims are read across every project in
+   the store, since the pass is not bound to one. A night on which every
+   group has its title sends nothing. After a subject's own request the
+   pass sends one request for each of that subject's groups that opens as
+   its own groups and holds a group without a title, the group
+   with the most lines between its groups first. The pass is last, so it is
+   the first the budget skips. The
+   budget is asked again before each request, most-connected subject
+   first, and the run record counts the subjects and the requests it did not
+   reach. The run record's `group_titles` block counts a subject's own
+   groups, and its `inner` block the groups inside a crowded group. With no
+   `consolidation.budget_usd` set, the pass is bounded by its shape alone:
+   at most one request a night for each covered subject and one for each of
+   its crowded groups. It is
+   skipped with its reason when `graph.group_titles` is false, when the
+   purpose has no key, or when `network.egress` refuses the purpose. See
+   [Graph view → Titles](../user-guide/graph-view.md#titles).
+10. **Record + report**: one `CONSOLIDATION_RUN` operator event per run,
+    readable afterwards through [Auditing](auditing.md).
 
 Each pass has a page of its own if you want to run it by hand first, or to
 understand what it is doing overnight: pass 1 and 2 are the deposit → extract
@@ -431,6 +580,75 @@ headroom for clock drift). A laptop that was asleep at 03:30 can therefore
 safely retry hourly; two overlapping schedules collapse to one run per
 interval.
 
+### A set time of day, with catch-up
+
+The interval rule above measures from the last run's completion. Under a
+calendar job that is harmless, because the job supplies the time of day. Under
+the container daemon, which ticks hourly, it is the only cadence: each run
+starts about 20 hours after the previous one finished, and the start moves two
+to three hours earlier every day.
+
+Set `consolidation.run_at` to give the cycle a time of day:
+
+```yaml
+consolidation:
+  run_at: "03:30"                  # HH:MM, 24-hour clock
+  time_zone: America/Los_Angeles   # IANA name; the default is UTC
+```
+
+On an engine in a container, set both in the engine's config, which is the one
+consolidation runs with. A thin client compares its `consolidation` settings
+with the engine's, so set the same two lines in the client's config too, or
+list them in the client's `engine.tuning_drift_ignore`; otherwise
+`particles hook doctor` on the client reports them as drift.
+
+With `run_at` set, `--if-due` decides by the most recent set time (the *slot*)
+instead of the interval. A run is due once the slot has passed and no run
+started in the twelve hours before it. In practice:
+
+- **Awake at the set time.** The run starts at the set time. The daemon cuts
+  its hourly sleep short so its tick lands just after the slot.
+- **Asleep at the set time.** The run starts at the first tick after the host
+  wakes (within an hour of waking under the daemon), and the next night runs
+  at the set time again.
+- **A late-evening catch-up** (within twelve hours before the next slot)
+  counts for that coming slot, so the slot does not run a second time a few
+  hours later.
+- **Several missed days** produce one run, not one per day.
+
+Two scheduled runs always start more than twelve hours apart, and at most one
+runs per slot, so a month never holds more runs than the interval rule allowed.
+After a missed night, two runs (and two extraction budgets) can fall within a
+day; the night before spent none. `consolidation.min_interval_hours` has no
+effect while `run_at` is set, and `particles config validate` says so if you
+set both.
+
+Every run records the slot it served and how late it started
+(`scheduled_slot` and `late_by_seconds` in the run record), and a skipped run
+names the next slot. The weekly census counts from the slot, so a late run
+does not move it to another weekday. The engine also exports the next slot as
+the `particles_consolidation_next_slot_seconds` gauge for a dashboard.
+
+!!! note "A run you start by hand counts for its slot"
+
+    `particles memory consolidate` records its run like any other, so a run
+    started at 22:00 serves the 03:30 slot and the scheduled run is skipped.
+    The hand-run did the same passes, and repeating them hours later would
+    spend a second extraction budget on little new material. A disclosed
+    structural-only run counts for its slot too, so a key-less setup retries
+    at the next slot instead of every tick. `memory consolidate` without
+    `--if-due` is never gated, so it adds one run to the count.
+
+!!! warning "Leave `run_at` unset under a calendar job"
+
+    A launchd `StartCalendarInterval` job or a fixed-hour cron line already
+    supplies the time of day, and launchd runs a missed calendar job when the
+    Mac wakes. With `run_at` set to a different time as well, the job fires
+    at its own hour, finds the last slot unserved, and runs then, so the cycle
+    keeps the job's hour. `particles hook doctor` flags an enabled calendar
+    job for the store when `run_at` is set (macOS). `run_at` is for the
+    container daemon and for jobs that only retry, such as an hourly cron line.
+
 ### Exit codes (cron observability)
 
 | Code | Meaning |
@@ -651,6 +869,112 @@ the number of records a review resolved:
 default. The rate depends on what the store holds, so it describes this
 store and says nothing general about how often a claim is released.
 
+## The subject graph
+
+The `stitch` pass records how the store's subjects connect, as the
+run record's `graph` key, and prints one line, for example
+`25,457 subjects in the graph, 37.2% on islands, 6,997 load-bearing (128 holding 10+ beliefs), 41 first placement(s), 0.9s structural`.
+
+The graph leaves out two kinds of subject, and the record counts each apart:
+a subject no ACTIVE belief names (`subjects_without_beliefs`), and a subject
+named like a record id, such as `p-26e4eca9` (`id_named_subjects`).
+
+| Key | What it counts |
+|---|---|
+| `subjects_in_graph`, `components` | Subjects in the graph, and its connected parts |
+| `main_body_subjects`, `main_body_beliefs` | The largest part: its subjects, and the beliefs on them |
+| `island_subject_share` | Subjects outside the main body, as a share of the graph |
+| `islands_by_bucket` | Islands, their subjects and that share, by size in beliefs (1, 2, 3-9, 10+) |
+| `pendant_regions`, `pendant_subjects` | Parts of the main body that one belief alone holds on, and their subjects (outermost parts only) |
+| `load_bearing`, `load_bearing_10plus` | Beliefs whose removal cuts subjects off the main body, and those that would cut off 10 or more beliefs |
+| `load_bearing_trivia` | Of the 10+ ones, those naming a record-id subject or read as session-bound. A rough count that nothing acts on |
+| `first_placements_30d` | Subjects first placed in the 30 days up to the run |
+| `new_subject_island_rate_30d` | Of those, the share first placed on an island, with deleted subjects counted back in |
+| `new_subject_island_rate_30d_raw` | The same share over the subjects still present |
+| `first_placements_deleted_30d` | Subjects first placed in the window and deleted since, by placement |
+| `left_main_body` | Subjects in the main body at the previous snapshot and not at this one, and how many were held on by, or named by, a belief retired since or that an event since names. `main_body_replaced` is true when another part became the largest, so the count is a swap, not departures |
+| `structural_seconds`, `pass_seconds` | How long the graph computation and the whole pass took |
+
+**Reading the island rate.** A subject's first placement is written once, the
+first night it is in the graph, and never changed. A retirement, merge or
+link you make later does not move the rate. Deleting a subject
+(`particles subjects delete` or `subjects gc`) removes its row and names it
+in the delete's event; the exported rate counts it back, so a `gc` does not
+read as an improvement. A subject created before the pass first ran has no
+row. The rate measures what extraction and subject resolution do with new
+material: a rise above 40 % on two runs in a row means more new subjects
+start out disconnected than in recent months, and is worth reading against
+recent extraction changes. Whether your own retirements cut subjects off is
+read from `left_main_body` instead.
+
+**What is kept.** The snapshots are derived and can be dropped: the next run
+writes a new one, and `left_main_body` returns once a second run has written
+one. The first-placement record cannot be rebuilt, so it is kept by every
+rebuild, `db init --force` included.
+
+To turn the pass off, set `consolidation.stitch.enabled: false`; the run
+record then carries no `graph` key.
+
+### Finding a link for a stranded region
+
+A stranded region is an island, or a part of the main body that one belief
+alone holds on. The pass asks two questions of each one, largest first:
+
+- **Is a stranded subject the same entity as a main-body subject?** Asked of
+  a pair that shares a spelling, ignoring case and spacing. `external_ref_conflict`
+  answers no when the two point at different external records (two Wikidata
+  items, say); `alias_collision` answers yes when the shared name is
+  identifier-like (it has a digit, one of `. / _ # :`, an internal capital,
+  or two words with one capitalised) and is neither a bare file name such as
+  `README.md` nor a common word.
+- **Does a belief on the region name a main-body subject it does not link?**
+  `verbatim_identifier` answers yes when the belief's text contains the
+  subject's identifier-like name as a whole token.
+
+Each check starts in **shadow**: its verdict is written to the probe ledger
+and acts on nothing. A pair is asked again only when the check's version or
+either side's text changes. Two model judges, one per question, run only on
+what the cheap checks left open, and only when
+`consolidation.stitch.max_judge_calls` is above 0 (off as shipped). A
+judge's verdicts count only once its stamp is listed in
+`consolidation.stitch.judge_admitted`.
+
+**Labelling a check.** `particles labels sheet OUT.csv --rung RUNG` writes a
+sheet of a check's newest yes verdicts (`--verdict no` for its no verdicts,
+`--size` and `--seed` to draw another sample); fill the `label` column and
+record it with the command the sheet prints, which reads
+`particles labels record OUT.csv --question subject_identity` (or
+`subject_mention`). `particles labels standings` reads each check against
+its bar. A cheap check is admitted by a release that drops its shadow flag,
+once its labels meet the bar; a judge, by listing its stamp.
+
+**The card.** Once an admitted check says yes for a region, the pass raises
+one `stranded_region` card for it, at most `consolidation.stitch.max_cards`
+(50) new ones a night. The card lists the region's subjects and beliefs, the
+belief that alone holds it on, and each candidate link under an id. Its
+gestures:
+
+- `particles curate apply merge-subjects KEY --members CANDIDATE` merges the
+  stranded subject into the main-body subject an identity candidate names.
+- `particles curate apply link-subject KEY --members CANDIDATE` adds the
+  main-body subject to the belief a mention candidate names.
+- `particles curate apply separate KEY` rules that the region's subjects
+  stand apart. A permanent `dismiss` is the same ruling. The card returns
+  only when a subject joins the region.
+
+`particles curate stitch-undo EVENT` reverses a merge or a link, by the event
+id the gesture printed. Over HTTP the gestures are
+`POST /curation/stranded-region` and `POST /curation/stranded-region/undo`.
+
+**The stake line.** A retire or merge card whose belief alone holds a region
+on, with a stitch card open for that region, says so: how many subjects and
+beliefs would be cut off, and the stitch card's key, so you can rejoin the
+region first. It never changes the card's rank.
+
+The run record's `graph.stitch` block counts the candidates, each check's
+verdicts by region size, the cards built, the judge calls and the owner's
+actions on stitch cards since the last snapshot.
+
 ## Delta scope
 
 By default the semantic passes probe only the particles created or modified
@@ -765,6 +1089,15 @@ cross-session passes, so it cannot stand in for a consolidation run).
   falls back to the old rule (a dead pid, or older than
   `lock_timeout_minutes`, is reclaimed). Upgrade every venv or image that runs
   cycles against one state directory at the same time.
+- **A killed cycle is not retried at the pass that killed it.** A cycle that
+  is killed (by the kernel for memory, by `SIGKILL`, by power loss) writes no
+  run record, so the next scheduled run is still due. It finds the dead
+  cycle's description in the lock file, which names the pass it died in, and
+  leaves that pass out: the run record lists it as skipped with the reason
+  `deferred: an earlier run was killed during this pass`, and the log carries
+  a warning. The run then completes, and the following cycle tries the pass
+  again. If the retry is killed in a later pass, both are left out. A run
+  started by hand with `particles memory consolidate` tries every pass.
 - **Interactive sessions interleave safely.** The lockfile serializes
   *cycles*, not writes: each pass takes the cross-process write lock
   per transaction exactly as its verb always has, and every pass is
@@ -779,10 +1112,14 @@ cross-session passes, so it cannot stand in for a consolidation run).
 ```yaml
 consolidation:
   min_interval_hours: 20    # --if-due threshold
+  run_at: null              # set time of day, "HH:MM"; replaces the interval
+  time_zone: UTC            # IANA zone run_at is read in
   extract_pending: true     # pass 1 on/off
   max_pending_entries: 20   # pass 1 per-run cap
   priority_tags: [rule-file, memory-file]  # pass 1 takes these entries first
   transcripts_newest_first: true  # transcripts newest session first
+  stale_first: true         # edits of already-read sources before transcripts
+  backlog_share: 0.1        # share held from transcripts for never-read sources; 0 = off
   extract_budget_usd: null  # pass 1 nightly US$ budget, filled in rounds
   extract_max_rounds: 6     # rounds a budgeted pass 1 may run
   extract_batch_wait_share: 0.5  # share of the batch-wait budget pass 1 may use
@@ -956,22 +1293,41 @@ material simply waits. The report line and the run record are where it shows:
   pending          extracted 13, 2 left for retry (296 remain, oldest waiting since 2026-07-19; the next run continues)
 ```
 
-Two rules decide what the cap reaches first:
+Pass 1 reads four classes in order. Every
+snapshot of one source is in the same class, and a source's own snapshots are
+always read oldest first.
 
 - **Rule and memory files go first.** Entries carrying a tag in
   `consolidation.priority_tags` (default `rule-file` and `memory-file`) take
   the cap's slots before anything else, so a file edited during the day is
-  extracted that night, after the refresh pass has noticed the edit.
-  Transcripts fill the slots that remain. The cap and the nightly spend are
-  unchanged. Set the list to `[]` to drop the class.
+  extracted that night, after the refresh pass has noticed the edit. The cap
+  and the nightly spend are unchanged. Set the list to `[]` to drop the class.
+- **Edits of sources the store has already read come next.** A changeable
+  source (a vault note, a web page) that the store has read and that has
+  changed since is where the store states what the source no longer says, so
+  it is read before transcripts and before anything never read. After a
+  budgeted first vault import, an edited note the import already read is
+  therefore read the next night. Set `consolidation.stale_first: false` to
+  return these to the last class.
 - **Transcripts newest session first.** Among the transcripts, the session
   with the most recent pending snapshot is read first, so last night's work is
   recallable the next day, and each session's own snapshots are still read
-  oldest first. Least-tried still comes before newest. Transcripts go ahead of
-  other sources such as a vault backlog. Where a night reads fewer transcripts
-  than arrive, the oldest ones wait, and `oldest waiting since` names them.
-  Set `consolidation.transcripts_newest_first: false` to read every class
-  longest-waiting first.
+  oldest first. Least-tried still comes before newest. Where a night reads
+  fewer transcripts than arrive, the oldest ones wait, and `oldest waiting
+  since` names them. Set `consolidation.transcripts_newest_first: false` to
+  read transcripts with the last class, longest-waiting first.
+- **Everything else last**, longest-waiting first: sources never read (a vault
+  backlog, a deposited web page) and the rare already-read source whose new
+  snapshot only adds text.
+
+**The never-read sources are not starved.** While they wait, the transcripts
+may not take the last `consolidation.backlog_share` (default 0.1) of the
+night's slots and extraction budget, nor the last round a budgeted night can
+start, so at least one never-read source is read each night. The first two
+classes are never held back. A round reads one kind of source, so a backlog of
+web pages and Reddit posts is read one kind a night. Set the share to `0` for
+strict class order. The run report's pending line splits what was extracted
+by class when more than one class had work.
 - **An entry waits from its first unread edit.** A file edited five times
   between runs holds one pending snapshot, the newest (the other four are
   skipped as superseded). The queue orders that entry by when the first of

@@ -327,11 +327,11 @@ class TestSubjectConsumers:
 
     @pytest.mark.asyncio
     async def test_merge_logs_event_with_both_subjects(self, db_session: AsyncSession) -> None:
-        from particles.store.subject_store import merge_subjects
+        from particles.store.subject_store import merge_subjects_many
 
         src = await self._subject(db_session, "AAOI dup")
         tgt = await self._subject(db_session, "AAOI")
-        await merge_subjects(db_session, src, tgt)
+        await merge_subjects_many(db_session, [src], tgt)
         await db_session.commit()
 
         events = await list_events(db_session, event_type=OperatorEventType.SUBJECTS_MERGED)

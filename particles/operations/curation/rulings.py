@@ -131,7 +131,7 @@ def rulings_path() -> Path:
     return Path(get_config().benchmark.runs_dir).expanduser() / RULINGS_FILENAME
 
 
-def _split_pair(particles: list[Particle]) -> tuple[Particle, Particle] | None:
+def split_pair(particles: list[Particle]) -> tuple[Particle, Particle] | None:
     """``(retired, replacement)`` from a demotion card's two claims, in either order."""
     if len(particles) != 2:
         return None
@@ -170,7 +170,7 @@ async def build_ruling(
     verdict the ledger holds for the two contents.
     """
     found = await get_particles_by_ids(session, card.particle_ids)
-    pair = _split_pair([found[pid] for pid in card.particle_ids if pid in found])
+    pair = split_pair([found[pid] for pid in card.particle_ids if pid in found])
     if pair is None:
         return None
     retired, replacement = pair

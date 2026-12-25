@@ -59,6 +59,7 @@ from particles.render.article_synthesis import (
     render_article,
     split_rendered_article,
 )
+from particles.render.article_synthesis.render import neutralize_model_body
 from particles.render.markdown import (
     PROJECTED_BEGIN_RE_TMPL,
     PROJECTED_BEGIN_TMPL,
@@ -366,7 +367,18 @@ def _sources_trailer(short_ids: list[str]) -> str:
     return format_sources_trailer(short_ids)
 
 
-def _deterministic_section_body(particles: list[Selected]) -> str:
+def _host_text(text: str, *, plain_host: bool) -> str:
+    """A stored value as its escape should see it: unwrapped first for a plain host.
+
+    Unwrapping a wikilink joins the text around its brackets, so it runs before
+    the escape and never after it: brackets that split ``![`` or a region
+    sentinel would otherwise leave each half harmless to the escape and the
+    whole live once they were removed (security review 2026-12-23-1, RD12).
+    """
+    return strip_wiki_links(text) if plain_host else text
+
+
+def _deterministic_section_body(particles: list[Selected], *, plain_host: bool = False) -> str:
     """A reproducible, key-free listing of a section's selected particles.
 
     Used by the ``--without-synthesis`` render and the drift gate: one bullet per
@@ -381,7 +393,7 @@ def _deterministic_section_body(particles: list[Selected]) -> str:
     handle and confidence figure (2026-10-30-1, AB22, AB36).
     """
     lines = [
-        f"- {inert_listing_text(particle.content)} "
+        f"- {inert_listing_text(_host_text(particle.content, plain_host=plain_host))} "
         f"`p-{_short_id(particle.id)}` _(confidence {eff:.2f})_"
         for particle, eff in particles
     ]
@@ -409,13 +421,15 @@ class _BulletSectionPart:
     entries: list[tuple[Particle, float, str | None, tuple[str, ...]]]
     #: Resolved ids of ``select.allow`` pins — exempt from budget truncation.
     pinned: frozenset[str]
+    #: The bullets go into a plain-Markdown host, so wikilinks are unwrapped.
+    plain_host: bool = False
 
     def render(self) -> str:
         if not self.entries:
             return f"{self.header}_No current particles match this section's binding._\n"
         lines = [
             format_memory_bullet(
-                p.content,
+                _host_text(p.content, plain_host=self.plain_host),
                 _short_id(p.id),
                 _short_id(inc) if inc else None,
                 contested_bases=bases,
@@ -433,6 +447,7 @@ def _bullet_section_part(
     header: str,
     backrefs: dict[str, str],
     badges: dict[str, tuple[str, ...]],
+    plain_host: bool = False,
 ) -> _BulletSectionPart:
     """Build the structured bullet part for one ``render: bullets`` section.
 
@@ -447,7 +462,7 @@ def _bullet_section_part(
         if any(p.id == body or p.id.startswith(body) for body in pin_bodies)
     )
     entries = [(p, eff, backrefs.get(p.id), badges.get(p.id, ())) for p, eff in particles]
-    return _BulletSectionPart(header=header, entries=entries, pinned=pinned)
+    return _BulletSectionPart(header=header, entries=entries, pinned=pinned, plain_host=plain_host)
 
 
 async def _bullet_badges(
@@ -569,6 +584,8 @@ async def _synthesised_section_body(
     particles: list[Selected],
     manifest_name: str,
     framing: str | None = None,
+    *,
+    plain_host: bool = False,
 ) -> tuple[str, bool]:
     """Render a derived section as cited prose via the article-synthesis engine.
 
@@ -612,12 +629,15 @@ async def _synthesised_section_body(
         session=None,
     )
     if not used_synthesis:
-        return _deterministic_section_body(particles), False
+        return _deterministic_section_body(particles, plain_host=plain_host), False
 
     _fm, _h1, prose, _refs = split_rendered_article(rendered)
     clean, cited = _clean_prose(prose)
-    # Model output is spliced into a sentinel region: it must not be able to
-    # open or close an HTML comment there (security review N26).
+    # Removing the citations and the wikilinks joins the text around them, so the
+    # prose is made inert again after both (RD12). It is spliced into a sentinel
+    # region, so it must not open or close an HTML comment there either
+    # (security review N26).
+    clean = neutralize_model_body(_host_text(clean, plain_host=plain_host))
     clean = neutralize_comment_delimiters(clean)
     trailer = _sources_trailer(cited)
     body = clean + ("\n\n" + trailer if trailer else "\n")
@@ -846,15 +866,19 @@ async def project_splice_body(
     for section in manifest.sections:
         if isinstance(section, MechanicalBlock):
             parts.append(
-                _render_block(
-                    section,
-                    base_dir,
-                    allow_outside_paths=allow_outside_paths,
-                    block_texts=block_texts,
+                # The operator wrote the block and the title, so nothing in
+                # them was escaped for the unwrapping to undo.
+                strip_wiki_links(
+                    _render_block(
+                        section,
+                        base_dir,
+                        allow_outside_paths=allow_outside_paths,
+                        block_texts=block_texts,
+                    )
                 )
             )
             continue
-        header = "" if single_section else f"## {section.title}\n\n"
+        header = "" if single_section else strip_wiki_links(f"## {section.title}\n\n")
         part, used, backrefs = await _derived_section_part(
             session,
             section,
@@ -872,8 +896,7 @@ async def project_splice_body(
     # Document budget: enforced by the splice renderer only —
     # rank-order truncation of bullet entries, `select.allow` pins exempt.
     document = _apply_budget(parts, max_lines=manifest.max_lines, max_bytes=manifest.max_bytes)
-    # A spliced host file is plain Markdown, not a wiki vault.
-    return ProjectionResult(document=strip_wiki_links(document), used_synthesis=any_synth)
+    return ProjectionResult(document=document, used_synthesis=any_synth)
 
 
 async def _derived_section_part(
@@ -890,7 +913,9 @@ async def _derived_section_part(
 ) -> tuple[str | _BulletSectionPart, bool, dict[str, str] | None]:
     """Render one derived section for a splice body.
 
-    Shared by the single-region splice (:func:`project_splice_body`) and the
+    The host file is plain Markdown, not a wiki vault, so each
+    stored value is unwrapped of its wikilinks before it is escaped
+    (:func:`_host_text`). Shared by the single-region splice (:func:`project_splice_body`) and the
     multi-region path (:func:`project_region_bodies`). Returns
     ``(part, used_synthesis, backrefs)`` — ``backrefs`` is the lazily-loaded
     INCONSISTENCY backref cache, threaded through so a document with several
@@ -910,7 +935,12 @@ async def _derived_section_part(
             backrefs = await get_inconsistency_backrefs(session)
         badges = await _bullet_badges(session, particles, backrefs)
         part = _bullet_section_part(
-            section, particles, header=header, backrefs=backrefs, badges=badges
+            section,
+            particles,
+            header=header,
+            backrefs=backrefs,
+            badges=badges,
+            plain_host=True,
         )
         return part, False, backrefs
     if not particles:
@@ -919,10 +949,15 @@ async def _derived_section_part(
 
     if synthesize:
         body, used = await _synthesised_section_body(
-            session, section, particles, manifest.name, framing=manifest.framing
+            session,
+            section,
+            particles,
+            manifest.name,
+            framing=manifest.framing,
+            plain_host=True,
         )
     else:
-        body, used = _deterministic_section_body(particles), False
+        body, used = _deterministic_section_body(particles, plain_host=True), False
     return f"{header}{body.rstrip()}\n", used, backrefs
 
 
@@ -985,7 +1020,7 @@ async def project_region_bodies(
         )
         any_synth = any_synth or used
         body = part if isinstance(part, str) else part.render()
-        bodies[region] = strip_wiki_links(body.rstrip("\n") + "\n")
+        bodies[region] = body.rstrip("\n") + "\n"
     return bodies, any_synth
 
 

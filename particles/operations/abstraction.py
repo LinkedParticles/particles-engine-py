@@ -51,8 +51,10 @@ import asyncio
 import logging
 import re
 from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -89,6 +91,7 @@ from particles.operations.entailment import (
     parse_entailment,
     parse_json_object,
 )
+from particles.operations.lineage import successor_particles
 from particles.store.candidate_cache import load_active_candidates
 from particles.store.event_store import EventRefKind, OperatorEventType, record_event
 from particles.store.particle_store import (
@@ -97,11 +100,13 @@ from particles.store.particle_store import (
     get_inconsistency_backrefs,
     get_particle_status,
     get_particles_by_ids,
-    get_superseding_particle,
     insert_particle,
     update_particle_status,
 )
 from particles.store.subject_store import list_all_subjects, list_particle_subject_pairs
+
+if TYPE_CHECKING:
+    from particles.ingest.pipeline import ReconcileGather
 
 log = logging.getLogger(__name__)
 
@@ -798,22 +803,48 @@ async def _duplicate_of(
 # ---------------------------------------------------------------------------
 
 
-# Known deviation: decision logic is interleaved with I/O in this function. Extract it with the
-# next substantive change here (D2).
-async def _updated_premises(
-    session: AsyncSession, premise_ids: list[str]
+async def _chain_ends(session: AsyncSession, retired: list[Particle]) -> dict[str, Particle | None]:
+    """The ACTIVE end of each SUPERSEDED premise's revision chain, or ``None``.
+
+    The gather half of the premise walk (D2): one batched
+    lineage lookup per hop, so a premise merged into a survivor is
+    followed as a superseded one is. A chain that reaches a claim neither
+    ACTIVE nor SUPERSEDED, or runs past ``_MAX_SUPERSESSION_HOPS``, ends dead.
+    """
+    ends: dict[str, Particle | None] = {p.id: None for p in retired}
+    frontier = {p.id: p.id for p in retired if p.status is Status.SUPERSEDED}
+    for _ in range(_MAX_SUPERSESSION_HOPS):
+        if not frontier:
+            break
+        successors = await successor_particles(session, list(set(frontier.values())))
+        nxt: dict[str, str] = {}
+        for origin, current in frontier.items():
+            successor = successors.get(current)
+            if successor is None:
+                continue
+            if successor.status is Status.ACTIVE:
+                ends[origin] = successor
+            elif successor.status is Status.SUPERSEDED:
+                nxt[origin] = successor.id
+        frontier = nxt
+    return ends
+
+
+def classify_premises(
+    premise_ids: list[str],
+    by_id: Mapping[str, Particle],
+    chain_end: Mapping[str, Particle | None],
 ) -> tuple[list[Particle], bool, bool]:
-    """Resolve the updated premise set S′ for a derived particle.
+    """The updated premise set S′ from plain values (the decide half of the walk).
 
     Returns ``(premises, changed, content_preserving)``:
-    - ``premises``: ACTIVE premises, with SUPERSEDED ones replaced by their
-      ACTIVE successors (each successor once) and retracted/stale/missing
-      ones dropped;
+    - ``premises``: ACTIVE premises, with SUPERSEDED ones replaced by the
+      ACTIVE end of their chain (each successor once) and retracted, stale,
+      missing or dead-chain ones dropped;
     - ``changed``: True when any premise is non-ACTIVE (revalidation due);
     - ``content_preserving``: True when nothing was dropped and every
       replacement's content is byte-identical (§5 rung 1).
     """
-    by_id = await get_particles_by_ids(session, premise_ids)
     premises: list[Particle] = []
     changed = False
     content_preserving = True
@@ -827,28 +858,28 @@ async def _updated_premises(
             premises.append(p)
             continue
         changed = True
-        if p.status is Status.SUPERSEDED:
-            successor: Particle | None = p
-            for _ in range(_MAX_SUPERSESSION_HOPS):
-                if successor is None:
-                    break
-                successor = await get_superseding_particle(session, successor.id)
-                if successor is None or successor.status is Status.ACTIVE:
-                    break
-                if successor.status is not Status.SUPERSEDED:
-                    successor = None
-                    break
-            if successor is not None and successor.status is Status.ACTIVE:
-                premises.append(successor)
-                if successor.content != p.content:
-                    content_preserving = False
-                continue
+        successor = chain_end.get(pid)
+        if successor is not None:
+            premises.append(successor)
+            if successor.content != p.content:
+                content_preserving = False
+            continue
         content_preserving = False  # dropped (retracted / stale / dead chain)
     # A premise superseded into another premise (or two merged into one
     # successor) counts once: S′ is a set, and D*'s provenance edges are keyed
     # on the premise id.
     unique = list({p.id: p for p in premises}.values())
     return unique, changed, content_preserving
+
+
+async def _updated_premises(
+    session: AsyncSession, premise_ids: list[str]
+) -> tuple[list[Particle], bool, bool]:
+    """Resolve the updated premise set S′ for a derived particle (see :func:`classify_premises`)."""
+    by_id = await get_particles_by_ids(session, premise_ids)
+    retired = [p for p in by_id.values() if p.status is not Status.ACTIVE]
+    chain_end = await _chain_ends(session, retired) if retired else {}
+    return classify_premises(premise_ids, by_id, chain_end)
 
 
 async def _refresh_by_supersession(
@@ -1259,20 +1290,22 @@ async def _load_pending_candidate(session: AsyncSession, candidate_event_id: str
     return payload
 
 
-async def accept_candidate(
-    session: AsyncSession, candidate_event_id: str, *, actor: str = "curate"
-) -> Particle:
-    """Assert a proposed abstraction (the curation ``accept`` gesture, §6).
+@dataclass(frozen=True)
+class AcceptGather:
+    """What an accept reads and asks before it writes (D2).
 
-    Re-reads the candidate from its ``ABSTRACTION_CANDIDATE`` event, requires
-    every premise to still be ACTIVE (a changed premise set makes the
-    candidate stale — :class:`CandidateStaleError`; the next cycle re-proposes
-    from the surviving premises), asserts the derived particle through the
-    normal §6.6 ingest path, and records the ``ABSTRACTION_RESOLVED`` verdict.
-    Does not commit — the caller owns the transaction.
+    The derived particle as it will be asserted, and the reconciliation's
+    embedding and probe answers on it. None of it needs the store's writer
+    lock, so a caller that holds the lock for the write gathers first.
     """
-    from particles.ingest.pipeline import reconcile_and_insert
 
+    candidate_event_id: str
+    particle: Particle
+    reconcile: ReconcileGather
+
+
+async def _active_premises(session: AsyncSession, candidate_event_id: str) -> list[Particle]:
+    """The pending candidate's premises, every one still ACTIVE, else a refusal."""
     payload = await _load_pending_candidate(session, candidate_event_id)
     premise_ids = [str(pid) for pid in payload["premise_ids"]]
     by_id = await get_particles_by_ids(session, premise_ids)
@@ -1287,14 +1320,48 @@ async def accept_candidate(
             "ACTIVE; the candidate is stale. The next consolidation run re-clusters the "
             "surviving premises."
         )
-    premises = [by_id[pid] for pid in premise_ids]
+    return [by_id[pid] for pid in premise_ids]
+
+
+async def gather_accept(session: AsyncSession, candidate_event_id: str) -> AcceptGather:
+    """Build the derived particle and run its reconciliation probes; write nothing.
+
+    The half of :func:`accept_candidate` that calls the embedding model and
+    the ladder's probes, so it runs before the store's writer lock. Refuses a
+    candidate that is not pending or whose premises are not all ACTIVE.
+    """
+    from particles.ingest.pipeline import gather_reconcile
+
+    payload = await _load_pending_candidate(session, candidate_event_id)
+    premises = await _active_premises(session, candidate_event_id)
     particle = _build_derived_particle(
         claim=str(payload["claim"]),
         premises=premises,
         subject_ids=[str(s) for s in payload.get("subject_ids") or []]
         or _shared_subject_ids(premises, ""),
     )
-    inserted = await reconcile_and_insert(session, particle, fail_closed=True)
+    return AcceptGather(
+        candidate_event_id=candidate_event_id,
+        particle=particle,
+        reconcile=await gather_reconcile(session, particle),
+    )
+
+
+async def apply_accept(
+    session: AsyncSession, gathered: AcceptGather, *, actor: str = "curate"
+) -> Particle:
+    """Assert the gathered derived particle and record the verdict; calls no model.
+
+    The half of :func:`accept_candidate` that runs under the store's writer
+    lock. It reads the candidate and its premises again, so a ruling or a
+    retirement that landed since the gather refuses the accept. Does not
+    commit.
+    """
+    from particles.ingest.pipeline import apply_reconcile
+
+    await _active_premises(session, gathered.candidate_event_id)
+    particle = gathered.particle
+    inserted = await apply_reconcile(session, particle, gathered.reconcile, fail_closed=True)
     await record_event(
         session,
         actor=actor,
@@ -1302,14 +1369,33 @@ async def accept_candidate(
         refs=([(EventRefKind.PARTICLE, inserted.id)] if inserted is not None else []),
         payload={
             "resolution": "accepted",
-            "candidate_event_id": candidate_event_id,
+            "candidate_event_id": gathered.candidate_event_id,
             "particle_id": inserted.id if inserted is not None else None,
         },
     )
-    # ``reconcile_and_insert`` returns None only when trust resolution kept an
+    # ``apply_reconcile`` returns None only when trust resolution kept an
     # existing particle; for an operator-accepted abstraction that means the
     # claim already stood — surface the acceptance either way.
     return inserted if inserted is not None else particle
+
+
+async def accept_candidate(
+    session: AsyncSession, candidate_event_id: str, *, actor: str = "curate"
+) -> Particle:
+    """Assert a proposed abstraction (the curation ``accept`` gesture, §6).
+
+    Re-reads the candidate from its ``ABSTRACTION_CANDIDATE`` event, requires
+    every premise to still be ACTIVE (a changed premise set makes the
+    candidate stale — :class:`CandidateStaleError`; the next cycle re-proposes
+    from the surviving premises), asserts the derived particle through the
+    normal §6.6 ingest path, and records the ``ABSTRACTION_RESOLVED`` verdict.
+    Does not commit — the caller owns the transaction. A caller that holds the
+    store's writer lock runs :func:`gather_accept` before it and
+    :func:`apply_accept` under it.
+    """
+    return await apply_accept(
+        session, await gather_accept(session, candidate_event_id), actor=actor
+    )
 
 
 async def reject_candidate(

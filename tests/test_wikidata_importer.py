@@ -164,7 +164,7 @@ class TestRefetch:
         with patch("particles.http.particles_client") as ctx:
             ctx.return_value.__aenter__.return_value = client
             ctx.return_value.__aexit__.return_value = False
-            body = await WikidataImporter().refetch("https://www.wikidata.org/entity/Q42")
+            body = (await WikidataImporter().refetch("https://www.wikidata.org/entity/Q42")).content
 
         assert body == _ENTITY_BODY
         assert client.stream.call_args.args[1] == (

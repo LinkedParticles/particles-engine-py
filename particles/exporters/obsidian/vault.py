@@ -632,6 +632,7 @@ async def export_vault(
     overwrite a foreign file at its path, which is otherwise skipped.
     """
     from particles.corpus.store import get_entry_uri_map
+    from particles.operations.subject_classes import with_effective_class
     from particles.store.particle_store import get_particles_by_status
     from particles.store.subject_store import list_all_subjects
 
@@ -651,7 +652,9 @@ async def export_vault(
     # the stale-link / known-names sets below all key on the
     # disambiguated display-name slug, so the map must exist before any
     # of them.
-    subjects = await list_all_subjects(session)
+    # notes carry the effective class (the stored class, else
+    # the item's Wikidata instance-of), read from the cache only.
+    subjects = await with_effective_class(session, await list_all_subjects(session))
     subject_map: dict[str, Subject] = {s.id: s for s in subjects}
     naming = build_subject_naming(subjects)
 
@@ -732,7 +735,8 @@ async def export_vault(
             known_names,
             hash_field="article_input_hash",
             recursive=True,
-            only=ledger.owned,
+            only=ledger.unchanged(),
+            before_write=ledger.record,
         )
         stale_link_articles_invalidated = len(invalidated_paths)
         # also drop the shared DB cache entries for any
@@ -1122,8 +1126,8 @@ async def export_vault(
         log.info("Pruned %d obsolete .md file(s) from previous export", files_pruned)
     if ledger.skipped:
         log.warning(
-            "Skipped %d note(s) whose path holds a file this export did not write "
-            "(e.g. %s); pass --force to overwrite them",
+            "Skipped %d note(s) whose path holds a file this export did not write, or "
+            "one changed since it was exported (e.g. %s); pass --force to overwrite them",
             len(ledger.skipped),
             ledger.skipped[0].name,
         )

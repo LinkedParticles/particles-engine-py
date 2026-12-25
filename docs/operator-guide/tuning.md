@@ -213,6 +213,15 @@ it explicitly names; adopting one never penalises sources it is silent
 about, and unadopting (`trust lens unadopt`) restores the prior policy
 exactly. Both operations are recorded in the operator event log.
 
+An adopted lens is updated only from the source you adopted it from: deposit a
+newer version from the same file path or URL and it replaces the one in force.
+A lens that arrives from anywhere else under an adopted name is archived but
+not used, whoever its publisher claims to be, and the extraction notes say so.
+To take it, unadopt the name, run `particles reindex --entry-ids <entry>` on
+the new file's corpus entry, review it with `particles trust lens show`, and
+adopt it. A vocabulary document follows the same rule: while a name is adopted,
+only your own `particles vocab` rulings add a version to it.
+
 ### Modality rules: reading what is arguable differently
 
 Whether two claims may be weighed against each other is a judgment, and the
@@ -478,10 +487,32 @@ re-run `particles memory sweep-owner-lift` after any `λ` change. On the dogfood
 store in 2026-11 its binding edge is the ceiling (viewer beliefs may hold at
 most half the head), not a floor, and an `ω` of `0.04` sits on that ceiling at
 both `0.015` and `0.065`. Within `0.038` to `0.060` the ceiling falls to
-`0.035` to `0.037`, so the two still interact. A `useful` press adds
-`utility.explicit_weight` to a belief's reinforcement, so its lift also scales
-with `λ`: at `0.065` one press at the default weight puts a belief near the top
-of the head.
+`0.035` to `0.037`, so the two still interact.
+
+**A `useful` press does not move with `λ`.** One `particles memory useful`
+press lifts a belief with no other use by
+`utility.explicit_target_lift` in the ranking, whatever `λ` is: its weight is
+derived from that target and `λ` when beliefs are ranked, `w = e^{L/λ} − 1`.
+The default `0.09` was chosen on the dogfood store, whose head in
+2026-11 was 27 used beliefs above a tie of 7,400 at the 0.700 cap. There one
+press put the prohibition and stance guidelines action mining cannot credit
+(confidence 0.616 to 0.651) in the middle of the 60-head, and a belief at the
+cap below the five most-used beliefs. Where a press lands depends on your head,
+so check it before relying on the default:
+
+```bash
+particles memory sweep-rank-lift --press <id> --head 60 --grid-steps 24
+```
+
+The press table gives the rank each named belief would take after one press
+at every `λ` on the grid, in the owner view too when an owner lens is set, and
+the rank of a probe at your store's highest effective confidence. Pick the
+lift (`--press-lift` tries one) at which your weakest such belief enters the
+head and a probe at the cap stays out of the top few. The nightly monitor
+records the probe's rank at the configured `λ`, so a change in the head shows
+between checks. `utility.explicit_weight` still pins a weight instead, as it
+did before; a pinned weight's lift moves with `λ`, and `particles config
+validate` warns.
 
 Expect to re-run the sweep occasionally rather than once. The band drifts, and
 not monotonically: on an actively growing store it moves *down* as reinforced

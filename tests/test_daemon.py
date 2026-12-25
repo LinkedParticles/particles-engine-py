@@ -10,6 +10,7 @@ import asyncio
 import logging
 import os
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ from particles.api.daemon import (
     start_daemon,
     stop_daemon,
 )
-from particles.config import reset_config
+from particles.config import get_config, reset_config
 
 #: An mtime comfortably ahead of anything the test tree already carries, so a
 #: rewrite is unambiguously "changed" even on a coarse-grained filesystem.
@@ -70,6 +71,36 @@ async def test_start_daemon_registers_the_consolidation_tick(
         assert status.tasks[0].interval_seconds == 3600.0
     finally:
         await stop_daemon()
+
+
+@pytest.mark.asyncio
+async def test_store_metrics_run_only_with_observability_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gauges go nowhere without a meter provider, so the read is skipped."""
+    monkeypatch.setenv("PARTICLES_DAEMON_ENABLED", "true")
+    monkeypatch.setenv("PARTICLES_OBSERVABILITY_ENABLED", "true")
+    monkeypatch.setenv("PARTICLES_OBSERVABILITY_EXPORTER", "none")
+    reset_config()
+    monkeypatch.setattr(daemon_mod, "consolidation_tick", _never)
+    monkeypatch.setattr(daemon_mod, "store_metrics_tick", _never)
+    try:
+        assert start_daemon() is True
+        tasks = {task.name: task for task in daemon_status().tasks}
+        assert set(tasks) == {"consolidation", "store-metrics"}
+        assert tasks["store-metrics"].interval_seconds == 900.0
+    finally:
+        await stop_daemon()
+
+
+@pytest.mark.asyncio
+async def test_store_metrics_tick_reports_what_it_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _set(_session: object, store: str) -> int:
+        assert store == "default"
+        return 139
+
+    monkeypatch.setattr("particles.operations.store_metrics.record_store_metrics", _set)
+    assert await daemon_mod.store_metrics_tick() == "set 139 gauge values"
 
 
 # ---------------------------------------------------------------------------
@@ -533,3 +564,41 @@ def test_one_unbuildable_capture_does_not_stop_the_tick_committing_the_rest(
 
     assert asyncio.run(_run()) == "deposited 2"
     assert asyncio.run(_count()) == before + 2
+
+
+class TestConsolidationInterval:
+    """The consolidation tick lands at the set time when one is configured."""
+
+    def test_an_unreadable_schedule_falls_back_to_the_tick(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from particles.operations import consolidation as consolidation_mod
+
+        def broken() -> None:
+            raise RuntimeError("tz data unavailable")
+
+        get_config().daemon.consolidation_tick_minutes = 60
+        monkeypatch.setattr(consolidation_mod, "consolidation_schedule", broken)
+        assert daemon_mod.consolidation_interval() == 3600.0
+
+    def test_without_run_at_the_tick_is_the_interval(self) -> None:
+        get_config().daemon.consolidation_tick_minutes = 60
+        assert daemon_mod.consolidation_interval() == 3600.0
+
+    def test_with_run_at_the_tick_is_cut_short_at_the_set_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        get_config().daemon.consolidation_tick_minutes = 60
+        get_config().consolidation.run_at = "03:30"
+        monkeypatch.setattr(
+            daemon_mod, "_utcnow", lambda: datetime(2026, 11, 26, 3, 10, tzinfo=UTC)
+        )
+        assert daemon_mod.consolidation_interval() == 20 * 60 + 1
+
+    def test_with_run_at_the_tick_never_exceeds_the_interval(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        get_config().daemon.consolidation_tick_minutes = 60
+        get_config().consolidation.run_at = "03:30"
+        monkeypatch.setattr(daemon_mod, "_utcnow", lambda: datetime(2026, 11, 26, 9, 0, tzinfo=UTC))
+        assert daemon_mod.consolidation_interval() == 3600.0

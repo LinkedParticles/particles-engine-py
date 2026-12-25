@@ -269,7 +269,7 @@ def _context_from_items(
     """The comparator's QA context: retrieved items in rank order.
 
     ``budget_tokens`` is the same clamp the particle path applies
-    (``_particles_context``): items are appended in rank order
+    (``_particles_context_lines``): items are appended in rank order
     until the next would exceed the budget at ~4 chars/token, the first item
     always included. It is how a budget-matched comparison is run
     — retrieval is still scored at ``top_k``; only the answerer's context

@@ -444,6 +444,53 @@ async def test_probe_control_cap_probes_highest_similarity_first(db_session: obj
 
 
 @pytest.mark.asyncio
+async def test_a_capped_census_builds_only_the_pairs_it_plans(
+    db_session: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The candidate pairs stay rows; a pair object is built for a planned pair only.
+
+    On a store of 110,000 claims a scoped census had nine million candidate
+    pairs for a cap of ten thousand, and holding them as objects ran the
+    engine out of memory.
+    """
+    from unittest.mock import patch
+
+    from particles.operations.candidate_pairs import PairTable
+    from particles.operations.lint import ContradictionProbeControl, _check_contradictions
+
+    session = db_session  # type: ignore[assignment]
+    words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
+    for k, word in enumerate(words):
+        emb = np.array([1.0, 0.01 * k] + [0.0] * 382, dtype=np.float32).tolist()
+        p = _make_particle(f"Claim {word}.").model_copy(update={"provenance": _prov(f"n{k}")})
+        await insert_particle(session, p, embedding=emb)  # type: ignore[arg-type]
+    await session.commit()  # type: ignore[union-attr]
+
+    built: list[int] = []
+    original = PairTable.__getitem__
+
+    def counting(self: PairTable, index: object) -> object:
+        if isinstance(index, int):
+            built.append(index)
+        return original(self, index)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(PairTable, "__getitem__", counting)
+
+    async def _no(content_a: str, content_b: str) -> None:
+        return None
+
+    control = ContradictionProbeControl(max_probes=2)
+    with patch(
+        "particles.operations.lint.contradictions._llm_check_contradiction", side_effect=_no
+    ):
+        await _check_contradictions(session, fix=False, control=control)  # type: ignore[arg-type]
+
+    assert control.candidate_pairs == 28
+    assert control.probes_run == 2
+    assert len(built) == 2
+
+
+@pytest.mark.asyncio
 async def test_probe_control_scope_keeps_pairs_touching_scope(db_session: object) -> None:
     """``scope_particle_ids`` keeps only pairs with at least one side in scope.
 
@@ -1468,6 +1515,277 @@ async def test_second_reading_cap_leaves_the_rest_unverified(db_session: object)
     assert len(findings) == 1
 
 
+@pytest.mark.asyncio
+async def test_lint_reports_unconfirmed_flags_as_warnings(db_session: object) -> None:
+    """a flag the second reading does not confirm is shown, not dropped."""
+    from unittest.mock import AsyncMock, patch
+
+    from particles.operations.lint import ContradictionProbeControl, _check_contradictions
+    from particles.operations.lint.contradictions import ProbeVerdict
+
+    await _three_claims(db_session)
+    readings = [
+        ProbeVerdict(usable=True, contradicts=True, description="values disagree"),
+        ProbeVerdict(usable=True, contradicts=False, description="a change over time"),
+        None,  # the call failed
+    ]
+    plans: list[tuple[int, float | None]] = []
+    control = ContradictionProbeControl(
+        verify=True,
+        report_unconfirmed=True,
+        on_verify_plan=lambda n, usd: plans.append((n, usd)),
+    )
+    with (
+        patch(
+            "particles.operations.lint.contradictions._llm_check_contradiction",
+            AsyncMock(return_value="first-pass reason"),
+        ),
+        patch(
+            "particles.operations.lint.contradictions._llm_verify_contradiction",
+            AsyncMock(side_effect=readings),
+        ),
+    ):
+        findings = await _check_contradictions(db_session, fix=False, control=control)  # type: ignore[arg-type]
+
+    assert [n for n, _ in plans] == [3]
+    assert control.planned_readings == 3
+    by_type: dict[str, list[object]] = {}
+    for f in findings:
+        by_type.setdefault(f.finding_type, []).append(f)
+    assert len(by_type["CONTRADICTION"]) == 1
+    unconfirmed = by_type["CONTRADICTION_UNCONFIRMED"]
+    assert [f.second_reading for f in unconfirmed] == ["rejected", "unread"]  # type: ignore[attr-defined]
+    assert all(f.severity == "WARNING" for f in unconfirmed)  # type: ignore[attr-defined]
+    rejected, unread = unconfirmed
+    assert "first-pass reason" in rejected.detail  # type: ignore[attr-defined]
+    assert rejected.detail.endswith("rejected it: a change over time")  # type: ignore[attr-defined]
+    assert rejected.decided_by.startswith("second_reading@")  # type: ignore[attr-defined]
+    assert "the reading failed" in unread.detail  # type: ignore[attr-defined]
+    assert unread.decided_by.startswith("contradiction_probe@")  # type: ignore[attr-defined]
+    assert (control.confirmed, control.rejected, control.unverified) == (1, 1, 1)
+    assert control.unread_reason == "llm_unavailable"
+    assert control.unread_reasons == {"llm_unavailable": 1}
+
+
+@pytest.mark.asyncio
+async def test_without_report_unconfirmed_the_audit_still_drops_them(db_session: object) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from particles.operations.lint import ContradictionProbeControl, _check_contradictions
+    from particles.operations.lint.contradictions import ProbeVerdict
+
+    await _three_claims(db_session)
+    control = ContradictionProbeControl(verify=True)
+    with (
+        patch(
+            "particles.operations.lint.contradictions._llm_check_contradiction",
+            AsyncMock(return_value="first-pass reason"),
+        ),
+        patch(
+            "particles.operations.lint.contradictions._llm_verify_contradiction",
+            AsyncMock(return_value=ProbeVerdict(usable=True, contradicts=False, description="no")),
+        ),
+    ):
+        findings = await _check_contradictions(db_session, fix=False, control=control)  # type: ignore[arg-type]
+
+    assert findings == []
+    assert control.rejected == 3
+
+
+@pytest.mark.asyncio
+async def test_a_pair_an_earlier_reading_rejected_is_shown_without_a_call(
+    db_session: object,
+) -> None:
+    """the ledger's rejection is reported, with its reason, and costs nothing."""
+    from unittest.mock import AsyncMock, patch
+
+    from particles.operations.lint import ContradictionProbeControl, _check_contradictions
+    from particles.operations.lint.contradictions import ProbeVerdict
+
+    await _three_claims(db_session)
+    first = AsyncMock(return_value="first-pass reason")
+    with (
+        patch("particles.operations.lint.contradictions._llm_check_contradiction", first),
+        patch(
+            "particles.operations.lint.contradictions._llm_verify_contradiction",
+            AsyncMock(
+                return_value=ProbeVerdict(
+                    usable=True, contradicts=False, description="two notes on two runs"
+                )
+            ),
+        ),
+    ):
+        await _check_contradictions(
+            db_session,  # type: ignore[arg-type]
+            fix=False,
+            control=ContradictionProbeControl(verify=True),
+        )
+
+    probe = AsyncMock(return_value="first-pass reason")
+    read = AsyncMock()
+    control = ContradictionProbeControl(verify=True, report_unconfirmed=True)
+    with (
+        patch("particles.operations.lint.contradictions._llm_check_contradiction", probe),
+        patch("particles.operations.lint.contradictions._llm_verify_contradiction", read),
+    ):
+        findings = await _check_contradictions(db_session, fix=False, control=control)  # type: ignore[arg-type]
+
+    assert probe.await_count == 0
+    assert read.await_count == 0
+    assert control.rejected_earlier == 3
+    assert control.previously_cleared == 0
+    assert {f.finding_type for f in findings} == {"CONTRADICTION_UNCONFIRMED"}
+    assert all(f.second_reading == "rejected" for f in findings)
+    assert all(f.detail.startswith("An earlier second reading (") for f in findings)
+    assert all(f.detail.endswith(": two notes on two runs") for f in findings)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_verification_endpoint_leaves_every_flag_unread(
+    db_session: object,
+) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from particles.operations.lint import ContradictionProbeControl, _check_contradictions
+
+    await _three_claims(db_session)
+    read = AsyncMock()
+    plans: list[int] = []
+    control = ContradictionProbeControl(
+        verify=True, report_unconfirmed=True, on_verify_plan=lambda n, usd: plans.append(n)
+    )
+    with (
+        patch(
+            "particles.operations.lint.contradictions._llm_check_contradiction",
+            AsyncMock(return_value="first-pass reason"),
+        ),
+        patch("particles.operations.lint.contradictions._llm_verify_contradiction", read),
+        patch(
+            "particles.operations.lint.contradictions.purpose_allowed",
+            lambda purpose: purpose != "verification",
+        ),
+    ):
+        findings = await _check_contradictions(db_session, fix=False, control=control)  # type: ignore[arg-type]
+
+    assert read.await_count == 0
+    # Nothing will be read, so nothing is announced or priced.
+    assert plans == []
+    assert control.planned_readings == 0
+    assert control.unread_reasons == {"egress": 3}
+    assert [f.second_reading for f in findings] == ["unread"] * 3
+    assert all("network.egress" in f.detail for f in findings)
+    assert control.unread_reason == "egress"
+
+
+@pytest.mark.asyncio
+async def test_latency_tolerant_readings_go_as_one_set(db_session: object) -> None:
+    """a consolidation run reads its flags as one set when a batch would go."""
+    from unittest.mock import AsyncMock, patch
+
+    from particles.operations.lint import ContradictionProbeControl, _check_contradictions
+    from particles.operations.lint.contradictions import ProbeVerdict
+
+    await _three_claims(db_session)
+    yes = ProbeVerdict(usable=True, contradicts=True, description="values disagree")
+    no = ProbeVerdict(usable=True, contradicts=False, description="no")
+    read_set = AsyncMock(return_value=[yes, no, None])
+    one_by_one = AsyncMock()
+    progress: list[tuple[int, int]] = []
+    control = ContradictionProbeControl(
+        verify=True,
+        latency_tolerant=True,
+        on_verify_progress=lambda done, total: progress.append((done, total)),
+    )
+    with (
+        patch(
+            "particles.operations.lint.contradictions._batch_check_contradictions",
+            AsyncMock(side_effect=lambda pairs: ["first-pass reason"] * len(pairs)),
+        ),
+        patch("particles.operations.lint.contradictions.would_batch", lambda p, n: True),
+        patch("particles.operations.lint.contradictions.read_pairs", read_set),
+        patch("particles.operations.lint.contradictions._llm_verify_contradiction", one_by_one),
+    ):
+        findings = await _check_contradictions(db_session, fix=False, control=control)  # type: ignore[arg-type]
+
+    assert one_by_one.await_count == 0
+    assert read_set.await_count == 1
+    assert len(read_set.await_args.args[0]) == 3
+    assert read_set.await_args.kwargs == {"latency_tolerant": True}
+    assert progress == [(3, 3)]
+    assert (control.confirmed, control.rejected, control.unverified) == (1, 1, 1)
+    assert [f.finding_type for f in findings] == ["CONTRADICTION"]
+
+
+@pytest.mark.asyncio
+async def test_latency_tolerant_readings_stay_sequential_when_no_batch_would_go(
+    db_session: object,
+) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from particles.operations.lint import ContradictionProbeControl, _check_contradictions
+    from particles.operations.lint.contradictions import ProbeVerdict
+
+    await _three_claims(db_session)
+    read_set = AsyncMock()
+    one_by_one = AsyncMock(
+        return_value=ProbeVerdict(usable=True, contradicts=True, description="x")
+    )
+    control = ContradictionProbeControl(verify=True, latency_tolerant=True)
+    with (
+        patch(
+            "particles.operations.lint.contradictions._batch_check_contradictions",
+            AsyncMock(side_effect=lambda pairs: ["first-pass reason"] * len(pairs)),
+        ),
+        patch("particles.operations.lint.contradictions.would_batch", lambda p, n: False),
+        patch("particles.operations.lint.contradictions.read_pairs", read_set),
+        patch("particles.operations.lint.contradictions._llm_verify_contradiction", one_by_one),
+    ):
+        await _check_contradictions(db_session, fix=False, control=control)  # type: ignore[arg-type]
+
+    assert read_set.await_count == 0
+    assert one_by_one.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_run_lint_verifies_by_default_and_no_verify_keeps_the_errors(
+    db_session: object,
+) -> None:
+    """``particles lint`` reads twice by default; ``verify=False`` is the old lint."""
+    from unittest.mock import AsyncMock, patch
+
+    from particles.operations.lint import run_lint
+    from particles.operations.lint.contradictions import ProbeVerdict
+
+    await _three_claims(db_session)
+    probe = AsyncMock(return_value="first-pass reason")
+    read = AsyncMock(return_value=ProbeVerdict(usable=True, contradicts=False, description="no"))
+    with (
+        patch("particles.operations.lint.contradictions._llm_check_contradiction", probe),
+        patch("particles.operations.lint.contradictions._llm_verify_contradiction", read),
+    ):
+        old = await run_lint(db_session, semantic=True, verify=False, granularity_probe=False)  # type: ignore[arg-type]
+        assert read.await_count == 0
+        new = await run_lint(db_session, semantic=True, granularity_probe=False)  # type: ignore[arg-type]
+
+    assert old.summary.get("CONTRADICTION") == 3
+    assert "CONTRADICTION_UNCONFIRMED" not in old.summary
+    assert old.contradiction_check is not None and old.contradiction_check.verify is False
+    assert "CONTRADICTION" not in new.summary
+    assert new.summary["CONTRADICTION_UNCONFIRMED"] == 3
+    check = new.contradiction_check
+    assert check is not None
+    assert (check.verify, check.flagged, check.rejected, check.confirmed) == (True, 3, 3, 0)
+    assert check.verify_model is not None
+
+
+@pytest.mark.asyncio
+async def test_run_lint_without_semantic_reports_no_check(db_session: object) -> None:
+    from particles.operations.lint import run_lint
+
+    report = await run_lint(db_session, semantic=False)  # type: ignore[arg-type]
+    assert report.contradiction_check is None
+
+
 def _ctx(content: str) -> object:
     from particles.operations.lint.contradictions import ClaimContext
 
@@ -2008,6 +2326,46 @@ class TestSourceKindReading:
         assert outcome.withdrawn_reasons == {stale_1.key: "a change"}
         assert (outcome.read, outcome.withdrawn, outcome.deferred) == (1, 1, 1)
 
+    @pytest.mark.asyncio
+    async def test_a_consolidation_run_rereads_as_one_set(self, db_session: object) -> None:
+        """the stale pairs within the budget go to ``read_pairs`` together."""
+        from unittest.mock import AsyncMock, patch
+
+        from particles.core.contradiction_disclosure import ConfirmedPair
+        from particles.core.schema import Mutability
+        from particles.operations.lint.contradictions import ProbeVerdict, reread_stale_pairs
+        from tests._observer_scope import belief, generation
+
+        async def record(name: str, text: str) -> object:
+            src = await generation(db_session, name, text, [], mutability=Mutability.APPEND_ONLY)
+            return await belief(db_session, text, src)
+
+        a, b, c, d = [await record(f"s{i}", f"The count is {i}.") for i in range(4)]
+        particles = {p.id: p for p in (a, b, c, d)}  # type: ignore[attr-defined]
+        pairs = [
+            ConfirmedPair(a=x.id, b=y.id, same_source=False, reason="old", reading="standing/1")  # type: ignore[attr-defined]
+            for x, y in ((a, b), (c, d), (a, d))
+        ]
+        yes = ProbeVerdict(usable=True, contradicts=True, description="still")
+        read_set = AsyncMock(return_value=[yes, None])
+        one_by_one = AsyncMock()
+        with (
+            patch("particles.operations.lint.contradictions.would_batch", lambda p, n: True),
+            patch("particles.operations.lint.contradictions.read_pairs", read_set),
+            patch("particles.operations.lint.contradictions._llm_verify_contradiction", one_by_one),
+        ):
+            outcome = await reread_stale_pairs(
+                db_session,  # type: ignore[arg-type]
+                pairs,
+                particles,  # type: ignore[arg-type]
+                budget=2,
+                latency_tolerant=True,
+            )
+
+        assert one_by_one.await_count == 0
+        assert len(read_set.await_args.args[0]) == 2
+        assert (outcome.read, outcome.confirmed, outcome.failed, outcome.deferred) == (2, 1, 1, 1)
+
 
 # ---------------------------------------------------------------------------
 # The contradiction ladder in the census
@@ -2078,6 +2436,7 @@ async def test_an_admitted_rung_writes_no_ledger_row_and_a_shadow_rung_does(
     """and § 6: the ledger keeps a shadow rung's verdicts, not an admitted rung's."""
     from particles.core.ladders import DUPLICATE_KEY, ClaimPair
     from particles.core.rung_ladder import (
+        WRITE_BAR,
         ContradictionVerdict,
         CostClass,
         Ladder,
@@ -2095,7 +2454,12 @@ async def test_an_admitted_rung_writes_no_ledger_row_and_a_shadow_rung_does(
         return ContradictionVerdict.NO
 
     shadowed = Rung(
-        name="shadowed", version="1", cost=CostClass.PURE, decide=always_no, shadow=True
+        name="shadowed",
+        version="1",
+        cost=CostClass.PURE,
+        decide=always_no,
+        shadow=True,
+        bar=WRITE_BAR,
     )
     ladder = Ladder(
         kind=QuestionKind.CONTRADICTION,
@@ -2124,6 +2488,7 @@ def test_a_shadow_rung_that_reads_more_than_the_texts_writes_no_row() -> None:
     """a row is keyed on the two texts, which such a rung's verdict is not."""
     from particles.core.ladders import ClaimPair
     from particles.core.rung_ladder import (
+        WRITE_BAR,
         ContradictionVerdict,
         CostClass,
         Ladder,
@@ -2142,6 +2507,7 @@ def test_a_shadow_rung_that_reads_more_than_the_texts_writes_no_row() -> None:
         decide=always_no,
         shadow=True,
         content_keyed=False,
+        bar=WRITE_BAR,
     )
     rungs = _PairRungs(
         Ladder(

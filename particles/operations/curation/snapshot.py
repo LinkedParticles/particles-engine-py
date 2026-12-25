@@ -38,9 +38,10 @@ shell gathered.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -67,6 +68,9 @@ from particles.store.curation_snapshot_store import (
 from particles.store.particle_store import get_particles_by_ids
 
 from .cards import CardKind, CurationCard, gestures_for
+from .reach import QueueReach, apply_reach, fill_built_on
+from .suppression import dismissed_card_keys, suppressed_keys
+from .unexamined import prune_placed
 
 log = logging.getLogger(__name__)
 
@@ -82,7 +86,11 @@ log = logging.getLogger(__name__)
 #: 5: the envelope records ``withheld``, the duplicate candidate
 #: pairs each withholding rung kept out, by stamp. An earlier blob reads as no
 #: count.
-BLOB_FORMAT = 5
+#: 6: a subjectless card carries ``suggested_subjects``, and no
+#: build emits a ``gated_subjects`` card. An earlier collection is served as
+#: it stands, without suggestions and without its batch card, until the next
+#: build.
+BLOB_FORMAT = 6
 
 #: The kinds whose finder the cycle runs **delta-scoped**, and which
 #: therefore carry forward instead of being replaced.
@@ -150,7 +158,8 @@ class CurationQueueResult(BaseModel):
     #: affirmed, dismissed, resolved since the build) but before the top-N
     #: slice: the backlog ``cards`` is the head of. Belief status is re-checked
     #: only while walking the slice, so a card whose belief was retired after
-    #: the build still counts here until the next build.
+    #: the build still counts here until the next build. With no ``kind``
+    #: the on-request kinds are not counted here; see ``on_request``.
     open_count: int = 0
     #: When each kind's finder last ran for the cards this collection holds.
     #: A kind this build ran is stamped with ``built_at``; a ``carried`` kind
@@ -161,10 +170,38 @@ class CurationQueueResult(BaseModel):
     #: collection, by stamp; ``None`` for a rung switched off.
     #: Empty for a collection built before the count was recorded.
     withheld: dict[str, int | None] = Field(default_factory=dict)
+    #: The collection's duplicate pairs whose sides share no Subject, and the
+    #: groups holding one: ``{"pairs": n, "groups": m}``. Read
+    #: off the cards, so a collection built before the pairs carried the flag
+    #: counts none.
+    cross_subject: dict[str, int] = Field(default_factory=dict)
     #: What the episode fold would withhold on this collection, in shadow,
     #: by ``(stratum, stamp combination)`` entry (§6). ``None``
     #: on a live collection or one built before the count existed.
     episode_shadow: dict[str, Any] | None = None
+    #: How the reach rule divided the open cards: awake plus
+    #: dormant is ``open_count``. Always read live, never from the collection.
+    reach: QueueReach = Field(default_factory=QueueReach)
+    #: The open cards this queue left out because their kind is listed only
+    #: when asked for (``ON_REQUEST_KINDS``), or because they are subjectless
+    #: cards with no suggested member, by kind. They are not in
+    #: ``open_count`` and the reach rule does not divide them. Empty when the
+    #: queue was asked for one kind, which lists that kind whatever it is.
+    #: Counted as ``open_count`` is, before belief status is re-checked, so
+    #: the kind's own listing can hold fewer; under the reach rule that
+    #: listing is the awake cards, and ``dormant`` lists the rest.
+    on_request: dict[str, int] = Field(default_factory=dict)
+    #: Subjectless claims the build left out of the cards that ask for a
+    #: subject, as reporting only their session's moment under a stamp listed
+    #: in ``curation.episode.subject_admitted``. Each stays
+    #: ACTIVE and subjectless and opens by its ``no_subject:<id>`` key. The
+    #: build records them; a read of the queue counts those still left out and
+    #: untouched by a gesture. 0 for a collection built before the rule, or
+    #: with no stamp listed.
+    session_bound: int = 0
+    #: The claims behind ``session_bound``, carried from the collection to the
+    #: queue's own listing of them; never serialised.
+    session_bound_ids: list[str] = Field(default_factory=list, exclude=True)
 
 
 @dataclass(frozen=True)
@@ -176,7 +213,7 @@ class Resolved:
     definition of "resolved".
     """
 
-    #: Card keys suppressed outright (URL cards, the gated-subjects batch card).
+    #: Card keys suppressed outright (URL cards).
     keys: frozenset[str] = frozenset()
     #: Beliefs a resolving event touched.
     particle_ids: frozenset[str] = frozenset()
@@ -196,12 +233,11 @@ class Resolved:
         if card.kind is CardKind.INCONSISTENCY:
             return card.inconsistency_id in self.records
         if card.kind in (
-            CardKind.GATED_SUBJECTS,
             CardKind.SUBJECTLESS_SOURCE,
             CardKind.DUPLICATE_GROUP,
+            CardKind.UNEXAMINED_RELIANCE,
         ):
-            # A batch card is suppressed by its key when a relink ran;
-            # a source card loses the touched members instead, and
+            # A source card loses the touched members instead, and
             # a duplicate group is regrouped over its links and rulings.
             return False
         return any(pid in self.particle_ids for pid in card.particle_ids)
@@ -248,6 +284,10 @@ class PriorCollection:
     withheld: dict[str, int | None] = field(default_factory=dict)
     #: The episode shadow the build recorded, when it did.
     episode: dict[str, Any] | None = None
+    #: The awake and dormant counts the build recorded, when it did.
+    reach: dict[str, Any] | None = None
+    #: The claims the build left out of the subject cards.
+    session_bound: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -291,11 +331,15 @@ def _dump(
     kind_as_of: dict[str, datetime],
     withheld: Mapping[str, int | None] | None = None,
     episode: dict[str, Any] | None = None,
+    reach: dict[str, Any] | None = None,
+    session_bound: Sequence[str] = (),
 ) -> str:
     """Serialise a collection, its origin stamps, each kind's as-of date and the withheld counts.
 
-    ``episode`` is the build's episode shadow, an additive key
-    an older reader ignores.
+    ``episode`` is the build's episode shadow, ``reach`` its
+    awake and dormant counts per kind, and ``session_bound`` the
+    claims it left out of the subject cards: additive keys an
+    older reader ignores.
     """
     envelope: dict[str, Any] = {
         "format": BLOB_FORMAT,
@@ -306,12 +350,16 @@ def _dump(
     }
     if episode is not None:
         envelope["episode"] = episode
+    if reach is not None:
+        envelope["reach"] = reach
+    if session_bound:
+        envelope["session_bound"] = list(session_bound)
     return json.dumps(envelope)
 
 
 def _load(blob: str) -> tuple[list[CurationCard], dict[str, str]]:
     """Decode a collection blob's cards and origin stamps (see :func:`_decode`)."""
-    cards, first_seen, _, _, _ = _decode(blob)
+    cards, first_seen, _, _, _, _, _ = _decode(blob)
     return cards, first_seen
 
 
@@ -323,6 +371,8 @@ def _decode(
     dict[str, datetime] | None,
     dict[str, int | None],
     dict[str, Any] | None,
+    dict[str, Any] | None,
+    list[str],
 ]:
     """Decode a collection blob, tolerating an unreadable one as empty.
 
@@ -331,15 +381,18 @@ def _decode(
     surface down with it. The third value is ``None`` for a blob written
     before the envelope carried ``kind_as_of``; the fourth is the withheld
     counts, empty for a blob written before the envelope carried them; the
-    fifth is the episode shadow, ``None`` for a blob without one.
+    fifth is the episode shadow, ``None`` for a blob without one;
+    the sixth is the build's reach counts, ``None`` likewise;
+    the seventh the claims left out of the subject cards, empty
+    for a blob without them.
     """
     try:
         raw = json.loads(blob)
     except (TypeError, ValueError):
         log.warning("curation snapshot: unreadable cards_json; treating as a cache miss")
-        return [], {}, {}, {}, None
+        return [], {}, {}, {}, None, None, []
     if not isinstance(raw, dict):
-        return [], {}, {}, {}, None
+        return [], {}, {}, {}, None, None, []
     cards: list[CurationCard] = []
     for item in raw.get("cards") or ():
         try:
@@ -359,12 +412,16 @@ def _decode(
                 as_of[str(kind)] = parsed
     withheld = _withheld_from(raw.get("withheld"))
     episode = raw.get("episode")
+    reach = raw.get("reach")
+    bound = raw.get("session_bound")
     return (
         cards,
         first_seen if isinstance(first_seen, dict) else {},
         as_of,
         withheld,
         episode if isinstance(episode, dict) else None,
+        reach if isinstance(reach, dict) else None,
+        [str(p) for p in bound if isinstance(p, str)] if isinstance(bound, list) else [],
     )
 
 
@@ -397,7 +454,7 @@ def _legacy_kind_as_of(row: CurationSnapshotRow) -> dict[str, datetime]:
 
 def read_prior(row: CurationSnapshotRow) -> PriorCollection:
     """Decode a stored collection into the merge's plain-value input."""
-    cards, first_seen, as_of, withheld, episode = _decode(row.cards_json)
+    cards, first_seen, as_of, withheld, episode, reach, bound = _decode(row.cards_json)
     return PriorCollection(
         cards=cards,
         first_seen=first_seen,
@@ -405,6 +462,8 @@ def read_prior(row: CurationSnapshotRow) -> PriorCollection:
         built_at=_row_built_at(row),
         withheld=withheld,
         episode=episode,
+        reach=reach,
+        session_bound=bound,
     )
 
 
@@ -478,13 +537,14 @@ def stamp_from(
     kind_as_of: dict[str, datetime] | None = None,
     withheld: dict[str, int | None] | None = None,
     episode: dict[str, Any] | None = None,
+    session_bound: Sequence[str] | None = None,
 ) -> CurationQueueResult:
     """Build the §5 staleness stamp for a stored collection (no cards yet).
 
-    ``kind_as_of``, ``withheld`` and ``episode`` are the row's decoded
-    per-kind as-of map, withheld counts and episode shadow when the caller has
-    already read the blob (:func:`read_prior`); otherwise the blob is decoded
-    here.
+    ``kind_as_of``, ``withheld``, ``episode`` and ``session_bound`` are the
+    row's decoded per-kind as-of map, withheld counts, episode shadow and
+    left-out claims when the caller has already read the blob
+    (:func:`read_prior`); otherwise the blob is decoded here.
     """
     config = get_config()
     cfg = config.curation
@@ -492,11 +552,12 @@ def stamp_from(
     moment = now or datetime.now(UTC)
     built = _row_built_at(row)
     age = (moment - built).total_seconds()
-    if kind_as_of is None or withheld is None:
+    if kind_as_of is None or withheld is None or session_bound is None:
         prior = read_prior(row)
         kind_as_of = prior.kind_as_of if kind_as_of is None else kind_as_of
         withheld = prior.withheld if withheld is None else withheld
         episode = prior.episode if episode is None else episode
+        session_bound = prior.session_bound if session_bound is None else session_bound
     limit = stale_after_hours(
         cfg.snapshot_max_age_hours,
         census_enabled=census.enabled,
@@ -515,16 +576,29 @@ def stamp_from(
         kind_as_of=dict(kind_as_of),
         withheld=dict(withheld),
         episode_shadow=episode,
+        session_bound=len(session_bound),
+        session_bound_ids=list(session_bound),
     )
 
 
-async def _episode_block(session: AsyncSession, cards: list[CurationCard]) -> dict[str, Any] | None:
+async def _episode_block(
+    session: AsyncSession, cards: list[CurationCard], *, left_out: int = 0
+) -> dict[str, Any] | None:
     """The episode shadow of one collection (§6); ``None`` if it cannot be read.
+
+    It carries the subjectless count too (stage 1): what each rung
+    reads among the members of the collection's subjectless cards, and
+    ``left_out``, how many claims an admitted stamp kept off them (§1).
 
     A count, never a gate: a failure here is logged and the build goes on.
     """
     try:
-        shadow = await shadow_for_cards(session, [(c.kind.value, c.particle_ids) for c in cards])
+        shadow = await shadow_for_cards(
+            session,
+            [(c.kind.value, c.particle_ids) for c in cards],
+            suggested=[pid for c in cards for pid in c.suggested_ids()],
+            left_out=left_out,
+        )
     except Exception as exc:  # noqa: BLE001 - a shadow count never fails a build
         log.warning("curation snapshot: episode shadow not counted: %s", exc)
         return None
@@ -544,13 +618,16 @@ async def collect_and_persist(
     covered_pairs: frozenset[frozenset[str]] = frozenset(),
     withheld: Mapping[str, int | None] | None = None,
     episode_sink: dict[str, Any] | None = None,
+    session_bound: Sequence[str] | None = None,
 ) -> tuple[list[CurationCard], str]:
     """Run the finders (or take a supplied collection), score, merge, persist.
 
     ``cards`` lets the pass-4 caller hand over the collection it
     already paid for — the whole point of that seam — instead of collecting a
-    second time, with ``withheld``, the counts that collection recorded.
-    Returns the merged collection and the new ``snapshot_id``.
+    second time, with ``withheld``, the counts that collection recorded,
+    and ``session_bound``, the claims it left out of the
+    subject cards. Returns the merged collection and the new
+    ``snapshot_id``.
     ``episode_sink``, when given, receives the build's episode shadow,
     so the consolidation run records the count the collection stores.
 
@@ -570,6 +647,7 @@ async def collect_and_persist(
     from .leverage import contested_ids_from, score_cards
 
     counts: dict[str, int | None] = dict(withheld or {})
+    bound: list[str] = list(session_bound or ())
     fresh = (
         list(cards)
         if cards is not None
@@ -580,6 +658,7 @@ async def collect_and_persist(
             contradiction_probe=contradiction_probe,
             duplicate_scope_ids=duplicate_scope_ids,
             withheld=counts,
+            session_bound=bound,
         )
     )
     # Score before merging: a carried-forward card keeps the leverage it was
@@ -610,9 +689,23 @@ async def collect_and_persist(
         evidence=evidence,
     )
 
-    episode = await _episode_block(session, result.cards)
+    # the unexamined finder ran last over this build's cards; a
+    # card carried forward is placed after it, so its beliefs leave the kind.
+    kept, rescore = prune_placed(result.cards, await dismissed_card_keys(session))
+    if rescore:
+        await score_cards(session, rescore, contested_ids=contested_ids_from(kept))
+    result = dataclasses.replace(result, cards=kept)
+
+    episode = await _episode_block(session, result.cards, left_out=len(bound))
     if episode_sink is not None and episode is not None:
         episode_sink.update(episode)
+
+    # a carried card was scored by an earlier build, so whether a
+    # belief is built on is read again for it, and the build records how the
+    # rule divides the cards open at this moment.
+    await fill_built_on(session, result.cards, scored=fresh)
+    hidden = await suppressed_keys(session)
+    reach, _, _ = await apply_reach(session, [c for c in result.cards if c.key not in hidden])
 
     # writer lock around the **insert and its commit** — never around the
     # collection above, which is minutes of pure reads and would block every
@@ -622,7 +715,15 @@ async def collect_and_persist(
     async with write_transaction(session):
         snapshot_id = await write_snapshot(
             session,
-            cards_json=_dump(result.cards, result.first_seen, result.kind_as_of, counts, episode),
+            cards_json=_dump(
+                result.cards,
+                result.first_seen,
+                result.kind_as_of,
+                counts,
+                episode,
+                reach.model_dump(mode="json"),
+                bound,
+            ),
             card_count=len(result.cards),
             scope=scope,
             per_kind_scope={k: v.value for k, v in per_kind.items()},
@@ -659,7 +760,10 @@ def carry_candidates(
 def _members(card: CurationCard) -> list[str]:
     """The beliefs a card is about: its particles, plus a contradiction's partner."""
     ids = list(card.particle_ids)
-    if card.kind is CardKind.CONTRADICTION and (partner := contradiction_partner(card.diagnostic)):
+    # A card built before it carried its partner names it only in the diagnostic.
+    contradiction = card.kind is CardKind.CONTRADICTION
+    partner = contradiction_partner(card.diagnostic) if contradiction else None
+    if partner is not None and partner not in ids:
         ids.append(partner)
     return ids
 

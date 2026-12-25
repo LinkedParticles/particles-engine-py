@@ -26,7 +26,6 @@ from particles.store.taxonomy_store import (
     insert_taxonomy,
     list_taxonomies,
     remove_particle_tags,
-    set_particle_tags,
     tag_exists,
 )
 
@@ -179,16 +178,16 @@ class TestParticleTagging:
         assert p.id in await get_particle_ids_for_tags(db_session, {"coins"})
         assert p.id in await get_particle_ids_for_tags(db_session, {"ml"})
 
-        # A later replace still converges on one edge per tag.
-        await set_particle_tags(db_session, p.id, ["ml"])
+        # A later removal drops the one edge its tag has.
+        await remove_particle_tags(db_session, p.id, ["coins"])
         assert await get_particle_ids_for_tags(db_session, {"coins"}) == set()
         assert p.id in await get_particle_ids_for_tags(db_session, {"ml"})
 
     @pytest.mark.asyncio
-    async def test_set_creates_edges_and_round_trips(self, db_session: AsyncSession) -> None:
+    async def test_add_creates_edges_and_round_trips(self, db_session: AsyncSession) -> None:
         p = _make_particle()
         await insert_particle(db_session, p)
-        await set_particle_tags(db_session, p.id, ["coins", "ml/optimizers"])
+        await add_particle_tags(db_session, p.id, ["coins", "ml/optimizers"])
 
         ids = await get_particle_ids_for_tags(db_session, {"coins"})
         assert p.id in ids
@@ -203,20 +202,10 @@ class TestParticleTagging:
         assert reloaded.tags == ["coins", "ml/optimizers"]
 
     @pytest.mark.asyncio
-    async def test_set_replaces_existing(self, db_session: AsyncSession) -> None:
+    async def test_add_dedupes_preserves_order(self, db_session: AsyncSession) -> None:
         p = _make_particle()
         await insert_particle(db_session, p)
-        await set_particle_tags(db_session, p.id, ["coins"])
-        await set_particle_tags(db_session, p.id, ["ml"])
-
-        assert await get_particle_ids_for_tags(db_session, {"coins"}) == set()
-        assert p.id in await get_particle_ids_for_tags(db_session, {"ml"})
-
-    @pytest.mark.asyncio
-    async def test_set_dedupes_preserves_order(self, db_session: AsyncSession) -> None:
-        p = _make_particle()
-        await insert_particle(db_session, p)
-        await set_particle_tags(db_session, p.id, ["a", "b", "a"])
+        await add_particle_tags(db_session, p.id, ["a", "b", "a"])
 
         from particles.store.particle_store import get_particle
 
@@ -237,7 +226,7 @@ class TestParticleTagging:
     async def test_remove(self, db_session: AsyncSession) -> None:
         p = _make_particle()
         await insert_particle(db_session, p)
-        await set_particle_tags(db_session, p.id, ["coins", "ml"])
+        await add_particle_tags(db_session, p.id, ["coins", "ml"])
         removed = await remove_particle_tags(db_session, p.id, ["ml"])
         assert removed == ["ml"]
 
@@ -256,4 +245,4 @@ class TestParticleTagging:
     @pytest.mark.asyncio
     async def test_missing_particle_raises(self, db_session: AsyncSession) -> None:
         with pytest.raises(ValueError):
-            await set_particle_tags(db_session, "no-such-id", ["x"])
+            await add_particle_tags(db_session, "no-such-id", ["x"])

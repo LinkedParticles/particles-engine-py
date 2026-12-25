@@ -271,8 +271,8 @@ def unset_logger_provider() -> Iterator[None]:
     provider an earlier test in the process installed, and leave its own for
     the next one.
     """
-    pytest.importorskip("opentelemetry.sdk._logs")
-    from opentelemetry._logs import _internal
+    pytest.importorskip("opentelemetry.sdk.logs")
+    from opentelemetry.logs import _internal  # moved from opentelemetry._logs in 1.46
     from opentelemetry.util._once import Once
 
     saved = (_internal._LOGGER_PROVIDER, _internal._LOGGER_PROVIDER_SET_ONCE)
@@ -290,10 +290,10 @@ def test_an_exported_log_record_carries_no_exception_text_logged_in_its_message(
     """With an exporting ``LoggerProvider``, a failed model call's logged error ships no
     exception text in the exported record."""
     pytest.importorskip("opentelemetry.instrumentation.logging")
-    from opentelemetry._logs import set_logger_provider
     from opentelemetry.instrumentation.logging import LoggingInstrumentor
-    from opentelemetry.sdk._logs import LoggerProvider
-    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    from opentelemetry.logs import set_logger_provider
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
     import particles.llm as llm_pkg
     from particles.llm import breaker

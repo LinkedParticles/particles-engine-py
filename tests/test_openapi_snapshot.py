@@ -19,6 +19,14 @@ If the test fails, run:
     uv run python scripts/gen_openapi.py
 
 and review the diff against `artifacts/openapi.json` before committing.
+
+The byte comparison runs only in the development upstream. The bytes FastAPI
+writes depend on its version: this repository pins it in `uv.lock`, but a
+published tree's suite (the nightly split-build gate, a public checkout)
+resolves FastAPI fresh against a floor, so a FastAPI release that only changes
+how the schema is written turned the gate red on unchanged code.
+The published trees carry this repository's committed snapshot verbatim, so
+checking it here, against the locked FastAPI, covers them.
 """
 
 from __future__ import annotations
@@ -28,6 +36,7 @@ from pathlib import Path
 
 from particles import __version__
 from particles.api.app import app
+from tests._upstream import upstream_only
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SNAPSHOT_PATH = _REPO_ROOT / "artifacts" / "openapi.json"
@@ -48,6 +57,7 @@ def _render_live_schema() -> str:
     return json.dumps(schema, indent=2, sort_keys=True) + "\n"
 
 
+@upstream_only  # FastAPI's output varies by version; only this tree pins it
 def test_openapi_snapshot_matches_live_schema() -> None:
     """The committed `artifacts/openapi.json` matches what FastAPI emits today."""
     assert _SNAPSHOT_PATH.exists(), (

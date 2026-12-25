@@ -1199,3 +1199,105 @@ def test_the_audit_plan_reads_a_regular_memory_index(
     (memory / "MEMORY.md").write_text("- [Note](note.md)\n")
     plan = build_harvest_plan([memory], None, None)
     assert plan.memory_dirs == [(memory, "- [Note](note.md)\n")]
+
+
+# ---------------------------------------------------------------------------
+# --budget-usd
+# ---------------------------------------------------------------------------
+
+
+class TestBudgetUsd:
+    def test_a_re_audit_refuses_a_budget(self, cli_db: Path) -> None:
+        result = runner.invoke(app, ["audit", "--budget-usd", "3"])
+        assert result.exit_code == audit_mod.EXIT_NOT_STARTED
+        assert "--budget-usd bounds a harvest" in result.output
+
+    def test_a_negative_budget_is_refused(self, cli_db: Path, mem_dir: Path) -> None:
+        result = runner.invoke(app, ["audit", str(mem_dir), "--budget-usd", "-1"])
+        assert result.exit_code == 2
+
+    def test_a_budget_is_consent_and_reaches_the_run(
+        self, cli_db: Path, mem_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from particles.config import reset_config
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+        monkeypatch.setenv("AUDIT_CONFIRM_CALL_THRESHOLD", "0")
+        reset_config()  # cli_db already cached a config without the override
+        deposit = AsyncMock(return_value=("e1", "s1", False))
+        audit = AsyncMock(return_value=_fake_report())
+        with (
+            patch("particles.operations.deposit.deposit_text_versioned", deposit),
+            patch("particles.operations.audit.run_memory_audit", audit),
+            patch.object(audit_mod, "projection_enabled", lambda: False),
+        ):
+            # Non-interactive and over the threshold, with no --yes: the budget
+            # is consent up to its amount.
+            result = runner.invoke(app, ["audit", str(mem_dir), "--budget-usd", "3"])
+        assert result.exit_code == 0, result.output
+        assert "Budget: US$3.00." in result.output
+        assert audit.call_args.kwargs["budget_usd"] == 3.0
+
+    def test_no_flag_passes_no_budget(
+        self, cli_db: Path, mem_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+        deposit = AsyncMock(return_value=("e1", "s1", False))
+        audit = AsyncMock(return_value=_fake_report())
+        with (
+            patch("particles.operations.deposit.deposit_text_versioned", deposit),
+            patch("particles.operations.audit.run_memory_audit", audit),
+            patch.object(audit_mod, "projection_enabled", lambda: False),
+        ):
+            result = runner.invoke(app, ["audit", str(mem_dir), "--yes"])
+        assert result.exit_code == 0, result.output
+        assert "Budget:" not in result.output
+        assert audit.call_args.kwargs["budget_usd"] is None
+
+    def test_a_budget_stop_exits_incomplete_and_names_the_continuation(
+        self, cli_db: Path, mem_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+        deposit = AsyncMock(return_value=("e1", "s1", False))
+        report = _fake_report(
+            extracted_snapshots=1,
+            extraction_budget_usd=1.0,
+            extraction_budget_left=1,
+            extraction_budget_left_chars=1200,
+            extraction_spent_usd=0.8,
+            extraction_finish_low_usd=0.4,
+            extraction_finish_high_usd=0.9,
+        )
+        with (
+            patch("particles.operations.deposit.deposit_text_versioned", deposit),
+            patch("particles.operations.audit.run_memory_audit", AsyncMock(return_value=report)),
+            patch.object(audit_mod, "projection_enabled", lambda: False),
+        ):
+            result = runner.invoke(app, ["audit", str(mem_dir), "--budget-usd", "1"])
+        assert result.exit_code == audit_mod.EXIT_INCOMPLETE, result.output
+        assert "(INCOMPLETE: budget reached, 1 file untried)" in result.stdout
+        assert "finishing them is about $0.40–$0.90 at list price" in result.stdout
+        assert (
+            "audit incomplete: the budget was reached, so 1 file was not tried and is "
+            f"still pending. Run `particles audit {mem_dir} --budget-usd <dollars>` to read "
+            "more of them."
+        ) in result.stderr
+
+    def test_json_carries_the_budget_stop(
+        self, cli_db: Path, mem_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+        deposit = AsyncMock(return_value=("e1", "s1", False))
+        report = _fake_report(extraction_budget_usd=1.0, extraction_budget_left=2)
+        with (
+            patch("particles.operations.deposit.deposit_text_versioned", deposit),
+            patch("particles.operations.audit.run_memory_audit", AsyncMock(return_value=report)),
+            patch.object(audit_mod, "projection_enabled", lambda: False),
+        ):
+            result = runner.invoke(
+                app, ["audit", str(mem_dir), "--budget-usd", "1", "--format", "json"]
+            )
+        assert result.exit_code == audit_mod.EXIT_INCOMPLETE
+        payload = json.loads(result.stdout[result.stdout.index("{") :])
+        assert payload["complete"] is False
+        assert payload["extraction_budget_left"] == 2

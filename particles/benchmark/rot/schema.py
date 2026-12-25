@@ -22,6 +22,8 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field, computed_field
 
+from particles.llm.usage import LLMUsage
+
 # ---------------------------------------------------------------------------
 # World
 # ---------------------------------------------------------------------------
@@ -383,4 +385,8 @@ class RotBenchmarkReport(BaseModel):
     #: Operator-ruled demotions scored by the live checks. ``None``
     #: on the oracle arm, with no rulings file, or under ``--no-real-pairs``.
     real_pairs: RealPairsReport | None = None
+    #: What the providers reported for the run, metered by the CLI around it
+    #: (run-file precedent). ``None`` on a report
+    #: written before the field, or by a caller that opened no usage scope.
+    llm_usage: LLMUsage | None = None
     quality_notes: list[str] = Field(default_factory=list)

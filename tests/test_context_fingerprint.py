@@ -22,7 +22,6 @@ from particles.core.scoring.confidence import CalibrationSource
 from particles.core.status import Status, StatusReason
 from particles.store.particle_store import (
     compute_context_fingerprint,
-    get_particles_by_context_fingerprint,
     insert_particle,
     update_particle_status,
 )
@@ -107,28 +106,6 @@ async def test_fingerprint_changes_when_active_set_grows(db_session: AsyncSessio
     fp_two = await compute_context_fingerprint(db_session)
 
     assert fp_one != fp_two
-
-
-@pytest.mark.asyncio
-async def test_get_particles_by_context_fingerprint(db_session: AsyncSession) -> None:
-    """The reverse lookup returns every particle stamped with a fingerprint."""
-    fp = "deadbeef" * 8  # 64 hex chars
-
-    p1 = _mk_particle("first")
-    p2 = _mk_particle("second")
-    p3 = _mk_particle("unrelated")
-
-    # Manually stamp the same fingerprint on two particles, different on a third.
-    p1 = p1.model_copy(update={"context_fingerprint": fp})
-    p2 = p2.model_copy(update={"context_fingerprint": fp})
-    p3 = p3.model_copy(update={"context_fingerprint": "cafef00d" * 8})
-
-    await insert_particle(db_session, p1)
-    await insert_particle(db_session, p2)
-    await insert_particle(db_session, p3)
-
-    matches = await get_particles_by_context_fingerprint(db_session, fp)
-    assert {m.id for m in matches} == {p1.id, p2.id}
 
 
 @pytest.mark.asyncio

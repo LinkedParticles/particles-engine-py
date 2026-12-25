@@ -206,11 +206,15 @@ class TestDepositSentinel:
         assert _resolve_source_type(path, path.read_bytes(), None) == "VOCABULARY_DOCUMENT"
 
     def test_other_json_ld_is_not(self, tmp_path: Path) -> None:
-        from particles.corpus.deposit import _is_vocabulary_document
+        from particles.corpus.deposit import _resolve_source_type
 
-        assert not _is_vocabulary_document(b'{"@type": "skos:ConceptScheme"}', ".jsonld")
-        assert not _is_vocabulary_document(dumps(_v1()).encode(), ".ttl")
-        assert not _is_vocabulary_document(b"[1]", ".json")
+        def detect(content: bytes, name: str) -> str:
+            return _resolve_source_type(tmp_path / name, content, None)
+
+        vocabulary = "VOCABULARY_DOCUMENT"
+        assert detect(b'{"@type": "skos:ConceptScheme"}', "x.jsonld") != vocabulary
+        assert detect(dumps(_v1()).encode(), "x.ttl") != vocabulary
+        assert detect(b"[1]", "x.json") != vocabulary
 
 
 def _claim_particle(

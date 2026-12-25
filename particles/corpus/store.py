@@ -12,7 +12,19 @@ from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text, func, or_, select, update
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Index,
+    Integer,
+    String,
+    Text,
+    and_,
+    func,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, aliased, mapped_column
 from sqlalchemy.orm.attributes import flag_modified
@@ -25,6 +37,7 @@ from particles.core.schema import (
     FetchPolicy,
     Mutability,
     Particle,
+    ProvenanceRef,
     ProvenanceRefType,
     Snapshot,
     WarcRecordType,
@@ -274,6 +287,25 @@ async def get_snapshot(session: AsyncSession, snapshot_id: str) -> Snapshot | No
     return row.to_model() if row else None
 
 
+async def get_ref_snapshot(session: AsyncSession, ref: ProvenanceRef) -> Snapshot | None:
+    """The snapshot a provenance ref pins, when it is one of the ref's own entry.
+
+    A ref whose two ids disagree names no source, so nothing is shown as the
+    claim's evidence for it (security review 2026-12-23-1, RD6).
+    """
+    if not ref.snapshot_id:
+        return None
+    return await get_entry_snapshot(session, ref.corpus_entry_id, ref.snapshot_id)
+
+
+async def get_entry_snapshot(
+    session: AsyncSession, entry_id: str, snapshot_id: str
+) -> Snapshot | None:
+    """The snapshot, when it is one of ``entry_id``'s own."""
+    row = await session.get(SnapshotRow, snapshot_id)
+    return row.to_model() if row is not None and row.entry_id == entry_id else None
+
+
 async def list_snapshots_for_entry(session: AsyncSession, entry_id: str) -> list[Snapshot]:
     result = await session.execute(
         select(SnapshotRow)
@@ -465,40 +497,42 @@ async def reset_stale_in_progress(session: AsyncSession, *, older_than: datetime
     return stale_ids
 
 
-async def snapshot_exists_by_hash(session: AsyncSession, content_hash: str) -> bool:
-    """Whether some ``RESPONSE`` snapshot holds these bytes.
+#: :func:`is_network_address` negated, over the column (``LIKE`` ignores ASCII case).
+_NO_NETWORK_ADDRESS = or_(
+    CorpusEntryRow.uri_r.is_(None),
+    and_(CorpusEntryRow.uri_r.not_like("http://%"), CorpusEntryRow.uri_r.not_like("https://%")),
+)
 
-    ``RESPONSE`` rows only, like every content-hash lookup: an ``ABSENT``
-    record carries the empty-body digest, so it would otherwise match an empty
-    file.
-    """
-    result = await session.execute(
-        select(SnapshotRow.snapshot_id)
-        .where(
-            SnapshotRow.content_hash == content_hash,
-            SnapshotRow.warc_record_type == WarcRecordType.RESPONSE.value,
-        )
-        .limit(1)
-    )
-    return result.scalar_one_or_none() is not None
+
+def is_network_address(uri_r: str | None) -> bool:
+    """Whether ``uri_r`` names a page or document on the network."""
+    return (uri_r or "").lower().startswith(("http://", "https://"))
 
 
 async def get_entry_by_content_hash(
-    session: AsyncSession, content_hash: str, *, exclude_depositor: str | None = None
+    session: AsyncSession,
+    content_hash: str,
+    *,
+    exclude_depositor: str | None = None,
+    exclude_network: bool = False,
 ) -> CorpusEntry | None:
     """Return the corpus entry with a ``RESPONSE`` snapshot holding ``content_hash``.
 
     ``ABSENT`` records never match: their digest is the empty
     body's, and an absence is not content an empty file could deduplicate onto.
+    ``exclude_network`` skips an entry that names a network address, which is
+    that address's alone.
     """
     query = select(SnapshotRow.entry_id).where(
         SnapshotRow.content_hash == content_hash,
         SnapshotRow.warc_record_type == WarcRecordType.RESPONSE.value,
     )
+    if exclude_depositor is not None or exclude_network:
+        query = query.join(CorpusEntryRow, CorpusEntryRow.entry_id == SnapshotRow.entry_id)
     if exclude_depositor is not None:
-        query = query.join(CorpusEntryRow, CorpusEntryRow.entry_id == SnapshotRow.entry_id).where(
-            CorpusEntryRow.deposited_by != exclude_depositor
-        )
+        query = query.where(CorpusEntryRow.deposited_by != exclude_depositor)
+    if exclude_network:
+        query = query.where(_NO_NETWORK_ADDRESS)
     result = await session.execute(query.limit(1))
     entry_id = result.scalar_one_or_none()
     if entry_id is None:
@@ -521,7 +555,8 @@ async def get_own_entry_by_content_hash(
     trust. The entry must also carry the same observer-scope tags (the same
     project keys, and the unattributed marker or not), so a re-deposit never
     adds a key to an entry another project's binding wrote. ``RESPONSE`` rows
-    only, as in :func:`get_entry_by_content_hash`.
+    only, and never an entry that names a network address, as in
+    :func:`get_entry_by_content_hash`.
     """
     wanted = (project_keys(scope_tags), UNATTRIBUTED_MARKER in scope_tags)
     result = await session.execute(
@@ -531,6 +566,7 @@ async def get_own_entry_by_content_hash(
             SnapshotRow.content_hash == content_hash,
             SnapshotRow.warc_record_type == WarcRecordType.RESPONSE.value,
             CorpusEntryRow.deposited_by == deposited_by,
+            _NO_NETWORK_ADDRESS,
         )
         .distinct()
     )
@@ -557,15 +593,18 @@ async def list_entry_ids_with_extraction_status(
 
 async def get_snapshot_source_meta(
     session: AsyncSession, snapshot_ids: list[str]
-) -> dict[str, tuple[datetime | None, str | None]]:
-    """Batch-load (content_published_at, author_id) keyed by snapshot_id.
+) -> dict[str, tuple[datetime | None, str | None, str]]:
+    """Batch-load (content_published_at, author_id, entry_id) keyed by snapshot_id.
+
+    The entry id is there to be compared with the ref's own, as
+    :func:`get_ref_snapshot` does: a ref whose two ids disagree names no source.
 
     One SELECT per :data:`_IN_CHUNK` ids — the query ranker and the §6.4
     AUTHOR trust tier both read from this map, so the hot path stays free of
     per-particle snapshot round trips, and an unfiltered query over a large
     store stays under SQLite's bound-variable limit.
     """
-    meta: dict[str, tuple[datetime | None, str | None]] = {}
+    meta: dict[str, tuple[datetime | None, str | None, str]] = {}
     for chunk in _chunked(snapshot_ids):
         rows = (
             await session.execute(
@@ -573,10 +612,11 @@ async def get_snapshot_source_meta(
                     SnapshotRow.snapshot_id,
                     SnapshotRow.content_published_at,
                     SnapshotRow.author_id,
+                    SnapshotRow.entry_id,
                 ).where(SnapshotRow.snapshot_id.in_(chunk))
             )
         ).all()
-        meta.update({snap_id: (pub_at, author_id) for snap_id, pub_at, author_id in rows})
+        meta.update({snap_id: (at, author, entry) for snap_id, at, author, entry in rows})
     return meta
 
 
@@ -614,18 +654,17 @@ async def any_reference_entry(session: AsyncSession) -> bool:
     return row.first() is not None
 
 
-async def list_entry_tag_rows(session: AsyncSession) -> list[tuple[str, str | None, list[str]]]:
+async def list_entry_tag_rows(
+    session: AsyncSession, entry_ids: Collection[str] | None = None
+) -> list[tuple[str, str | None, list[str]]]:
     """``(entry_id, uri_r, tags)`` for every corpus entry, oldest first.
 
-    What ``rescope`` walks.
+    What ``rescope`` walks. ``entry_ids`` narrows the read to those entries.
     """
-    rows = (
-        await session.execute(
-            select(
-                CorpusEntryRow.entry_id, CorpusEntryRow.uri_r, CorpusEntryRow.tags_json
-            ).order_by(CorpusEntryRow.created_at)
-        )
-    ).all()
+    query = select(CorpusEntryRow.entry_id, CorpusEntryRow.uri_r, CorpusEntryRow.tags_json)
+    if entry_ids is not None:
+        query = query.where(CorpusEntryRow.entry_id.in_(list(entry_ids)))
+    rows = (await session.execute(query.order_by(CorpusEntryRow.created_at))).all()
     return [(entry_id, uri_r, json.loads(tags_json or "[]")) for entry_id, uri_r, tags_json in rows]
 
 
@@ -1291,6 +1330,10 @@ class PendingSnapshot:
     """The entry's source type, for the transcript order and budget class."""
     metered_principal: str | None = None
     """The metered agent principal the entry is counted against, for pass 1's share."""
+    mutability: str | None = None
+    """The entry's mutability class, which pass 1's stale class reads."""
+    read_before: bool = False
+    """The entry holds an extracted generation (its newest ``COMPLETE``, uncollapsed RESPONSE)."""
 
     @property
     def waiting_since(self) -> datetime:
@@ -1315,24 +1358,6 @@ def owed_since(
     owed = list(pending)
     owed.extend(c for c in collapsed if last_extracted is None or c > last_extracted)
     return min(owed)
-
-
-async def get_snapshot_content_hashes(
-    session: AsyncSession, snapshot_ids: Sequence[str]
-) -> dict[str, str]:
-    """``snapshot_id → content_hash`` for the given snapshots; unknown ids are absent.
-
-    Lets a caller size the blobs a run would read without loading them: the
-    consolidation budget's extraction estimate.
-    """
-    if not snapshot_ids:
-        return {}
-    result = await session.execute(
-        select(SnapshotRow.snapshot_id, SnapshotRow.content_hash).where(
-            SnapshotRow.snapshot_id.in_(list(snapshot_ids))
-        )
-    )
-    return {str(snapshot_id): str(content_hash) for snapshot_id, content_hash in result}
 
 
 async def list_pending_snapshots_for_catchup(
@@ -1372,6 +1397,7 @@ async def list_pending_snapshots_for_catchup(
                 SnapshotRow.warc_record_type,
                 CorpusEntryRow.source_type,
                 CorpusEntryRow.metered_principal,
+                CorpusEntryRow.mutability,
             )
             .join(CorpusEntryRow, CorpusEntryRow.entry_id == SnapshotRow.entry_id)
             .where(SnapshotRow.extraction_status == ExtractionStatus.PENDING.value)
@@ -1416,6 +1442,8 @@ async def list_pending_snapshots_for_catchup(
             absent=record_type == WarcRecordType.ABSENT.value,
             source_type=str(source_type) if source_type is not None else None,
             metered_principal=str(metered) if metered is not None else None,
+            mutability=str(mutability) if mutability is not None else None,
+            read_before=str(entry_id) in last_extracted,
         )
         for (
             entry_id,
@@ -1426,6 +1454,7 @@ async def list_pending_snapshots_for_catchup(
             record_type,
             source_type,
             metered,
+            mutability,
         ) in pending_rows
     ]
     listed.sort(key=lambda p: (p.attempts, p.waiting_since, p.captured_at, p.snapshot_id))
@@ -1557,6 +1586,8 @@ class ExtractionBaseRow:
     resume_whole: bool = False
     """The snapshot holds a partial whole read."""
     extraction_attempts: int = 0
+    collapsed: bool = False
+    """Collapsed: ``COMPLETE``, but never read, so never a base or a replay step."""
 
 
 async def list_extraction_bases(session: AsyncSession, entry_id: str) -> list[ExtractionBaseRow]:
@@ -1585,6 +1616,7 @@ async def list_extraction_bases(session: AsyncSession, entry_id: str) -> list[Ex
             extraction_status=ExtractionStatus(row.extraction_status),
             extracted_through=row.extracted_through,
             resume_whole=bool(row.resume_whole),
+            collapsed=row.superseded_by_snapshot_id is not None,
             extraction_attempts=row.extraction_attempts or 0,
         )
         for row in result.scalars()
@@ -1669,7 +1701,11 @@ async def get_partial_snapshot_id(session: AsyncSession, entry_id: str) -> str |
 
 @dataclass(frozen=True)
 class GenerationRow:
-    """One RESPONSE snapshot of a MUTABLE entry, as the collapse reads it."""
+    """One generation of an entry, as the collapse reads it.
+
+    A ``MUTABLE`` entry's RESPONSE and ``ABSENT`` records, or an
+    ``APPEND_ONLY`` entry's that owes a ``FAILED`` snapshot.
+    """
 
     entry_id: str
     snapshot_id: str
@@ -1679,16 +1715,22 @@ class GenerationRow:
     collapsed: bool
     absent: bool = False
     """An ``ABSENT`` record: a generation that states nothing."""
+    append_only: bool = False
+    """The entry is ``APPEND_ONLY``, so the unreadable-snapshot rule decides."""
+    holds_read: bool = False
+    """The snapshot carries the whole-read marker or a partial read."""
 
 
 async def list_generations_with_unextracted_snapshots(
     session: AsyncSession, *, entry_ids: Collection[str] | None = None
 ) -> dict[str, list[GenerationRow]]:
-    """RESPONSE snapshots of every MUTABLE entry that still owes an extraction.
+    """The generations of every entry the collapse may act on.
 
-    The candidate read. An entry qualifies when it has at least one
-    RESPONSE snapshot that is ``PENDING`` or ``FAILED`` and not already
-    collapsed; for each such entry **all** of its RESPONSE snapshots are
+    The candidate read. A ``MUTABLE`` entry qualifies when it has at
+    least one RESPONSE snapshot that is ``PENDING`` or ``FAILED`` and not
+    already collapsed; an ``APPEND_ONLY`` entry qualifies only when one is
+    ``FAILED``, so an append-only entry owing only ``PENDING``
+    snapshots is never read here. For each such entry **all** of its RESPONSE snapshots are
     returned, oldest first on ``(captured_at, snapshot_id)`` — the same
     tie-break :func:`list_pending_snapshots_for_catchup` uses among
     equally-tried snapshots — because
@@ -1699,18 +1741,30 @@ async def list_generations_with_unextracted_snapshots(
 
     ``entry_ids`` scopes the read (the audit's harvest); ``None`` is store-wide.
     """
-    owing = select(SnapshotRow.entry_id).where(
-        SnapshotRow.warc_record_type.in_(_GENERATION_TYPES),
-        SnapshotRow.extraction_status.in_(
-            [ExtractionStatus.PENDING.value, ExtractionStatus.FAILED.value]
-        ),
-        SnapshotRow.superseded_by_snapshot_id.is_(None),
-    )
-    stmt = (
-        select(SnapshotRow)
+    owing = (
+        select(SnapshotRow.entry_id)
         .join(CorpusEntryRow, CorpusEntryRow.entry_id == SnapshotRow.entry_id)
         .where(
-            CorpusEntryRow.mutability == Mutability.MUTABLE.value,
+            SnapshotRow.warc_record_type.in_(_GENERATION_TYPES),
+            SnapshotRow.superseded_by_snapshot_id.is_(None),
+            or_(
+                and_(
+                    CorpusEntryRow.mutability == Mutability.MUTABLE.value,
+                    SnapshotRow.extraction_status.in_(
+                        [ExtractionStatus.PENDING.value, ExtractionStatus.FAILED.value]
+                    ),
+                ),
+                and_(
+                    CorpusEntryRow.mutability == Mutability.APPEND_ONLY.value,
+                    SnapshotRow.extraction_status == ExtractionStatus.FAILED.value,
+                ),
+            ),
+        )
+    )
+    stmt = (
+        select(SnapshotRow, CorpusEntryRow.mutability)
+        .join(CorpusEntryRow, CorpusEntryRow.entry_id == SnapshotRow.entry_id)
+        .where(
             SnapshotRow.warc_record_type.in_(_GENERATION_TYPES),
             SnapshotRow.entry_id.in_(owing),
         )
@@ -1719,7 +1773,7 @@ async def list_generations_with_unextracted_snapshots(
     if entry_ids is not None:
         stmt = stmt.where(SnapshotRow.entry_id.in_(list(entry_ids)))
     grouped: dict[str, list[GenerationRow]] = {}
-    for row in (await session.execute(stmt)).scalars():
+    for row, mutability in (await session.execute(stmt)).all():
         grouped.setdefault(row.entry_id, []).append(
             GenerationRow(
                 entry_id=row.entry_id,
@@ -1729,6 +1783,8 @@ async def list_generations_with_unextracted_snapshots(
                 content_hash=row.content_hash,
                 collapsed=row.superseded_by_snapshot_id is not None,
                 absent=row.warc_record_type == WarcRecordType.ABSENT.value,
+                append_only=mutability == Mutability.APPEND_ONLY.value,
+                holds_read=bool(row.resume_whole) or row.extracted_through is not None,
             )
         )
     return grouped

@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.config import get_config
@@ -58,7 +59,7 @@ from particles.operations.curation.snapshot import (
 )
 from particles.store.curation_snapshot_store import (
     CollectionScope,
-    clear_snapshots,
+    CurationSnapshotRow,
     latest_snapshot,
     list_snapshots,
 )
@@ -549,7 +550,7 @@ class TestRebuild:
         await db_session.flush()
         assert (await build_curation_queue(db_session, semantic=False)).source == "snapshot"
 
-        assert await clear_snapshots(db_session) == 1
+        await db_session.execute(delete(CurationSnapshotRow))
         await db_session.flush()
 
         served = await build_curation_queue(db_session, semantic=False)
@@ -625,6 +626,48 @@ class TestFormatOneCollection:
         conflict = kinds[CardKind.INCONSISTENCY]
         assert conflict.key == f"inconsistency:{record.id}"
         assert conflict.leverage > 0
+
+    @pytest.mark.asyncio
+    async def test_the_lookup_finds_a_conflict_recorded_since_the_build(
+        self, db_session: AsyncSession
+    ) -> None:
+        """The stored collection predates the record; the lookup builds its card."""
+        from particles.operations.curation import get_curation_card
+
+        await collect_and_persist(db_session, semantic=False)
+        a = _active("claim A", valid_until=None)
+        b = _active("claim B", valid_until=None)
+        await insert_particle(db_session, a)
+        await insert_particle(db_session, b)
+        record = Particle(
+            content="INCONSISTENCY between A and B",
+            confidence=Confidence(value=0.5, calibration_source=CalibrationSource.EXTRACTOR_DIRECT),
+            uncertainty_nature=UncertaintyNature.EPISTEMIC,
+            provenance=[
+                ProvenanceRef(type=ProvenanceRefType.PARTICLE, corpus_entry_id=a.id),
+                ProvenanceRef(type=ProvenanceRefType.PARTICLE, corpus_entry_id=b.id),
+            ],
+            asserted_by="extract-pipeline",
+            status=Status.INCONSISTENCY,
+        )
+        await insert_particle(db_session, record)
+        await db_session.flush()
+
+        key = f"inconsistency:{record.id}"
+        queue = await build_curation_queue(db_session, semantic=False)
+        assert key not in [c.key for c in queue.cards]  # the stored build predates it
+
+        card = await get_curation_card(db_session, key)
+        assert card is not None and card.key == key
+        assert card.inconsistency_id == record.id
+        assert card.conflict is not None and card.leverage > 0
+        assert {p.particle_id for p in card.particles} == {a.id, b.id}
+
+        assert await get_curation_card(db_session, f"inconsistency:{a.id}") is None  # not a record
+        assert await get_curation_card(db_session, "inconsistency:nope") is None
+        await update_particle_status(db_session, record.id, Status.RETRACTED)
+        await db_session.flush()
+        assert await get_curation_card(db_session, key) is None  # closed
 
 
 class TestListSnapshots:
@@ -930,3 +973,22 @@ class TestWithheldPairs:
         assert _decode(blob)[3] == {}
         bad = json.dumps({"format": 5, "cards": [], "withheld": {"a@1": -1, "b@1": True, "c@1": 2}})
         assert _decode(bad)[3] == {"c@1": 2}
+
+
+class TestSubjectChangeInvariants:
+    """and §2 rest on these two facts of the queue."""
+
+    def test_a_subject_change_resolves_no_card(self) -> None:
+        """A subject correction answers no contradiction, duplicate or expiry card."""
+        from particles.operations.curation.session import _RESOLVING_EVENTS
+        from particles.store.event_store import OperatorEventType
+
+        assert OperatorEventType.PARTICLE_SUBJECT_CHANGED not in _RESOLVING_EVENTS
+
+    def test_the_subjectless_kinds_stay_store_wide(self) -> None:
+        """A re-found no_subject card is fresh, never carried, so an assign's event
+        does not hide it once the belief is subjectless again."""
+        from particles.operations.curation.snapshot import DELTA_SCOPED_KINDS
+
+        assert CardKind.NO_SUBJECT not in DELTA_SCOPED_KINDS
+        assert CardKind.SUBJECTLESS_SOURCE not in DELTA_SCOPED_KINDS

@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -48,7 +49,7 @@ from particles.core.contradiction_disclosure import READING_OBSERVED, READING_ST
 from particles.core.probe_verdict import prompt_hash
 from particles.core.schema import Particle, ProvenanceRefType, SourceType
 from particles.corpus.deposit import load_blob
-from particles.corpus.store import get_entry, get_snapshot, resolve_snapshot_for_blob
+from particles.corpus.store import get_entry, get_ref_snapshot, resolve_snapshot_for_blob
 from particles.extraction.general import sniff_image_media_type
 from particles.ingest.source_passage import (
     extractor_view_text,
@@ -56,7 +57,13 @@ from particles.ingest.source_passage import (
     focus_window,
     is_record,
 )
-from particles.llm.breaker import _llm_call, llm_circuit_open, record_unusable_reply
+from particles.llm.breaker import (
+    _llm_call,
+    _llm_call_many,
+    llm_circuit_open,
+    record_unusable_reply,
+)
+from particles.llm.registry import RequestFailure
 
 if TYPE_CHECKING:
     from particles.llm import CompletionRequest
@@ -71,6 +78,7 @@ __all__ = [
     "in_flight_context",
     "one_line",
     "read_pair",
+    "read_pairs",
     "reading_for",
     "second_reading_prompt_hash",
     "snapshot_claim_context",
@@ -306,7 +314,7 @@ async def _snapshot_view(session: AsyncSession, particle: Particle) -> _Snapshot
             entry.mutability,
         )
     snapshot = (
-        await get_snapshot(session, ref.snapshot_id)
+        await get_ref_snapshot(session, ref)
         if ref.snapshot_id
         else await resolve_snapshot_for_blob(session, ref.corpus_entry_id)
     )
@@ -644,6 +652,73 @@ async def _llm_verify_contradiction(a: ClaimContext, b: ClaimContext) -> ProbeVe
     # A cut reply is never read as a verdict (see _parse_probe_verdict).
     record_unusable_reply("contradiction second reading", response)
     return None
+
+
+async def read_pairs(
+    pairs: Sequence[tuple[ClaimContext, ClaimContext]], *, latency_tolerant: bool
+) -> list[ProbeVerdict | None]:
+    """Read every pair a second time as one set, aligned with ``pairs``.
+
+    The set twin of :func:`_llm_verify_contradiction`: the same requests, each
+    with its own nonce, the same budget, the same parser, the
+    same one retry. Under ``latency_tolerant`` the set goes as one half-price
+    batch when the provider and ``llm.batch`` allow it; otherwise, and for a
+    set under ``llm.batch.min_requests``, as sequential calls. A reply with no
+    usable verdict, or an empty one (``RequestFailure.EMPTY``), is re-issued
+    once at ``audit.verify_retry_max_tokens``, again as a set; a request that
+    never answered is not, as the sequential reading does not retry a failed
+    call. ``None`` is a failed reading, as there.
+    """
+    if not pairs:
+        return []
+    requests = [_verify_request(a, b) for a, b in pairs]
+    cfg = get_config().audit
+    budgets = [cfg.verify_max_tokens]
+    if cfg.verify_retry_max_tokens > cfg.verify_max_tokens:
+        budgets.append(cfg.verify_retry_max_tokens)
+    verdicts: list[ProbeVerdict | None] = [None] * len(requests)
+    last_reply: dict[int, str] = {}
+    pending = list(range(len(requests)))
+    for attempt, max_tokens in enumerate(budgets):
+        if not pending:
+            break
+        if attempt:
+            if llm_circuit_open():
+                break
+            log.warning(
+                "%d contradiction second reading(s) at max_tokens=%d carried no usable "
+                "verdict; retrying once at %d (audit.verify_retry_max_tokens)",
+                len(pending),
+                budgets[0],
+                max_tokens,
+            )
+        failures: list[RequestFailure | None] = []
+        replies = await _llm_call_many(
+            [requests[i] for i in pending],
+            max_tokens=max_tokens,
+            response_schema=_PROBE_RESPONSE_SCHEMA,
+            purpose="verification",
+            latency_tolerant=latency_tolerant,
+            failures_out=failures,
+        )
+        retry: list[int] = []
+        for i, reply, failure in zip(pending, replies, failures, strict=True):
+            if reply is None:
+                if failure is RequestFailure.EMPTY:
+                    last_reply[i] = ""
+                    retry.append(i)
+                continue  # a failed call, already counted by the seam
+            verdict = _parse_probe_verdict(reply)
+            if verdict.usable:
+                verdicts[i] = verdict
+            else:
+                last_reply[i] = reply
+                retry.append(i)
+        pending = retry
+    for i in pending:
+        # A cut reply is never read as a verdict (see _parse_probe_verdict).
+        record_unusable_reply("contradiction second reading", last_reply.get(i, ""))
+    return verdicts
 
 
 async def read_pair(a: ClaimContext, b: ClaimContext) -> ProbeVerdict | None:

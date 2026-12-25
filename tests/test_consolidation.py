@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import logging
 import os
 import signal
 import socket
@@ -62,6 +63,7 @@ from particles.operations.consolidation import (
 from particles.operations.curation.cards import CardKind, CurationCard, gestures_for
 from particles.operations.curation.snapshot import CurationQueueResult
 from particles.operations.embed_backfill import EmbedBackfillReport
+from particles.operations.pass_one_order import order_pass_one
 from particles.operations.utility_exposure import Exposure, ExposureReader
 from particles.store.event_store import OperatorEventType, list_events, record_event
 from particles.store.particle_store import (
@@ -107,6 +109,7 @@ async def _seed_run_event(
     duplicates_total: int = 0,
     census_status: str | None = None,
     groups_recorded: bool = True,
+    scheduled_slot: datetime | None = None,
 ) -> None:
     """Write a prior CONSOLIDATION_RUN event in the §7 payload shape.
 
@@ -140,6 +143,7 @@ async def _seed_run_event(
             **({"duplicate_groups_total": duplicates_total} if groups_recorded else {}),
             **({"skipped": census_status} if census_status else {}),
         },
+        **({"scheduled_slot": scheduled_slot.isoformat()} if scheduled_slot else {}),
     }
     await record_event(
         session,
@@ -699,6 +703,77 @@ def _holder(
 # ---------------------------------------------------------------------------
 
 
+class TestKilledRun:
+    """A run killed mid-pass is not retried from the top at the same pass."""
+
+    def test_a_dead_holders_pass_is_carried_on_the_new_lock(self, tmp_path: Path) -> None:
+        path = tmp_path / "consolidate.lock"
+        dead = _description(host=socket.gethostname(), beat_minutes_ago=0) | {"pass": "census"}
+        path.write_text(json.dumps(dead))
+        lock = acquire_cycle_lock(path, timeout_minutes=120)
+        assert isinstance(lock, CycleLock)
+        assert lock.died is not None and lock.died["pass"] == "census"
+        assert json.loads(path.read_text())["killed_in"] == ["census"]
+        release_cycle_lock(lock)
+
+    def test_consecutive_kills_accumulate_and_a_clean_release_ends_the_list(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "consolidate.lock"
+        dead = _description(host=socket.gethostname(), beat_minutes_ago=0) | {
+            "pass": "rank_lift",
+            "killed_in": ["census"],
+        }
+        path.write_text(json.dumps(dead))
+        lock = acquire_cycle_lock(path, timeout_minutes=120)
+        assert isinstance(lock, CycleLock)
+        assert json.loads(path.read_text())["killed_in"] == ["census", "rank_lift"]
+        release_cycle_lock(lock)
+        again = acquire_cycle_lock(path, timeout_minutes=120)
+        assert isinstance(again, CycleLock)
+        assert again.died is None
+        assert "killed_in" not in json.loads(path.read_text())
+        release_cycle_lock(again)
+
+    def test_a_death_between_passes_names_no_pass(self, tmp_path: Path) -> None:
+        path = tmp_path / "consolidate.lock"
+        path.write_text(json.dumps(_description(host=socket.gethostname(), beat_minutes_ago=0)))
+        lock = acquire_cycle_lock(path, timeout_minutes=120)
+        assert isinstance(lock, CycleLock)
+        assert lock.died is not None
+        assert "killed_in" not in json.loads(path.read_text())
+        release_cycle_lock(lock)
+
+    @pytest.mark.asyncio
+    async def test_scheduled_run_defers_the_pass_and_writes_its_record(
+        self, db_session: AsyncSession, cycle_env: Path
+    ) -> None:
+        path = consolidation_mod.cycle_lock_path()
+        dead = _description(host=socket.gethostname(), beat_minutes_ago=0) | {"pass": "census"}
+        path.write_text(json.dumps(dead))
+        report = await run_consolidation(db_session, if_due=True)
+        assert report.outcome == "ran"
+        assert report.event_id is not None
+        census = next(p for p in report.passes if p.name == "census")
+        assert census.status == "skipped"
+        assert census.detail is not None and "killed during this pass" in census.detail
+        consolidation_mod.collect_cards.assert_not_awaited()  # type: ignore[attr-defined]
+        # The record is written and the lock released, so the next cycle tries it again.
+        assert consolidation_mod._read_description(path) is None
+        later = await run_consolidation(db_session)
+        assert next(p for p in later.passes if p.name == "census").status == "ran"
+
+    @pytest.mark.asyncio
+    async def test_run_started_by_hand_tries_every_pass(
+        self, db_session: AsyncSession, cycle_env: Path
+    ) -> None:
+        path = consolidation_mod.cycle_lock_path()
+        dead = _description(host=socket.gethostname(), beat_minutes_ago=0) | {"pass": "census"}
+        path.write_text(json.dumps(dead))
+        report = await run_consolidation(db_session)
+        assert next(p for p in report.passes if p.name == "census").status == "ran"
+
+
 class TestIfDue:
     @pytest.mark.asyncio
     async def test_young_successful_run_skips(
@@ -754,6 +829,122 @@ class TestIfDue:
 
 
 # ---------------------------------------------------------------------------
+# --if-due at a set time
+# ---------------------------------------------------------------------------
+
+#: A fixed clock ten minutes after a 11:30 UTC set time.
+SLOT = datetime(2026, 11, 26, 11, 30, tzinfo=UTC)
+SLOT_NOW = SLOT + timedelta(minutes=10)
+
+
+@pytest.fixture
+def at_set_time(cycle_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    get_config().consolidation.run_at = "11:30"
+    monkeypatch.setattr(consolidation_mod, "_utcnow", lambda: SLOT_NOW)
+
+
+class TestIfDueAtSetTime:
+    @pytest.mark.asyncio
+    async def test_run_inside_the_claim_window_skips(
+        self, db_session: AsyncSession, at_set_time: None
+    ) -> None:
+        # Started 00:30: inside the 23:30-to-11:30 window, so it served this slot.
+        started = SLOT - timedelta(hours=11)
+        await _seed_run_event(
+            db_session, started_at=started, completed_at=started + timedelta(minutes=40)
+        )
+        report = await run_consolidation(db_session, if_due=True)
+        assert report.outcome == "skipped"
+        assert report.skip_reason == (
+            "not due: next run at 2026-11-27 11:30 UTC (11:30 UTC, consolidation.run_at)"
+        )
+
+    @pytest.mark.asyncio
+    async def test_run_before_the_window_is_due_and_records_its_slot(
+        self, db_session: AsyncSession, at_set_time: None
+    ) -> None:
+        # Yesterday's run at the set time: 24 h before, outside the window,
+        # even though it completed less than min_interval_hours (20) ago.
+        started = SLOT - timedelta(hours=24)
+        await _seed_run_event(
+            db_session, started_at=started, completed_at=SLOT - timedelta(hours=1)
+        )
+        report = await run_consolidation(db_session, if_due=True)
+        assert report.outcome == "ran"
+        assert report.scheduled_slot is not None
+        assert report.late_by_seconds is not None
+        assert report.next_scheduled_slot == report.scheduled_slot + timedelta(days=1)
+        event = await latest_run_event(db_session)
+        assert event is not None
+        payload = event.payload or {}
+        assert payload["scheduled_slot"] == report.scheduled_slot.isoformat()
+        assert payload["late_by_seconds"] == round(report.late_by_seconds, 3)
+
+    @pytest.mark.asyncio
+    async def test_without_run_at_no_slot_is_recorded(
+        self, db_session: AsyncSession, cycle_env: Path
+    ) -> None:
+        report = await run_consolidation(db_session, if_due=True)
+        assert report.scheduled_slot is None
+        event = await latest_run_event(db_session)
+        assert event is not None
+        assert "scheduled_slot" not in (event.payload or {})
+
+    @pytest.mark.asyncio
+    async def test_a_late_census_keeps_its_weekday(
+        self, db_session: AsyncSession, at_set_time: None
+    ) -> None:
+        # The last census was carried by a catch-up 4 h 45 m after its slot a
+        # week ago. Counted from the slot it is due now; from its start it is not.
+        get_config().consolidation.census.interval_hours = 168
+        week_ago = SLOT - timedelta(days=7)
+        late = week_ago + timedelta(hours=4, minutes=45)
+        await _seed_run_event(
+            db_session,
+            started_at=late,
+            completed_at=late + timedelta(minutes=40),
+            scheduled_slot=week_ago,
+        )
+        report = await run_consolidation(db_session)
+        assert _census_pass(report).status == "ran"
+
+    @pytest.mark.asyncio
+    async def test_an_early_census_reports_its_start_not_a_later_slot(
+        self, db_session: AsyncSession, at_set_time: None
+    ) -> None:
+        # A census carried by a run six hours before its slot counts from the
+        # run's start, so the report never names an instant after the run.
+        get_config().consolidation.census.interval_hours = 168
+        week_ago = SLOT - timedelta(days=7)
+        early = week_ago - timedelta(hours=6)
+        await _seed_run_event(
+            db_session,
+            started_at=early,
+            completed_at=early + timedelta(minutes=40),
+            scheduled_slot=week_ago,
+        )
+        report = await run_consolidation(db_session)
+        assert report.census_last_ran_at == early
+
+    @pytest.mark.asyncio
+    async def test_without_run_at_the_census_counts_from_the_start(
+        self, db_session: AsyncSession, cycle_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(consolidation_mod, "_utcnow", lambda: SLOT_NOW)
+        get_config().consolidation.census.interval_hours = 168
+        week_ago = SLOT - timedelta(days=7)
+        late = week_ago + timedelta(hours=4, minutes=45)
+        await _seed_run_event(
+            db_session,
+            started_at=late,
+            completed_at=late + timedelta(minutes=40),
+            scheduled_slot=week_ago,
+        )
+        report = await run_consolidation(db_session)
+        assert _census_pass(report).status == "skipped"
+
+
+# ---------------------------------------------------------------------------
 # Pass composition + ordering (§3)
 # ---------------------------------------------------------------------------
 
@@ -768,19 +959,24 @@ class TestPassComposition:
             "refresh",
             "extract",
             "embed",
+            "validity",  # pass 1c: zero-LLM, after extraction
             "reconcile",
             "reconcile_updates",
             "paraphrases",  # after the update sweep, before re-anchoring
             "reanchor",  # pass 2c: after both sweeps, before the census
             "release",  # pass 2d: after every autonomous retirement of the night
+            "restated_links",  # pass 2e: after the retirements, before the census
+            "subject_classes",  # the class cache fill, before projection
             "census",
             "disclose",  # pass 3b: zero-LLM, runs whatever the census did
+            "stitch",  # pass 3c: zero-LLM, store-wide, every night
             "curation",
             "utility",
             "abstraction",  # pass 5b — skipped (default off) but slotted
             "projection",
             "rank_lift",  # pass 6a: zero-LLM, read-only, every night
             "measure",  # pass 6b: zero-LLM, read-only, every night
+            "group_titles",  # pass 6c: last, written off the read path
         ]
         assert report.outcome == "ran"
         assert report.completed_at is not None
@@ -810,6 +1006,45 @@ class TestPassComposition:
         # the run record points at the collection this run persisted.
         assert report.curation_snapshot_id == "snap-1"
         assert len(report.curation_queue) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_queue_total_leaves_out_the_cards_listed_on_request(
+        self, db_session: AsyncSession, cycle_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # a retirement the engine made is collected and stored, and
+        # is not one of the cards the run reports as queued.
+        monkeypatch.setattr(
+            consolidation_mod,
+            "collect_cards",
+            AsyncMock(
+                return_value=[
+                    _card(CardKind.STALE, "p4"),
+                    _card(CardKind.DEMOTION, "p5", "p6"),
+                ]
+            ),
+        )
+        report = await run_consolidation(db_session)
+        assert len(consolidation_mod.build_curation_queue.call_args.kwargs["cards"]) == 2  # type: ignore[attr-defined]
+        assert report.curation_queue_total == 1
+
+    @pytest.mark.asyncio
+    async def test_the_queue_total_leaves_out_a_subjectless_card_with_no_suggestion(
+        self, db_session: AsyncSession, cycle_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # such a card is listed only on request, so it is not queued.
+        from particles.operations.curation.cards import SuggestedSubject
+
+        suggested = _card(CardKind.NO_SUBJECT, "p7")
+        suggested.suggested_subjects = {
+            "p7": [SuggestedSubject(name="a.py", token_class="filename", project="k")]
+        }
+        monkeypatch.setattr(
+            consolidation_mod,
+            "collect_cards",
+            AsyncMock(return_value=[_card(CardKind.NO_SUBJECT, "p8"), suggested]),
+        )
+        report = await run_consolidation(db_session)
+        assert report.curation_queue_total == 1
 
     @pytest.mark.asyncio
     async def test_projection_runner_injected(
@@ -1141,6 +1376,67 @@ class TestDeltaScope:
         assert embed.status == "skipped"
         assert embed.detail == "consolidation.embed.max_per_run is 0"
         consolidation_mod.run_embed_backfill.assert_not_called()  # type: ignore[attr-defined]
+
+    @pytest.mark.asyncio
+    async def test_validity_pass_dates_a_claim_from_its_prose(
+        self, db_session: AsyncSession, cycle_env: Path
+    ) -> None:
+        # the prose default runs in the cycle, so a
+        # claim stored since the last `particles validity` is dated overnight.
+        # Structural-only, since the pass makes no model call.
+        from particles.core.schema import ValidKind
+        from particles.store.particle_store import get_particle
+
+        dated = _particle("The probe refuted the claim on 2026-08-16.", NOW - timedelta(days=3))
+        undated = _particle("The user prefers tea.", NOW - timedelta(days=3))
+        await insert_particle(db_session, dated)
+        await insert_particle(db_session, undated)
+        await db_session.commit()
+
+        report = await run_consolidation(db_session, structural_only=True)
+
+        assert _pass(report, "validity").status == "ran"
+        assert _pass(report, "validity").llm_calls == 0
+        stored = await get_particle(db_session, dated.id)
+        assert stored is not None and stored.valid_from is not None
+        assert stored.valid_from.date().isoformat() == "2026-08-16"
+        assert stored.valid_kind is ValidKind.EVENT
+        left = await get_particle(db_session, undated.id)
+        assert left is not None and left.valid_from is None
+        assert report.validity is not None
+        assert (report.validity.scope, report.validity.set) == (2, 1)
+        events = await list_events(db_session, event_type=OperatorEventType.CONSOLIDATION_RUN)
+        assert events[0].payload is not None
+        validity = events[0].payload["census"]["validity"]
+        assert validity["set"] == 1 and validity["by_kind"] == {"EVENT": 1}
+        assert validity["census"]["dated"] == 1
+        assert (
+            "world time       dated 1 of 2 undated or stale claims from their prose, "
+            "50.0% of active claims dated"
+        ) in render_consolidation_report(report)
+
+    @pytest.mark.asyncio
+    async def test_validity_pass_off_by_config(
+        self, db_session: AsyncSession, cycle_env: Path
+    ) -> None:
+        from particles.store.particle_store import get_particle
+
+        get_config().validity_backfill.consolidate = False
+        claim = _particle("The probe refuted the claim on 2026-08-16.", NOW - timedelta(days=3))
+        await insert_particle(db_session, claim)
+        await db_session.commit()
+
+        report = await run_consolidation(db_session)
+
+        validity = _pass(report, "validity")
+        assert validity.status == "skipped"
+        assert validity.detail == "validity_backfill.consolidate is false"
+        assert report.validity is None
+        stored = await get_particle(db_session, claim.id)
+        assert stored is not None and stored.valid_from is None
+        events = await list_events(db_session, event_type=OperatorEventType.CONSOLIDATION_RUN)
+        assert events[0].payload is not None
+        assert "validity" not in events[0].payload["census"]
 
     @pytest.mark.asyncio
     async def test_delta_window_opens_at_prior_started_at(
@@ -1544,11 +1840,26 @@ class TestReconcileProbeCap:
             update_probe_cap=100,
             update_cap_reached=True,
             update_not_reached=902,
+            update_tier_not_reached={"0": 802, "1": 0, "2": 100},
         )
         rendered = render_consolidation_report(report)
+        # the pairs left, by tier.
+        assert "left by tier: tier 0: 802, tier 2: 100" in rendered
         assert "update probe: 100 of 1,002 pairs probed; cap 100 reached" in rendered
         assert "consolidation.max_update_probes" in rendered
         assert "content cosine, highest first" in rendered
+
+    def test_attribution_declines_show_on_the_update_line(self) -> None:
+        """a night that probed nothing says what refused its pairs."""
+        report = ConsolidationReport(
+            completed_at=NOW,
+            update_gathered_pairs=200,
+            update_order_declined=200,
+            update_attribution_declined=200,
+        )
+        rendered = render_consolidation_report(report)
+        assert "retired 0 replaced claim(s)" in rendered
+        assert "200 of 200 gathered pair(s) declined by attribution" in rendered
 
     def test_uncapped_update_probe_is_silent(self) -> None:
         """Fewer probes than pairs is not by itself a cap: demoted members are skipped."""
@@ -1570,6 +1881,39 @@ class TestReconcileProbeCap:
         rendered = render_consolidation_report(report)
         assert "reconcile probe capped: probed 2 of 9 candidate pairs" in rendered
         assert "consolidation.max_reconcile_probes" in rendered
+
+    def test_census_cap_names_the_run_cap_not_todays_config(self) -> None:
+        """The census disclosure names the cap the run recorded (surprise sketch 10).
+
+        The 2026-11 census nights stopped at 200 under a config later raised
+        to 10000; a disclosure that re-read the config named the wrong bound.
+        """
+        get_config().audit.max_contradiction_probes = 10000
+        report = ConsolidationReport(
+            completed_at=NOW,
+            contradiction_candidate_pairs=3_499_948,
+            contradiction_probes_run=200,
+            contradiction_probe_cap=200,
+        )
+        rendered = render_consolidation_report(report)
+        assert (
+            "contradiction probe capped: probed 200 of 3,499,948 candidate pairs "
+            "(cap reached: audit.max_contradiction_probes = 200)"
+        ) in rendered
+        assert "10,000" not in rendered
+        assert consolidation_mod._census_payload(report)["contradiction_probe_cap"] == 200
+
+    def test_census_stopped_short_of_its_cap_does_not_blame_the_cap(self) -> None:
+        report = ConsolidationReport(
+            completed_at=NOW,
+            contradiction_candidate_pairs=900,
+            contradiction_probes_run=40,
+            contradiction_probe_cap=500,
+        )
+        rendered = render_consolidation_report(report)
+        assert "contradiction probe stopped short: probed 40 of 900" in rendered
+        assert "before its cap (audit.max_contradiction_probes = 500)" in rendered
+        assert "cap reached" not in rendered
 
 
 # ---------------------------------------------------------------------------
@@ -1600,6 +1944,61 @@ class TestCurationPassCommits:
         assert report.curation_snapshot_id is not None
         await file_db_session.rollback()  # a later failure cannot undo it
         assert await get_snapshot(file_db_session, report.curation_snapshot_id) is not None
+
+    @pytest.mark.asyncio
+    async def test_the_run_records_the_awake_and_dormant_counts(
+        self, file_db_session: AsyncSession
+    ) -> None:
+        """the reach block rides the run record, per kind."""
+        from particles.store.curation_snapshot_store import CollectionScope
+
+        report = ConsolidationReport()
+        await consolidation_mod._pass_curation(
+            file_db_session, report, [], scope=CollectionScope.STORE, semantic=False
+        )
+        assert report.curation_reach is not None
+        assert report.curation_reach["applied"] is False
+        assert report.curation_reach["reason"] == "disabled"
+        assert {"awake_by_kind", "dormant_by_kind"} <= report.curation_reach.keys()
+
+        stored = ConsolidationReport()
+        await consolidation_mod._pass_curation_stored(file_db_session, stored)
+        assert stored.curation_reach == report.curation_reach
+
+    @pytest.mark.asyncio
+    async def test_the_census_left_out_claims_reach_the_stored_collection(
+        self, file_db_session: AsyncSession
+    ) -> None:
+        """what pass 3 left off the subject cards, pass 4 stores and counts."""
+        from particles.store.curation_snapshot_store import CollectionScope
+
+        report = ConsolidationReport(curation_session_bound_ids=["p-1", "p-2"])
+        await consolidation_mod._pass_curation(
+            file_db_session, report, [], scope=CollectionScope.STORE, semantic=False
+        )
+        assert report.curation_session_bound == 2
+        from particles.operations.curation import build_curation_queue
+
+        queue = await build_curation_queue(file_db_session)
+        assert queue.session_bound_ids == ["p-1", "p-2"]
+        # The served count is read live: these ids name no subjectless claim.
+        assert queue.session_bound == 0
+        stored = ConsolidationReport()
+        await consolidation_mod._pass_curation_stored(file_db_session, stored)
+        assert stored.curation_session_bound == 0
+
+    def test_the_report_heads_the_queue_with_the_reach_blocks_own_open_count(self) -> None:
+        """The awake figure and the open figure beside it come from one set."""
+        report = ConsolidationReport(
+            curation_queue=["a card"],
+            curation_queue_total=60,  # the eligible cards, before the live filter
+            curation_reach={"applied": True, "awake": 2, "dormant": 40},
+        )
+        text = consolidation_mod.render_consolidation_report(report)
+        assert "top 1 of 2 awake of 42 open cards" in text
+
+        report.curation_reach = {"applied": False, "awake": 60, "dormant": 0}
+        assert "top 1 of 60" in consolidation_mod.render_consolidation_report(report)
 
 
 # ---------------------------------------------------------------------------
@@ -1727,7 +2126,11 @@ class TestUtilityBudget:
     async def test_pooled_results_match_the_per_session_path(
         self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from particles.operations.utility_mining import mine_session
+        from particles.operations.utility_mining import (
+            judge_sessions,
+            plan_session_mine,
+            record_session_mine,
+        )
 
         actives = self._sessions(monkeypatch, 4)
         get_config().utility.mining.max_behavioural_calls = 200
@@ -1742,13 +2145,11 @@ class TestUtilityBudget:
             db_session, ConsolidationReport(), watermark=None, behavioural=True
         )
         for i in range(4):
-            await mine_session(
-                db_session,
-                f"solo-{i}",
-                f"[tool: Bash — run-s{i}]\n",
-                actives,
-                latency_tolerant=True,
+            mine = await plan_session_mine(
+                db_session, f"solo-{i}", f"[tool: Bash — run-s{i}]\n", actives
             )
+            (replies,) = await judge_sessions([mine], latency_tolerant=True)
+            await record_session_mine(db_session, mine, replies)
             await db_session.commit()
             pooled = await self._events(db_session, f"s{i}")
             assert pooled  # the matcher credited something
@@ -1847,7 +2248,7 @@ class TestUtilityBudget:
         assert (report.utility_sessions_mined, report.utility_literal) == (3, 0)
         assert report.utility_behavioural_skipped is not None
         assert report.utility_behavioural_skipped.startswith(
-            "spent US$0.00 of US$0.00; pass 12's use judge skipped"
+            "spent US$0.00 of US$0.00; pass 16's use judge skipped"
         )
 
     @pytest.mark.asyncio
@@ -1924,6 +2325,7 @@ class TestRunRecord:
             "semantic_lint",
             "abstraction",
             "use_judge",
+            "group_title",
         }
         assert payload["providers"]["extraction"].startswith("anthropic:")
         # Measured usage rides the run record; the cycle's passes are mocked,
@@ -1941,19 +2343,24 @@ class TestRunRecord:
             "refresh",
             "extract",
             "embed",
+            "validity",
             "reconcile",
             "reconcile_updates",
             "paraphrases",
             "reanchor",
             "release",
+            "restated_links",
+            "subject_classes",
             "census",
             "disclose",
+            "stitch",
             "curation",
             "utility",
             "abstraction",
             "projection",
             "rank_lift",
             "measure",
+            "group_titles",
         ]
         for p in payload["passes"]:
             assert "duration_seconds" in p
@@ -1993,11 +2400,16 @@ class TestRunRecord:
                     "probed": 100,
                     "update_probed": 9,
                     "candidate_pairs": 1002,
+                    "observer_declined": 5,
                     "probe_cap": 100,
                     "cap_reached": True,
                     "not_reached": 902,
+                    "tier_not_reached": {"0": 802, "1": 0, "2": 100},
                     "fixed_slot": 1,
                     "previously_cleared": 7,
+                    "gathered_pairs": 1305,
+                    "order_declined": 291,
+                    "attribution_declined": 250,
                 }
             ),
         )
@@ -2010,7 +2422,11 @@ class TestRunRecord:
         assert census["update_probe_cap"] == 100
         assert census["update_cap_reached"] is True
         assert census["update_not_reached"] == 902
-        assert census["update_ordering"] == "content cosine, highest first"
+        from particles.operations.reconcile import UPDATE_PROBE_ORDER
+
+        assert census["update_ordering"] == UPDATE_PROBE_ORDER
+        # the per-tier split rides the same record.
+        assert census["update_tier_not_reached"] == {"0": 802, "1": 0, "2": 100}
         assert census["update_probe_ledger"] == {
             "table": "probe_verdicts",
             "probe_kind": "update_slot",
@@ -2020,11 +2436,86 @@ class TestRunRecord:
         assert census["update_demoted"] == 4
         assert census["update_fixed_slot"] == 1
         assert census["update_previously_cleared"] == 7
+        # what the gather refused before any probe.
+        assert census["update_gathered_pairs"] == 1305
+        assert census["update_order_declined"] == 291
+        assert census["update_attribution_declined"] == 250
+        # a gathered pair is declined by either check, cleared or kept.
+        assert census["update_observer_declined"] == 5
+        assert census["update_gathered_pairs"] == (
+            census["update_order_declined"]
+            + census["update_observer_declined"]
+            + census["update_previously_cleared"]
+            + census["update_candidate_pairs"]
+        )
         # Both probes count as the pass's LLM spend.
         assert next(p for p in report.passes if p.name == "reconcile_updates").llm_calls == 109
         rendered = render_consolidation_report(report)
         assert "update sweep     retired 4 replaced claim(s)" in rendered
+        assert "5 of 1305 gathered pair(s) declined by observer scope" in rendered
         assert "update probe: 100 of 1,002 pairs probed; cap 100 reached" in rendered
+
+    @pytest.mark.asyncio
+    async def test_a_starved_sweep_is_recorded_logged_and_reported(
+        self,
+        db_session: AsyncSession,
+        cycle_env: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """the third starved day writes the streak and warns."""
+        starved_counts = {
+            "update_gathered_pairs": 200,
+            "update_order_declined": 200,
+            "update_attribution_declined": 200,
+        }
+        first = NOW - timedelta(days=2)
+        for at in (first, NOW - timedelta(days=1)):
+            await record_event(
+                db_session,
+                actor="memory-consolidate",
+                event_type=OperatorEventType.CONSOLIDATION_RUN,
+                payload={
+                    "completed_at": at.isoformat(),
+                    "passes": [{"name": "reconcile_updates", "status": "ran"}],
+                    "census": starved_counts,
+                },
+            )
+        monkeypatch.setattr(
+            consolidation_mod,
+            "reconcile_updates",
+            AsyncMock(
+                return_value={
+                    "demoted": 0,
+                    "probed": 0,
+                    "candidate_pairs": 0,
+                    "gathered_pairs": 200,
+                    "order_declined": 200,
+                    "attribution_declined": 200,
+                }
+            ),
+        )
+        with caplog.at_level(logging.WARNING, logger=consolidation_mod.__name__):
+            report = await run_consolidation(db_session)
+        event = await latest_run_event(db_session)
+        assert event is not None
+        block = (event.payload or {})["update_starved"]
+        assert block["days"] == 3
+        assert datetime.fromisoformat(block["since"]) == first
+        assert report.update_starved is not None and report.update_starved.days == 3
+        assert any("3 days running" in r.getMessage() for r in caplog.records)
+        rendered = render_consolidation_report(report)
+        assert "update starved   attribution refused every pair" in rendered
+        assert "200 of 200 refused by attribution" in rendered
+
+    @pytest.mark.asyncio
+    async def test_a_fed_sweep_records_no_streak(
+        self, db_session: AsyncSession, cycle_env: Path
+    ) -> None:
+        await run_consolidation(db_session)
+        event = await latest_run_event(db_session)
+        assert event is not None
+        assert "update_starved" not in (event.payload or {})
 
     @pytest.mark.asyncio
     async def test_delta_report_against_prior_event(
@@ -2281,6 +2772,35 @@ class TestRenderer:
         rendered = render_consolidation_report(report)
         assert "Curation queue — top 1 of 12:" in rendered
         assert "Run 'particles curate'" in rendered
+        assert "session's moment" not in rendered
+
+    def test_queue_footer_says_how_many_were_not_asked(self) -> None:
+        """the claims no subject card asks about, beside the queue."""
+        report = ConsolidationReport(
+            completed_at=NOW,
+            curation_queue=['[stale] "The sky is green." — expired'],
+            curation_queue_total=12,
+            curation_session_bound=1651,
+            curation_session_bound_ids=["p1"],
+        )
+        rendered = render_consolidation_report(report)
+        assert (
+            "  1,651 claims that report only their session's moment are not asked for a subject."
+        ) in rendered
+        entry = consolidation_mod.ConsolidationPass(name="curation", status="ran")
+        summary = consolidation_mod._pass_summary(
+            report, entry, consolidation_mod._RunProgress(lambda _event: None)
+        )
+        assert "1651 session-moment claims not asked for a subject" in summary
+        payload = consolidation_mod._census_payload(report)
+        assert payload["curation_session_bound"] == 1651
+        assert "curation_session_bound_ids" not in report.model_dump()
+
+    def test_the_count_is_said_on_a_night_with_no_card(self) -> None:
+        """an empty batch still says how many were not asked."""
+        report = ConsolidationReport(completed_at=NOW, curation_session_bound=3)
+        rendered = render_consolidation_report(report)
+        assert "3 claims that report only their session's moment" in rendered
 
 
 class TestAbstractionPass:
@@ -2760,7 +3280,7 @@ class TestPassExtractPooled:
             ("chat-1", "c1"),
             ("rules", "r1"),
         ]
-        assert consolidation_mod._prioritised(pending) == pending
+        assert order_pass_one(pending) == pending
 
     def test_a_metered_principal_takes_at_most_its_share_in_the_pooled_pass(self) -> None:
         """a later snapshot of a chosen entry never uses the share."""
@@ -3541,6 +4061,14 @@ class TestProgressEvents:
             dumped["closure"].pop("window_end")
             # The second run compares with the first run's monitor reading.
             dumped["rank_lift"].pop("baseline")
+            # Each run keys its snapshot by its own start and times itself;
+            # the second run compares with the first's snapshot.
+            for key in ("run_id", "structural_seconds", "pass_seconds", "candidate_seconds"):
+                dumped["stitch"].pop(key)
+                dumped["graph"].pop(key, None)
+            dumped["graph"].pop("left_main_body")
+            if dumped["graph"].get("stitch"):
+                dumped["graph"]["stitch"].pop("candidate_seconds")
         assert a == b
 
     @pytest.mark.asyncio
@@ -3695,7 +4223,7 @@ class TestSpendBudget:
         reconcile = _pass(report, "reconcile")
         assert reconcile.status == "skipped"
         assert reconcile.detail is not None
-        assert reconcile.detail.startswith("spent US$0.00 of US$0.00; pass 4 skipped")
+        assert reconcile.detail.startswith("spent US$0.00 of US$0.00; pass 5 skipped")
         assert reconcile.detail.endswith("(consolidation.budget_usd)")
         assert consolidation_mod.reconcile_supersession.await_count == 0  # type: ignore[attr-defined]
 
@@ -3705,7 +4233,7 @@ class TestSpendBudget:
         assert kwargs["semantic"] is False
         assert kwargs["contradiction_probe"] is None
         assert report.census_probe_skipped is not None
-        assert "pass 9's contradiction probe skipped" in report.census_probe_skipped
+        assert "pass 12's contradiction probe skipped" in report.census_probe_skipped
 
         # The zero-LLM passes are never budgeted.
         for name in ("disclose", "curation", "projection"):
@@ -3759,7 +4287,7 @@ class TestSpendBudget:
         reconcile = _pass(report, "reconcile")
         assert reconcile.status == "skipped"
         assert reconcile.detail == (
-            "spent US$0.00 of US$0.05; pass 4 skipped (estimated US$0.08 for 50 LLM calls "
+            "spent US$0.00 of US$0.05; pass 5 skipped (estimated US$0.08 for 50 LLM calls "
             "at list price) (consolidation.budget_usd)"
         )
 
@@ -3997,7 +4525,9 @@ class TestRungLines:
                 probed_distinct=200, probed_identical=0, repeated_pairs=12
             ),
             shadow_standings=[
-                ShadowStanding(rung="polarity@1", verdict="yes", recorded=9, labelled=8, correct=8)
+                ShadowStanding(
+                    rung="polarity@1", verdict="yes", recorded=9, probe_labelled=8, probe_agreed=8
+                )
             ],
         )
         lines = "\n".join(render_rung_lines(report))
@@ -4006,5 +4536,231 @@ class TestRungLines:
             "census cap bought 200 distinct pairs; 0 probed pair(s) were one sentence twice (0.0%)"
             in lines
         )
-        assert "shadow polarity@1 'yes': precision 1.00 over 8 labelled of 9 input(s)" in lines
-        assert "22 labelled input(s) short" in lines
+        # the bar's outcome on owner labels, agreement apart, no precision.
+        assert (
+            "shadow polarity@1 'yes' (write@1): keep watching, 0 of 0 owner labels; "
+            "87 more correct admit. Probe agreement 1.00 over 8." in lines
+        )
+        assert "precision" not in lines
+
+
+class TestGroupTitlesPass:
+    """Pass 6c: the cycle writes group titles last, and accounts for them."""
+
+    @pytest.mark.asyncio
+    async def test_the_run_record_carries_the_pass_account(
+        self, db_session: AsyncSession, cycle_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from particles.operations.graph_titles import GroupTitlesRun
+
+        done = GroupTitlesRun(subjects=1, requests=1, written=2, kept=3, reworded=1)
+        monkeypatch.setattr(consolidation_mod, "run_cycle_pass", AsyncMock(return_value=done))
+        report = await run_consolidation(db_session)
+        entry = next(p for p in report.passes if p.name == "group_titles")
+        assert (entry.status, entry.llm_calls) == ("ran", 1)
+        event = await latest_run_event(db_session)
+        assert event is not None and event.payload is not None
+        block = event.payload["group_titles"]
+        assert (block["written"], block["kept"], block["reworded"]) == (2, 3, 1)
+        from particles.operations.consolidation import render_consolidation_report
+
+        assert "group titles: 2 written, 3 kept" in render_consolidation_report(report)
+
+    @pytest.mark.asyncio
+    async def test_the_account_counts_the_requests_of_both_levels(
+        self, db_session: AsyncSession, cycle_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from particles.operations.consolidation import render_consolidation_report
+        from particles.operations.graph_titles import GroupTitlesRun, InnerTitlesRun
+
+        done = GroupTitlesRun(
+            subjects=1, requests=1, written=2, inner=InnerTitlesRun(parts=1, requests=2, written=5)
+        )
+        monkeypatch.setattr(consolidation_mod, "run_cycle_pass", AsyncMock(return_value=done))
+        report = await run_consolidation(db_session)
+        entry = next(p for p in report.passes if p.name == "group_titles")
+        assert (entry.status, entry.llm_calls) == ("ran", 3)
+        event = await latest_run_event(db_session)
+        assert event is not None and event.payload is not None
+        assert event.payload["group_titles"]["inner"]["written"] == 5
+        assert "inside 1 crowded group(s): 5 written" in render_consolidation_report(report)
+
+    @pytest.mark.asyncio
+    async def test_a_budget_that_stops_inside_a_subject_does_not_skip_the_pass(
+        self, db_session: AsyncSession, cycle_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from particles.operations.graph_titles import GroupTitlesRun, InnerTitlesRun
+
+        # The subject's own groups all held a title, so nothing was sent before
+        # the budget refused the first request for the groups inside one.
+        stopped = GroupTitlesRun(
+            subjects=1,
+            kept=2,
+            budget_reason="spent US$1 of US$1",
+            inner=InnerTitlesRun(parts=1, not_reached=1),
+        )
+        monkeypatch.setattr(consolidation_mod, "run_cycle_pass", AsyncMock(return_value=stopped))
+        report = await run_consolidation(db_session)
+        entry = next(p for p in report.passes if p.name == "group_titles")
+        assert (entry.status, entry.llm_calls) == ("ran", 0)
+        assert report.group_titles is stopped
+
+    @pytest.mark.asyncio
+    async def test_the_switch_skips_the_pass_and_records_no_block(
+        self, db_session: AsyncSession, cycle_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        called = AsyncMock()
+        monkeypatch.setattr(consolidation_mod, "run_cycle_pass", called)
+        get_config().graph.group_titles = False
+        report = await run_consolidation(db_session)
+        entry = next(p for p in report.passes if p.name == "group_titles")
+        assert (entry.status, entry.detail) == ("skipped", "graph.group_titles is false")
+        event = await latest_run_event(db_session)
+        assert event is not None and "group_titles" not in (event.payload or {})
+        called.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_structural_only_run_writes_no_title(
+        self, db_session: AsyncSession, cycle_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        called = AsyncMock()
+        monkeypatch.setattr(consolidation_mod, "run_cycle_pass", called)
+        report = await run_consolidation(db_session, structural_only=True)
+        entry = next(p for p in report.passes if p.name == "group_titles")
+        assert entry.status == "skipped" and "titles are LLM-priced" in (entry.detail or "")
+        called.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_budget_that_refuses_the_first_request_skips_the_pass(
+        self, db_session: AsyncSession, cycle_env: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from particles.operations.graph_titles import GroupTitlesRun
+
+        refused = GroupTitlesRun(budget_reason="spent US$1 of US$1", not_reached=2)
+        monkeypatch.setattr(consolidation_mod, "run_cycle_pass", AsyncMock(return_value=refused))
+        report = await run_consolidation(db_session)
+        entry = next(p for p in report.passes if p.name == "group_titles")
+        assert (entry.status, entry.detail) == ("skipped", "spent US$1 of US$1")
+        assert report.group_titles is None
+        # Titles are not delta-scoped: skipping them must not hold the
+        # watermark back, which a budget-limited run does.
+        assert report.budget is None or not report.budget.limited
+
+    def test_the_title_purpose_never_decides_the_other_passes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from particles.config import ProviderSelection
+        from particles.operations.consolidation import _semantic_availability
+
+        # Every purpose the cycle's own passes use runs on a keyless local
+        # model; group_title falls back to the Anthropic default. With no
+        # Anthropic key the cycle still has its semantic passes.
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        llm = get_config().llm
+        local = ProviderSelection(provider="local", model="qwen3:14b")
+        for purpose in ("extraction", "semantic_lint", "abstraction", "use_judge"):
+            monkeypatch.setattr(llm, purpose, local)
+        assert llm.for_purpose("group_title").provider == "anthropic"
+        assert _semantic_availability(False) == (True, None)
+
+
+class TestBacklogFloorUnbudgeted:
+    """(acceptance 5): one unbudgeted round holds slots for the backlog."""
+
+    @staticmethod
+    def _pending(transcripts: int, backlog: int, *, stale: int = 0) -> list[Any]:
+        from particles.corpus.store import PendingSnapshot
+
+        chats = [
+            PendingSnapshot(
+                f"c{i}",
+                f"c{i}",
+                NOW - timedelta(minutes=i),
+                0,
+                source_type="CONVERSATION",
+                mutability="APPEND_ONLY",
+            )
+            for i in range(transcripts)
+        ]
+        unread = [
+            PendingSnapshot(
+                f"u{i}",
+                f"u{i}",
+                NOW - timedelta(days=30),
+                0,
+                source_type="WEB_PAGE",
+                mutability="MUTABLE",
+            )
+            for i in range(backlog)
+        ]
+        edits = [
+            PendingSnapshot(
+                f"e{i}",
+                f"e{i}",
+                NOW,
+                0,
+                source_type="LOCAL_MARKDOWN",
+                mutability="MUTABLE",
+                read_before=True,
+            )
+            for i in range(stale)
+        ]
+        return unread + chats + edits
+
+    @staticmethod
+    def _split(chosen: list[tuple[str, str]]) -> tuple[int, int, int]:
+        return tuple(sum(1 for _, sid in chosen if sid.startswith(p)) for p in "cue")  # type: ignore[return-value]
+
+    @pytest.mark.parametrize(
+        ("backlog", "share", "expected"),
+        [(5, 0.1, (18, 2, 0)), (0, 0.1, (20, 0, 0)), (1, 0.1, (19, 1, 0)), (5, 0.0, (20, 0, 0))],
+    )
+    def test_the_transcripts_stop_short_of_the_cap(
+        self, backlog: int, share: float, expected: tuple[int, int, int]
+    ) -> None:
+        cfg = get_config().consolidation
+        cfg.max_pending_entries = 20
+        cfg.backlog_share = share
+        for batching in (True, False):
+            chosen = consolidation_mod._extract_selection(
+                self._pending(30, backlog), batching=batching
+            )
+            assert self._split(chosen) == expected
+
+    def test_the_stale_class_is_never_held_back(self) -> None:
+        get_config().consolidation.max_pending_entries = 20
+        chosen = consolidation_mod._extract_selection(self._pending(30, 5, stale=19), batching=True)
+        assert [sid for _, sid in chosen][:19] == [f"e{i}" for i in range(19)]
+        assert self._split(chosen) == (0, 1, 19)
+
+    def test_the_run_record_carries_the_classes(self) -> None:
+        from particles.operations.pass_one_order import (
+            BacklogFloor,
+            OrderPolicy,
+            summarise_classes,
+        )
+
+        pending = self._pending(2, 1)
+        summary = summarise_classes(
+            pending, set(), pending, OrderPolicy.from_config(), BacklogFloor(share=0.1)
+        )
+        report = ConsolidationReport()
+        report.extract_classes = summary
+        line = consolidation_mod._pending_line(report)
+        assert "by class: priority 0, stale 0, transcripts 0, backlog 0" in line
+        payload = consolidation_mod.build_run_payload(
+            store="default",
+            actor="t",
+            scope="delta",
+            watermark=None,
+            started_at=NOW,
+            completed_at=NOW,
+            semantic_degraded=False,
+            semantic_degraded_reason=None,
+            providers={},
+            passes=[],
+            census={},
+            extract_classes=summary,
+        )
+        assert payload["extract_classes"]["backlog"]["pending_snapshots"] == 1
+        assert payload["extract_classes"]["backlog_floor"]["share"] == 0.1

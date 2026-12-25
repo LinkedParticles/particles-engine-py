@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { type CurationCard, cardView } from "../src/index.ts";
+import { type CurationCard, cardNotOpenText, cardView, conflictCardKey } from "../src/index.ts";
 import { engineFor, loadCards, run } from "./harness.mts";
 
 const CARDS = loadCards();
@@ -31,4 +31,11 @@ test("the resolve form names the claims as what it is about, not in its message"
   assert.equal(form.about, "A: “The default port is 8000.”\nB: “The default port is 8080.”");
   assert.equal(form.message, "To decide later, cancel and snooze the card.");
   assert.doesNotMatch(form.message ?? "", /8000|8080/);
+});
+
+test("a conflict's card key is composed from its record id, as the engine keys it", () => {
+  assert.equal(conflictCardKey(NOTED.inconsistency_id as string), NOTED.key);
+  assert.match(cardNotOpenText(NOTED.key as string), /^That conflict has no open card\./);
+  // The key comes from a link: the notice never repeats it.
+  assert.equal(cardNotOpenText("stale:p-1"), "That card is not open. It has been resolved.");
 });

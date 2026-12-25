@@ -54,7 +54,8 @@ from particles.core.schema import (
     SourceType,
 )
 from particles.corpus.deposit import load_blob
-from particles.corpus.store import get_entry, get_snapshot, resolve_snapshot_for_blob
+from particles.corpus.store import get_entry, get_ref_snapshot, resolve_snapshot_for_blob
+from particles.extraction.convert import off_loop
 from particles.extraction.general import (
     _normalise_for_hashing,
     _split_into_paragraph_chunks,
@@ -286,7 +287,7 @@ async def hydrate_source_passage(session: AsyncSession, particle_id: str) -> Sou
     entry = await get_entry(session, ref.corpus_entry_id)
     notes: list[str] = []
     if ref.snapshot_id:
-        snapshot = await get_snapshot(session, ref.snapshot_id)
+        snapshot = await get_ref_snapshot(session, ref)
     else:
         snapshot = await resolve_snapshot_for_blob(session, ref.corpus_entry_id)
         notes.append("Provenance pins no snapshot; the entry's latest snapshot was read.")
@@ -313,7 +314,7 @@ async def hydrate_source_passage(session: AsyncSession, particle_id: str) -> Sou
     if sniff_image_media_type(content) is not None:
         return passage.model_copy(update={"note": "The source is an image; it has no text."})
 
-    text = extractor_view_text(content, passage.source_type)
+    text = await off_loop(extractor_view_text, content, passage.source_type)
     if not text.strip():
         return passage.model_copy(update={"note": "The source rendered to no text."})
 

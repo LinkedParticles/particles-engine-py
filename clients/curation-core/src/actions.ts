@@ -8,11 +8,22 @@
  * cancel. The forms, their wording and the requests are the same for every
  * client.
  */
-import type { ConflictBrief, CurationCard, ParticleBrief, ResolutionAction, Subject } from "./schema.ts";
+import type {
+  AbstractionGestureRequest,
+  ConflictBrief,
+  CurationCard,
+  ParticleBrief,
+  ResolutionAction,
+  Subject,
+  SubjectSuggestionItem,
+  SuggestedSubject,
+  UnexaminedRetireLine,
+} from "./schema.ts";
 import { ApiError } from "./errors.ts";
 import type { CurationClient } from "./client.ts";
 import { primaryGesture, retiredRuling } from "./gestures.ts";
 import { isQuarantined, reasonNote, statusText } from "./status.ts";
+import { type AssignedMark, NEARBY_LIMIT, foldsOthers, groupClaimCount, otherIds } from "./view.ts";
 
 /** One option of a `choice` field: the submitted value, a label, what it does. */
 export interface ChoiceOption {
@@ -43,6 +54,27 @@ export interface FormField {
    * while the typed text is shorter than `SUBJECT_SEARCH_MIN`.
    */
   particleId?: string;
+  /**
+   * The form cannot be confirmed while this field is empty (no text, or no
+   * option checked): the client keeps the form open, with what was entered,
+   * and says `requiredText` at the field.
+   */
+  required?: boolean;
+}
+
+/** What a client says at a required field left empty. */
+export const REQUIRED_FIELD = "Needed before you continue.";
+/** The same, at a required list with nothing checked. */
+export const REQUIRED_CHOICE = "Check at least one.";
+
+/** What a client says at `field` when it is required and empty. */
+export function requiredText(field: Pick<FormField, "type">): string {
+  return field.type === "choice" || field.type === "choices" ? REQUIRED_CHOICE : REQUIRED_FIELD;
+}
+
+/** The required fields of a form that `values` leaves empty, by name. */
+export function missingRequired(form: Form, values: Record<string, string>): string[] {
+  return (form.fields ?? []).filter((f) => f.required && !(values[f.name] ?? "").trim()).map((f) => f.name);
 }
 
 /** What the operator is asked; a form with no fields is a yes/no confirmation. */
@@ -66,6 +98,17 @@ export interface ActionContext {
   ask: (form: Form) => Promise<Answer>;
   /** Recorded on a conflict resolution; resolving needs one. */
   reviewerId: string;
+  /**
+   * The mark this client keeps on the belief the action is for, when it
+   * assigned that belief a subject in this card visit. Change subject and
+   * Undo act on it.
+   */
+  mark?: AssignedMark;
+  /**
+   * The subject a row's button named. With it, assign-subject
+   * asks nothing and sends the write its form would send for that subject.
+   */
+  pick?: { subjectId: string; name: string };
 }
 
 /** How an action ended, when it did not fail. */
@@ -76,7 +119,63 @@ export interface ActionResult {
   notice?: string;
   /** The subject's name, when the action assigned one. */
   assigned?: string;
+  /**
+   * The belief's mark after the action: a new one after an assign or a
+   * change, the one it replaced after an Undo, and null when an Undo left the
+   * belief with no subject. Undefined: the action set no mark.
+   */
+  mark?: AssignedMark | null;
+  /**
+   * What the engine would link the belief to now, when it refused an accept
+   * because that is not what the card showed. Empty: the belief
+   * has no suggestion any more. The client redraws the belief with it.
+   */
+  suggested?: SuggestedSubject[];
+  /**
+   * The beliefs a `dismiss` named on a source card that keeps its suggested
+   * beliefs. The card stays: the client takes these off it
+   * (`withoutOthers`) and draws it again.
+   */
+  dismissed?: string[];
+  /**
+   * The card as the engine serves it now, when the action ruled on some of
+   * an `unexamined_reliance` card's members and the rest stay on it (
+   * §4). The card has not left the backlog: the client draws this in its place.
+   */
+  card?: CurationCard;
 }
+
+/** What a client shows when a subject write met links another write had moved. */
+export const RELOAD_CARD = "Reload the card to see the belief's subjects.";
+export const SUBJECTS_MOVED_NOTICE = `This belief's subjects changed since this card was loaded. ${RELOAD_CARD}`;
+
+/** What a client shows when the engine refused an accept because the suggestion had moved. */
+export const SUGGESTION_MOVED_NOTICE = "The suggested subject changed since this card was loaded. Nothing was linked; the card now shows the current suggestion.";
+export const SUGGESTION_GONE_NOTICE = "This belief no longer has a suggested subject. Nothing was linked.";
+
+/**
+ * What a client says after an accept on a card that then leaves the stack,
+ * where no row is left to carry Undo.
+ */
+export function acceptedNotice(particleId: string, mark: AssignedMark): string {
+  const undo = mark.eventId ? ` Undo: particles particle undo-subject ${particleId.slice(0, 8)} ${mark.eventId}` : "";
+  return `Linked to ${mark.subject}.${undo}`;
+}
+
+/** What the restore gesture asks before it writes. */
+export const RESTORE_TITLE = "Restore the retired claim";
+export const RESTORE_MESSAGE =
+  "The retired claim becomes active again as a new belief, and the replacement is retracted (ACTIVE → RETRACTED). " +
+  "The retirement stays on record.";
+
+/** What the reject gesture on a proposed generalization asks before it writes. */
+export const REJECT_TITLE = "Reject the generalization";
+export const REJECT_MESSAGE =
+  "The generalization is discarded and is not proposed again. The specifics under it stay as they are.";
+
+/** What a client says when the engine is older than the accept and reject route. */
+export const ABSTRACTION_ROUTE_MISSING_NOTICE =
+  "This engine cannot accept or reject a generalization yet. Update the engine, or snooze the card.";
 
 const KEPT: ActionResult = { resolved: false };
 const DONE: ActionResult = { resolved: true };
@@ -86,12 +185,41 @@ async function confirm(ctx: ActionContext, title: string, message: string, confi
 }
 
 /**
+ * Send one ruling on a proposed generalization. An engine from before the
+ * route answers 404: nothing was written, and the card stays with a notice.
+ */
+async function ruleOnAbstraction(client: CurationClient, req: AbstractionGestureRequest): Promise<ActionResult> {
+  try {
+    await client.ruleOnAbstraction(req);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return { resolved: false, notice: ABSTRACTION_ROUTE_MISSING_NOTICE };
+    throw e;
+  }
+  return DONE;
+}
+
+/**
  * Run one gesture on one card. Throws `ApiError` for an engine failure; a
  * client reports it with `failureOf`.
  */
 export async function perform(gesture: string, card: CurationCard, ctx: ActionContext): Promise<ActionResult> {
   const client = ctx.client;
   const ids = card.particle_ids ?? [];
+  if (card.kind === "unexamined_reliance") {
+    if (gesture === "affirm" || gesture === "retire") return ruleOnUnexamined(gesture, card, ctx);
+    if ((gesture === "supersede" || gesture === "retract") && ids.length > 1) {
+      // each member is ruled on alone.
+      const one = await pickUnexaminedMember(gesture, card, ctx);
+      if (!one) return KEPT;
+      const result = await perform(gesture, { ...card, particle_ids: [one] }, ctx);
+      return result.resolved ? { ...result, ...(await afterMembers(card, [one], ctx)) } : result;
+    }
+  }
+  if (card.kind === "stranded_region") {
+    if (gesture === "merge-subjects" || gesture === "link-subject" || gesture === "separate") {
+      return ruleOnRegion(gesture, card, ctx);
+    }
+  }
   switch (gesture) {
     case "resolve":
     case "comment":
@@ -155,6 +283,15 @@ export async function perform(gesture: string, card: CurationCard, ctx: ActionCo
     }
     case "assign-subject": {
       if (ids.length === 0) return KEPT;
+      if (ctx.pick) {
+        // A row's subject button: the same write, with nothing to ask.
+        const written = await client.assignSubject(ids[0], { subject_id: ctx.pick.subjectId });
+        return {
+          resolved: true,
+          assigned: ctx.pick.name,
+          mark: markOf(ctx.pick.name, written?.subject_id ?? ctx.pick.subjectId, written?.event_id),
+        };
+      }
       const claim = (card.particles ?? []).find((p) => p.particle_id === ids[0])?.content;
       const out = await ctx.ask({
         title: "Assign subject",
@@ -169,27 +306,85 @@ export async function perform(gesture: string, card: CurationCard, ctx: ActionCo
       // A 36-character UUID is an explicit subject id; anything else is a name
       // the engine resolves.
       const value = out.subject.trim();
-      const isId = /^[0-9a-fA-F-]{36}$/.test(value);
-      await client.assignSubject(ids[0], isId ? { subject_id: value } : { subject_name: value });
-      return { resolved: true, assigned: (out[SUBJECT_LABEL("subject")] ?? "").trim() || value };
+      const isId = isSubjectId(value);
+      const written = await client.assignSubject(ids[0], isId ? { subject_id: value } : { subject_name: value });
+      const name = (out[SUBJECT_LABEL("subject")] ?? "").trim() || value;
+      return { resolved: true, assigned: name, mark: markOf(name, written?.subject_id, written?.event_id) };
+    }
+    case "accept-subject": {
+      if (ids.length === 0) return KEPT;
+      const shown = (card.particles ?? []).find((p) => p.particle_id === ids[0])?.suggested_subjects ?? [];
+      if (shown.length === 0) return KEPT;
+      let written;
+      try {
+        written = await client.acceptSubject(ids[0], shown);
+      } catch (e) {
+        const current = suggestionOf(e);
+        if (current === null) throw e;
+        return {
+          resolved: false,
+          notice: current.length ? SUGGESTION_MOVED_NOTICE : SUGGESTION_GONE_NOTICE,
+          suggested: current,
+        };
+      }
+      // The names as the card showed them; one subject keeps Change subject,
+      // several keep Undo alone (there is no one link to change).
+      const linked = written.subject_ids ?? [];
+      const name = shown.map((s) => s.name).join(", ");
+      return {
+        resolved: true,
+        assigned: name,
+        mark: markOf(name, linked.length === 1 ? linked[0] : undefined, written.event_id),
+      };
+    }
+    case "change-subject": {
+      const mark = ctx.mark;
+      if (ids.length === 0 || !mark?.subjectId) return KEPT;
+      const claim = (card.particles ?? []).find((p) => p.particle_id === ids[0])?.content;
+      const out = await ctx.ask({
+        title: "Change subject",
+        message: `Replace ${mark.subject} on this claim. Its confidence and provenance stay as they are; only this subject link changes.`,
+        ...(claim ? { about: claim } : {}),
+        fields: [
+          { name: "subject", label: "Pick a suggestion, search subjects, or type a new name", type: "subject", particleId: ids[0] },
+        ],
+        confirmLabel: "Change",
+      });
+      if (!out || !out.subject) return KEPT;
+      const value = out.subject.trim();
+      const isId = isSubjectId(value);
+      // Picking the subject already linked changes nothing: send nothing.
+      if (isId && value === mark.subjectId) return KEPT;
+      const target = isId ? { to_subject_id: value } : { to_subject_name: value };
+      const written = await subjectWrite(() =>
+        client.changeSubject(ids[0], { from_subject_id: mark.subjectId!, ...target }),
+      );
+      if (typeof written === "string") return { resolved: false, notice: written };
+      const name = written.added_subject_name ?? ((out[SUBJECT_LABEL("subject")] ?? "").trim() || value);
+      const next = markOf(name, written.added_subject_id ?? undefined, written.event_id);
+      return { resolved: true, mark: { ...next, changed: true, previous: mark } };
+    }
+    case "undo-subject": {
+      const mark = ctx.mark;
+      if (ids.length === 0 || !mark?.eventId) return KEPT;
+      const written = await subjectWrite(() => client.undoSubjectChange(ids[0], mark.eventId!));
+      if (typeof written === "string") return { resolved: false, notice: written };
+      return { resolved: true, mark: mark.previous ?? null };
     }
     case "retract":
       return retract(card, ctx);
-    case "reindex": {
-      await client.reindex();
+    case "restore": {
+      // A demotion card holds (retired, replacement). The button rules the
+      // replacement wrong: the retired claim returns and the replacement is
+      // retracted.
+      if (card.kind !== "demotion" || ids.length !== 2) return KEPT;
+      const ok = await confirm(ctx, RESTORE_TITLE, RESTORE_MESSAGE, "Restore");
+      if (!ok) return KEPT;
+      await client.restoreRetirement(ids[0], "wrong");
       return DONE;
     }
-    case "relink": {
-      // One batch over every recoverable orphan: preview, then confirm.
-      const plan = await client.relinkGated(true);
-      const ok = await confirm(
-        ctx,
-        "Link subjects",
-        `Link ${plan.recoverable} belief(s) to the project-scoped subjects they name? Nothing else about them changes.`,
-        "Link",
-      );
-      if (!ok) return KEPT;
-      await client.relinkGated(false);
+    case "reindex": {
+      await client.reindex();
       return DONE;
     }
     case "affirm": {
@@ -200,6 +395,23 @@ export async function perform(gesture: string, card: CurationCard, ctx: ActionCo
       await client.snoozeCard(card.key, ids);
       return DONE;
     }
+    case "accept":
+      if (card.kind !== "proposed_abstraction") return KEPT;
+      // Asserts the derived belief at once: the card already shows the claim
+      // and every specific under it.
+      return ruleOnAbstraction(client, { card_key: card.key, gesture: "accept" });
+    case "reject": {
+      if (card.kind !== "proposed_abstraction") return KEPT;
+      const out = await ctx.ask({
+        title: REJECT_TITLE,
+        message: REJECT_MESSAGE,
+        fields: [{ name: "reason", label: "Reason (optional)", type: "text" }],
+        confirmLabel: "Reject",
+      });
+      if (!out) return KEPT;
+      const reason = (out.reason || "").trim();
+      return ruleOnAbstraction(client, { card_key: card.key, gesture: "reject", ...(reason ? { reason } : {}) });
+    }
     case "next-card":
       // Every belief on the card was assigned here: nothing left to send.
       return DONE;
@@ -209,7 +421,16 @@ export async function perform(gesture: string, card: CurationCard, ctx: ActionCo
         return DONE;
       }
       if (card.kind === "duplicate_group") return ruleOnGroup("dismiss", card, ctx);
-      // A belief card's dismiss is a snooze with no window: permanent.
+      // A stitch card's lasting ruling is its separate.
+      if (card.kind === "stranded_region") return ruleOnRegion("separate", card, ctx);
+      // A belief card's dismiss is a snooze with no window: permanent. On a
+      // source card with suggested beliefs it names only the others.
+      if (foldsOthers(card)) {
+        const others = otherIds(card);
+        if (others.length === 0) return KEPT;
+        await client.snoozeCard(card.key, others);
+        return { resolved: false, dismissed: others };
+      }
       await client.snoozeCard(card.key, ids);
       return DONE;
     }
@@ -232,14 +453,59 @@ const GROUP_FORMS: Record<"merge" | "split", { title: string; message: string; l
   },
   split: {
     title: "Split off",
-    message: "Check the members that are not the same claim as the rest. The two sides are never grouped together again.",
-    label: "Not the same claim as the rest",
+    message:
+      "Check the beliefs to separate from the others, and leave at least one unchecked. " +
+      "The checked and unchecked beliefs are never grouped together again.",
+    label: "Separate these",
     confirm: "Split off",
   },
 };
 
 /** A group of this many members or fewer is checked whole by default (the engine's `all` limit). */
 export const GROUP_ALL_LIMIT = 10;
+
+/** Why a merge with one option checked is not sent. */
+export const GROUP_MERGE_NEEDS_TWO = "Check two or more to merge. Beliefs already linked count as one.";
+
+/** Why a split with every option checked is not sent. */
+export const GROUP_SPLIT_NEEDS_REST =
+  "Leave at least one unchecked: a split separates the checked beliefs from the rest. " +
+  "If none of them are the same claim, use Not duplicates.";
+
+/** How an option names a set of beliefs a merge already linked. */
+export function linkedSetText(size: number): string {
+  return `${size} beliefs already linked`;
+}
+
+/**
+ * The group form's options: one per linked set and one per other belief, in
+ * the card's order. A linked set is merged or split whole, so it
+ * is one choice, worded by its first member; listing each member let an
+ * operator check only beliefs already linked, which merges nothing.
+ */
+export function groupOptions(card: CurationCard): ChoiceOption[] {
+  const briefs = new Map((card.particles ?? []).map((b) => [b.particle_id, b]));
+  const setOf = new Map<string, string[]>();
+  for (const set of card.linked_sets ?? []) for (const pid of set) setOf.set(pid, set);
+  const seen = new Set<string>();
+  const options: ChoiceOption[] = [];
+  for (const pid of card.particle_ids ?? []) {
+    if (seen.has(pid)) continue;
+    const set = setOf.get(pid) ?? [pid];
+    for (const member of set) seen.add(member);
+    const shown = set.find((m) => briefs.has(m));
+    if (shown === undefined) continue;
+    const tags = [shown.slice(0, 8)];
+    if (card.survivor_id && set.includes(card.survivor_id)) tags.push("survivor");
+    if (set.length > 1) tags.push(linkedSetText(set.length));
+    options.push({
+      value: shown,
+      label: truncate(briefs.get(shown)?.content ?? "", 140),
+      detail: tags.join(" · "),
+    });
+  }
+  return options;
+}
 
 async function ruleOnGroup(
   gesture: "merge" | "split" | "dismiss",
@@ -253,7 +519,7 @@ async function ruleOnGroup(
       ctx,
       "Not duplicates",
       `None of these ${n} beliefs are the same claim? They are never grouped with each other again.`,
-      "Dismiss",
+      "Not duplicates",
     );
     if (!ok) return KEPT;
     await ctx.client.duplicateGroup({ card_key: key, gesture, members: [] });
@@ -264,22 +530,9 @@ async function ruleOnGroup(
   if ((card.particles ?? []).length < (card.particle_ids ?? []).length) {
     full = await ctx.client.curationCard(key);
   }
-  const briefs = full.particles ?? [];
-  const linked = new Map<string, string[]>();
-  for (const set of full.linked_sets ?? []) for (const pid of set) linked.set(pid, set);
-  const options: ChoiceOption[] = briefs.map((b) => {
-    const tags: string[] = [];
-    if (b.particle_id === full.survivor_id) tags.push("survivor");
-    const set = linked.get(b.particle_id);
-    if (set) tags.push(`linked with ${set.filter((p) => p !== b.particle_id).map((p) => p.slice(0, 8)).join(", ")}`);
-    return {
-      value: b.particle_id,
-      label: truncate(b.content ?? "", 140),
-      detail: [b.particle_id.slice(0, 8), ...tags].join(" · "),
-    };
-  });
+  const options = groupOptions(full);
   const form = GROUP_FORMS[gesture];
-  const all = gesture === "merge" && options.length <= GROUP_ALL_LIMIT;
+  const all = gesture === "merge" && (full.particle_ids ?? []).length <= GROUP_ALL_LIMIT;
   const out = await ctx.ask({
     title: form.title,
     message: form.message,
@@ -299,14 +552,233 @@ async function ruleOnGroup(
     .map((s) => s.trim())
     .filter(Boolean);
   if (!out || members.length === 0) return KEPT;
+  // One option is one linked set or one belief, so a merge needs two.
+  if (gesture === "merge" && members.length < 2) return { resolved: false, notice: GROUP_MERGE_NEEDS_TWO };
+  // A split names one side; the engine refuses one that names every member.
+  // Count the card's nodes (each linked set once), not the options drawn: an
+  // option is skipped for a member with no brief.
+  if (gesture === "split" && members.length >= groupClaimCount(full)) {
+    return { resolved: false, notice: GROUP_SPLIT_NEEDS_REST };
+  }
   await ctx.client.duplicateGroup({ card_key: key, gesture, members });
   // A merge of some members, or a split, leaves a smaller group in the queue.
   return { resolved: true };
 }
 
+// --- Ruling on a stranded region --------------------------------
+
+/** What each stitch gesture asks, and which candidates it lists. */
+const REGION_FORMS: Record<"merge-subjects" | "link-subject", { title: string; message: string; label: string; confirm: string; kind: "identity" | "mention" }> = {
+  "merge-subjects": {
+    title: "Merge subjects",
+    message:
+      "Pick the pair that is one entity. The stranded subject is merged into the other: its beliefs and names move to it. The merge can be undone.",
+    label: "Same entity",
+    confirm: "Merge",
+    kind: "identity",
+  },
+  "link-subject": {
+    title: "Link subject",
+    message:
+      "Pick the belief that is about the subject it names. The subject is added to the belief's subjects; the others stay. The link can be undone.",
+    label: "Link",
+    confirm: "Link",
+    kind: "mention",
+  },
+};
+
+/** What a client says when the card offers no candidate of the kind asked for. */
+export const REGION_NO_CANDIDATE = "This card offers nothing of that kind to act on.";
+
+/** The candidates of one kind on a stitch card, as options of a choice field. */
+export function regionOptions(card: CurationCard, kind: "identity" | "mention"): ChoiceOption[] {
+  const out: ChoiceOption[] = [];
+  for (const c of card.region?.candidates ?? []) {
+    if (c.kind !== kind) continue;
+    const label =
+      kind === "identity"
+        ? `${c.source_name ?? c.source ?? ""} → ${c.target_name}`
+        : `${truncate(regionBeliefText(card, c.belief ?? ""), 120)} → ${c.target_name}`;
+    out.push({ value: c.id, label, ...(c.matched ? { detail: `names it as “${c.matched}”` } : {}) });
+  }
+  return out;
+}
+
+function regionBeliefText(card: CurationCard, id: string): string {
+  const brief = (card.particles ?? []).find((b) => b.particle_id === id);
+  return brief?.content ?? id.slice(0, 8);
+}
+
+async function ruleOnRegion(
+  gesture: "merge-subjects" | "link-subject" | "separate",
+  card: CurationCard,
+  ctx: ActionContext,
+): Promise<ActionResult> {
+  const key = card.key ?? "";
+  if (gesture === "separate") {
+    const n = (card.region?.subjects ?? []).length;
+    const ok = await confirm(
+      ctx,
+      "Separate",
+      `These ${n} subjects are about something the rest of the store does not hold? The card returns only when a new subject joins them.`,
+      "Separate",
+    );
+    if (!ok) return KEPT;
+    await ctx.client.strandedRegion({ card_key: key, gesture });
+    return DONE;
+  }
+  const form = REGION_FORMS[gesture];
+  const options = regionOptions(card, form.kind);
+  if (options.length === 0) return { resolved: false, notice: REGION_NO_CANDIDATE };
+  const out = await ctx.ask({
+    title: form.title,
+    message: form.message,
+    fields: [{ name: "candidate", label: form.label, type: "choice", options, value: options[0].value, required: true }],
+    confirmLabel: form.confirm,
+  });
+  const candidate = (out?.candidate ?? "").trim();
+  if (!out || !candidate) return KEPT;
+  await ctx.client.strandedRegion({ card_key: key, gesture, candidate });
+  // The other candidates may still be open: the card leaves the backlog once none is.
+  return DONE;
+}
+
+// --- Ruling on beliefs nobody has examined ---------------------
+
+/** The most members one retire covers (the engine's `curation.unexamined.retire_page` default). */
+export const UNEXAMINED_RETIRE_PAGE = 25;
+
+/** The members a form lists: only those briefed, since a ruling covers only what was shown. */
+export function unexaminedOptions(card: CurationCard): ChoiceOption[] {
+  return (card.particles ?? []).map((b) => {
+    const tags = [b.particle_id.slice(0, 8)];
+    if (typeof b.exposure_sessions === "number") tags.push(`shown to ${b.exposure_sessions} sessions`);
+    return { value: b.particle_id, label: truncate(b.content ?? "", 140), detail: tags.join(" · ") };
+  });
+}
+
+/** The preview a retire asks to confirm: each member with what the retirement rests on. */
+export function retirePreviewText(lines: UnexaminedRetireLine[]): string {
+  const rows = lines.map((l) => `• ${truncate(l.content, 120)}\n  ${l.grounds}`);
+  return `Retract ${lines.length} belief(s)? Each becomes RETRACTED and stays in the store; a restore returns one.\n\n${rows.join("\n")}`;
+}
+
+const UNEXAMINED_FORMS: Record<"affirm" | "retire", { title: string; message: string; label: string; confirm: string }> = {
+  affirm: {
+    title: "Read and right",
+    message: "Check the beliefs you have read and found right. Only those are recorded; the rest stay on the card.",
+    label: "Read, and right",
+    confirm: "Affirm",
+  },
+  retire: {
+    title: "Retract unexamined beliefs",
+    message:
+      "Check the beliefs you have read and found not worth keeping. Their only grounds are that sessions were shown them and none acted on them, which a true background fact also meets.",
+    label: "Not worth keeping",
+    confirm: "Preview",
+  },
+};
+
+async function ruleOnUnexamined(
+  gesture: "affirm" | "retire",
+  card: CurationCard,
+  ctx: ActionContext,
+): Promise<ActionResult> {
+  const key = card.key ?? "";
+  const form = UNEXAMINED_FORMS[gesture];
+  const options = unexaminedOptions(card).slice(0, gesture === "retire" ? UNEXAMINED_RETIRE_PAGE : undefined);
+  if (options.length === 0) return KEPT;
+  const out = await ctx.ask({
+    title: form.title,
+    message: form.message,
+    fields: [
+      { name: "members", label: form.label, type: "choices", options, required: true },
+      ...(gesture === "retire" ? [{ name: "reason", label: "Reason", type: "text" as const, value: RETIRE_DEFAULT_REASON, required: true }] : []),
+    ],
+    confirmLabel: form.confirm,
+  });
+  const members = (out?.members ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!out || members.length === 0) return KEPT;
+  if (gesture === "affirm") {
+    await ctx.client.unexamined({ card_key: key, gesture, members });
+    return afterMembers(card, members, ctx);
+  }
+  const reason = (out.reason ?? "").trim();
+  if (!reason) return { resolved: false, notice: RETIRE_NEEDS_REASON };
+  const preview = await ctx.client.unexamined({ card_key: key, gesture: "preview", members });
+  const ok = await confirm(ctx, "Retract these beliefs", retirePreviewText(preview.preview ?? []), "Retract");
+  if (!ok) return KEPT;
+  await ctx.client.unexamined({ card_key: key, gesture, members, reason });
+  return afterMembers(card, members, ctx);
+}
+
+/**
+ * How a ruling on some of an unexamined card's members ends.
+ * The ruled members leave the card and the rest stay, so the card stays
+ * open: it is read again and drawn in place, briefed with as many members as
+ * before. Only a ruling on its last member resolves it. A failed read keeps
+ * the card without the ruled members, since the write itself succeeded.
+ */
+async function afterMembers(card: CurationCard, ruled: readonly string[], ctx: ActionContext): Promise<ActionResult> {
+  const gone = new Set(ruled);
+  if ((card.particle_ids ?? []).every((id) => gone.has(id))) return DONE;
+  const shown = Math.max((card.particles ?? []).length, 1);
+  let fresh: CurationCard;
+  try {
+    fresh = await ctx.client.curationCard(card.key ?? "");
+  } catch (e) {
+    // 404: no live card has the key, so its last members went elsewhere.
+    // Any other failure keeps the card without the ruled members: the write landed.
+    if (e instanceof ApiError && e.status === 404) return DONE;
+    fresh = {
+      ...card,
+      particle_ids: (card.particle_ids ?? []).filter((id) => !gone.has(id)),
+      particles: (card.particles ?? []).filter((p) => !gone.has(p.particle_id)),
+    };
+  }
+  if ((fresh.particle_ids ?? []).length === 0) return DONE;
+  return { resolved: false, card: { ...fresh, particles: (fresh.particles ?? []).slice(0, shown) } };
+}
+
+/** The reason the retire form starts with, as the retract forms start with theirs; the owner may replace it. */
+export const RETIRE_DEFAULT_REASON = "not worth keeping";
+
+/** Why a retire with no reason is not sent. */
+export const RETIRE_NEEDS_REASON = "Give a reason to retract them. It is recorded with the retraction.";
+
+async function pickUnexaminedMember(gesture: string, card: CurationCard, ctx: ActionContext): Promise<string | null> {
+  const options = unexaminedOptions(card);
+  if (options.length === 0) return null;
+  const out = await ctx.ask({
+    title: gesture === "supersede" ? "Edit one belief" : "Retract one belief",
+    message: "Pick the belief to rule on. The others stay on the card.",
+    fields: [{ name: "member", label: "Belief", type: "choice", options }],
+    confirmLabel: "Next",
+  });
+  return out?.member || null;
+}
+
 async function retract(card: CurationCard, ctx: ActionContext): Promise<ActionResult> {
   const ids = card.particle_ids ?? [];
-  if (ids.length === 1) {
+  if (card.kind === "retracted_restatement" && ids.length === 2) {
+    // The card holds (belief, retracted claim): the belief is retracted, with
+    // the claim it restates as the reason the operator may edit first.
+    const out = await ctx.ask({
+      title: "Retract belief",
+      message: "Retract this belief as a copy of the claim you retracted (ACTIVE → RETRACTED).",
+      fields: [{ name: "reason", label: "Reason", type: "text", value: `restates ${ids[1]}` }],
+      confirmLabel: "Retract",
+    });
+    if (!out) return KEPT;
+    await ctx.client.operatorRetract(ids[0], out.reason || `restates ${ids[1]}`);
+    return DONE;
+  }
+  // A contradiction card holds (this claim, contradicting claim): the
+  // gesture rules on this claim alone, like a single-belief card.
+  if (ids.length === 1 || (card.kind === "contradiction" && ids.length > 0)) {
     const out = await ctx.ask({
       title: "Retract belief",
       message: "Retract this single belief (ACTIVE → RETRACTED).",
@@ -550,6 +1022,20 @@ export function subjectListing(
   return matches === undefined ? null : { options: matches };
 }
 
+/**
+ * The store's nearest subjects for one belief, for the buttons under its
+ * claim. Never throws: a read the engine refuses or cannot
+ * answer gives none, and the row stays as it is.
+ */
+export async function fetchNearby(client: CurationClient, particleId: string): Promise<SubjectSuggestionItem[]> {
+  try {
+    const found = await client.subjectSuggestions(particleId, NEARBY_LIMIT);
+    return Array.isArray(found) ? found : [];
+  } catch {
+    return [];
+  }
+}
+
 // --- Source cards, swipes and failures ----------------------------------------
 
 /** The card one belief of a source card stands for: its own `no_subject` key. */
@@ -564,32 +1050,122 @@ export function memberCard(card: CurationCard, brief: ParticleBrief): CurationCa
   };
 }
 
+/** A mark from an engine's answer; an engine without the change-subject routes sends no ids. */
+function markOf(subject: string, subjectId?: string | null, eventId?: string | null): AssignedMark {
+  const mark: AssignedMark = { subject };
+  if (subjectId) mark.subjectId = subjectId;
+  if (eventId) mark.eventId = eventId;
+  return mark;
+}
+
+/**
+ * Run a subject write; a notice instead of the answer when the engine refuses
+ * it on the belief's own state: 409, its links moved since the
+ * card was loaded, or 400, the write cannot apply (an Undo already undone
+ * elsewhere, say). Either way the card is out of date. Other failures throw.
+ */
+async function subjectWrite<T>(call: () => Promise<T>): Promise<T | string> {
+  try {
+    return await call();
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409) return SUBJECTS_MOVED_NOTICE;
+    if (e instanceof ApiError && e.status === 400) return `${e.message} ${RELOAD_CARD}`;
+    throw e;
+  }
+}
+
+/**
+ * The current suggestion a 409 from the accept route carries, or null for any
+ * other failure.
+ */
+function suggestionOf(e: unknown): SuggestedSubject[] | null {
+  if (!(e instanceof ApiError) || e.status !== 409) return null;
+  const body = e.body as { suggested_subjects?: unknown } | null | undefined;
+  const current = body && typeof body === "object" ? body.suggested_subjects : undefined;
+  return Array.isArray(current) ? (current as SuggestedSubject[]) : [];
+}
+
+/**
+ * A card with one belief's suggestion replaced by `suggested`, after the
+ * engine refused an accept. A lone card whose belief has none
+ * left stops offering the accept.
+ */
+export function withSuggestion(card: CurationCard, particleId: string, suggested: SuggestedSubject[]): CurationCard {
+  const gestures = card.suggested_gestures ?? [];
+  return {
+    ...card,
+    particles: (card.particles ?? []).map((p) =>
+      p.particle_id === particleId ? { ...p, suggested_subjects: suggested } : p,
+    ),
+    suggested_gestures:
+      suggested.length === 0 && card.kind === "no_subject" ? gestures.filter((g) => g !== "accept-subject") : gestures,
+  };
+}
+
+/** True when an action's result changes what its card draws, so the client redraws it. */
+export function changesCard(result: ActionResult): boolean {
+  return result.resolved || result.suggested !== undefined || result.dismissed !== undefined || result.card !== undefined;
+}
+
+/** A source card once its beliefs with no suggestion were dismissed: the suggested ones are left. */
+export function withoutOthers(card: CurationCard, dismissed: readonly string[]): CurationCard {
+  const gone = new Set(dismissed);
+  return {
+    ...card,
+    particle_ids: (card.particle_ids ?? []).filter((id) => !gone.has(id)),
+    particles: (card.particles ?? []).filter((p) => !gone.has(p.particle_id)),
+    suggested_gestures: (card.suggested_gestures ?? []).filter((g) => g !== "dismiss"),
+    // The engine words it the same way on the next read.
+    diagnostic: card.diagnostic.replace(/; [\d,]+ others? with no subject, from /, ", from "),
+  };
+}
+
+/** A subject id as a pick submits it: the UUID shape, never typed text that happens to be 36 characters. */
+export function isSubjectId(value: string): boolean {
+  return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(value);
+}
+
 /** A source card and the beliefs on it assigned a subject here. */
 export interface MemberState {
   card: CurationCard;
-  assigned: Record<string, string>;
+  assigned: Record<string, AssignedMark>;
   /** No belief is left on the card: the client moves to the next one. */
   empty: boolean;
 }
 
 /**
  * A source card after an action on one of its beliefs ended. An assigned
- * belief stays on the card, marked; any other resolution removes it.
+ * belief stays on the card, marked, and so does one whose subject was changed
+ * or undone here; any other resolution removes it. A refused accept redraws
+ * the belief with the engine's current suggestion, and removes a belief that
+ * has none left.
  */
 export function afterMemberAction(
   card: CurationCard,
   particleId: string,
   result: ActionResult,
-  assigned: Readonly<Record<string, string>>,
+  assigned: Readonly<Record<string, AssignedMark>>,
 ): MemberState {
-  if (!result.resolved) return { card, assigned: { ...assigned }, empty: false };
-  if (result.assigned !== undefined) {
-    return { card, assigned: { ...assigned, [particleId]: result.assigned }, empty: false };
+  if (!result.resolved && result.suggested !== undefined && result.suggested.length > 0) {
+    return { card: withSuggestion(card, particleId, result.suggested), assigned: { ...assigned }, empty: false };
+  }
+  if (!result.resolved && result.suggested === undefined) return { card, assigned: { ...assigned }, empty: false };
+  if (result.resolved && (result.mark !== undefined || result.assigned !== undefined)) {
+    const kept = { ...assigned };
+    const mark = result.mark !== undefined ? result.mark : { subject: result.assigned ?? "" };
+    // An Undo that left the belief subjectless drops the mark; the belief stays.
+    if (mark === null) delete kept[particleId];
+    else kept[particleId] = mark;
+    return { card, assigned: kept, empty: false };
   }
   const rest = withoutMember(card, particleId);
   const kept = { ...assigned };
   delete kept[particleId];
-  return { card: rest, assigned: kept, empty: (rest.particle_ids ?? []).length === 0 };
+  // A card drawn by its suggested beliefs holds briefs for those alone. Once
+  // the last of them is gone it has no row left to draw, and the engine now
+  // lists it only on request: the client moves on.
+  const undrawn = (rest.particles ?? []).length === 0 && (card.particles ?? []).length > 0;
+  return { card: rest, assigned: kept, empty: (rest.particle_ids ?? []).length === 0 || undrawn };
 }
 
 /** The source card once one of its beliefs is resolved; empty means done. */
@@ -608,7 +1184,8 @@ export function withoutMember(card: CurationCard, particleId: string): CurationC
 export function swipeGesture(card: CurationCard, direction: "right" | "left", readOnly: boolean): string | null {
   const offered = card.suggested_gestures ?? [];
   const kind = card.kind ?? "";
-  if (direction === "right") return readOnly ? null : primaryGesture(kind, offered);
+  // A card drawn by its suggestions is answered row by row: no swipe rules on it.
+  if (direction === "right") return readOnly || foldsOthers(card) ? null : primaryGesture(kind, offered);
   if (readOnly) return "advance";
   if (kind === "uncited_url" && card.corpus_url) return "dismiss";
   if (offered.includes("snooze")) return "snooze";

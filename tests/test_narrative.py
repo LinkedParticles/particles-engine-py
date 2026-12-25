@@ -25,12 +25,11 @@ from particles.core.schema import (
 )
 from particles.core.scoring.confidence import CalibrationSource
 from particles.operations.narrative import (
-    get_narrative_constituents,
     get_narrative_sequence,
     get_narratives_containing,
 )
 from particles.store.particle_store import insert_particle
-from particles.store.relation_store import _SYMMETRIC_KINDS, create_relation
+from particles.store.relation_store import _SYMMETRIC_KINDS, create_relation, get_incoming
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -109,15 +108,15 @@ async def test_part_of_preserves_direction(db_session: AsyncSession) -> None:
 
 
 # ---------------------------------------------------------------------------
-# get_narrative_constituents
+# PART_OF constituents
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_constituents_returns_all_members(db_session: AsyncSession) -> None:
     narrative, claims = await _build_lunch_narrative(db_session)
-    got = await get_narrative_constituents(db_session, narrative.id)
-    assert {p.id for p in got} == {c.id for c in claims}
+    got = await get_incoming(db_session, narrative.id, RelationType.PART_OF)
+    assert set(got) == {c.id for c in claims}
 
 
 @pytest.mark.asyncio
@@ -125,7 +124,7 @@ async def test_constituents_empty_for_bare_narrative(db_session: AsyncSession) -
     narrative = _narrative("Empty narrative")
     await insert_particle(db_session, narrative)
     await db_session.flush()
-    assert await get_narrative_constituents(db_session, narrative.id) == []
+    assert await get_incoming(db_session, narrative.id, RelationType.PART_OF) == []
 
 
 # ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ fixed foreign id deposited under :func:`deposit_origin`.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -291,3 +292,28 @@ async def test_a_local_rules_sync_skips_a_path_another_host_tracks(
     report = await sync_rule_sources(db_session, [str(root)])
     assert [(p.name, host) for p, host in report.other_host] == [("AGENTS.md", LAPTOP)]
     assert [p.parent.name for p, _ in report.deposited] == ["docs"]
+
+
+async def test_a_repair_stays_under_the_directory_named(db_session: Any) -> None:
+    """An underscore in the path matches an underscore, not any character."""
+    from particles.corpus.origin import apply_reorigin, count_reorigin
+    from particles.corpus.store import CorpusEntryRow
+
+    for n, folder in enumerate(("my_repo", "myXrepo")):
+        db_session.add(
+            CorpusEntryRow(
+                entry_id=f"entry-{n}",
+                uri_r=f"file:///srv/{folder}/a.md",
+                source_type="LOCAL_FILE",
+                mutability="MUTABLE",
+                fetch_policy="NEVER",
+                created_at=datetime.now(UTC),
+                deposited_by="t",
+                tags_json="[]",
+                origin_host="old",
+            )
+        )
+    await db_session.flush()
+    prefix = "file:///srv/my_repo/"
+    assert await count_reorigin(db_session, from_host="old", uri_prefix=prefix) == 1
+    assert await apply_reorigin(db_session, from_host="old", to_host="new", uri_prefix=prefix) == 1

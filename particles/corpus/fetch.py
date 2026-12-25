@@ -59,7 +59,7 @@ from particles.core.schema import (
     Snapshot,
     WarcRecordType,
 )
-from particles.corpus.deposit import save_blob, sha256
+from particles.corpus.deposit import not_after, save_blob, sha256
 from particles.corpus.deposit_role import AGENT_ROLE
 from particles.corpus.follow_edges import CorpusFollowEdgeRow
 from particles.corpus.harvest_marks import REFRESH_MASKED_TAGS, RESERVED_DEPOSITORS
@@ -90,14 +90,29 @@ from particles.http import get_capped, particles_client, withhold_service_creden
 log = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class FetchedSource:
+    """What an importer read from its site: the bytes, and who and when it says.
+
+    A deposit and a refresh both record all three, so an author's own edit is
+    still that author's to an ``AUTHOR`` trust statement (security review
+    2026-12-23-1, RD3). The two attributes have no default: an importer whose
+    site names no author or date says so.
+    """
+
+    content: bytes
+    author_id: str | None
+    content_published_at: datetime | None
+
+
 class SourceImporter(Protocol):
     """The part of an importer the refetch ladder reads.
 
     Every ``ImporterPlugin`` satisfies it. The ladder takes importers as an
     argument rather than importing the registry, so ``corpus`` gains no edge
     into ``ingest``; the refresh operation passes ``get_importers()``.
-    An importer that can re-fetch also defines ``refetch(uri_r) -> bytes``,
-    found with ``getattr`` the way ``primary_url`` is.
+    An importer that can re-fetch also defines ``refetch(uri_r) ->
+    FetchedSource``, found with ``getattr`` the way ``primary_url`` is.
     """
 
     def accepts_url(self, url: str) -> bool:
@@ -840,7 +855,7 @@ async def _do_remote_refresh(
     owner = next((imp for imp in importers if imp.accepts_url(uri_r)), None)
     if owner is None:
         return await _do_fetch(session, entry_row, prior)
-    refetch: Callable[[str], Awaitable[bytes]] | None = getattr(owner, "refetch", None)
+    refetch: Callable[[str], Awaitable[FetchedSource]] | None = getattr(owner, "refetch", None)
     if refetch is None:
         raise RefetchUnsupported(
             f"{uri_r} belongs to the {type(owner).__name__}, which cannot refresh an "
@@ -855,11 +870,11 @@ async def _do_remote_refresh(
     # deposited, without the operator's service credentials (RA1).
     withheld = await _chosen_by_other_than_operator(session, entry_row)
     if withheld is None:
-        content = await refetch(uri_r)
+        fetched = await refetch(uri_r)
     else:
         with withhold_service_credentials(withheld):
-            content = await refetch(uri_r)
-    return await _record_body(session, entry_row.entry_id, content, prior, datetime.now(UTC))
+            fetched = await refetch(uri_r)
+    return await _record_body(session, entry_row.entry_id, fetched, prior, datetime.now(UTC))
 
 
 async def _chosen_by_other_than_operator(
@@ -1158,7 +1173,8 @@ async def _do_fetch(
     return await _record_body(
         session,
         entry_row.entry_id,
-        resp.content,
+        # A page read by plain GET names no author or date, as at its deposit.
+        FetchedSource(resp.content, author_id=None, content_published_at=None),
         prior,
         now,
         etag=resp.headers.get("etag"),
@@ -1169,7 +1185,7 @@ async def _do_fetch(
 async def _record_body(
     session: AsyncSession,
     entry_id: str,
-    content: bytes,
+    fetched: FetchedSource,
     prior: Snapshot | None,
     now: datetime,
     *,
@@ -1177,6 +1193,7 @@ async def _record_body(
     last_modified: datetime | None = None,
 ) -> Snapshot:
     """Tier 2 for a fetched body: REVISIT on a hash match, else a RESPONSE snapshot."""
+    content = fetched.content
     content_hash = sha256(content)
 
     if prior and content_hash == prior.content_hash:
@@ -1198,6 +1215,8 @@ async def _record_body(
         warc_record_type=WarcRecordType.RESPONSE,
         archive_path=archive_path,
         extraction_status=ExtractionStatus.PENDING,
+        author_id=fetched.author_id,
+        content_published_at=not_after(fetched.content_published_at, now),
     )
     snap_row = SnapshotRow.from_model(snap, entry_id=entry_id)
     session.add(snap_row)

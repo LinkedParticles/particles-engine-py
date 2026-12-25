@@ -15,6 +15,7 @@ need.
 | [When sources disagree](conflicts.md) | Which claim wins a conflict, what is kept, how you are asked, and how to audit or undo it |
 | [Querying](querying.md) | Semantic search, tag filters, structural filters, MCP, what the ranking does |
 | [As-of time travel](as-of.md) | What the store believed at a past instant, and what replaced it |
+| [History with git](git-remote.md) | Clone the store's belief history and read it with `git log` |
 | [Exporting](exporting.md) | Obsidian vault, Anki deck, wiki articles, Logseq graph |
 | [Graph view](graph-view.md) | The scoped epistemic subgraph as a self-contained HTML file |
 | [Connecting your coding agent](coding-agents.md) | Point Claude Code, Codex, Cursor, Windsurf, Zed or OpenCode at a store, and what each one actually gets |

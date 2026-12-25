@@ -20,15 +20,17 @@ if TYPE_CHECKING:
 
 from particles.core.schema import AssertionModality
 from particles.core.status import Status
+from particles.extraction.components import assemble_prompt
 from particles.extraction.general import (
     CandidateParticle,
     GeneralExtractor,
-    _build_extract_prompt,
     _normalise_for_hashing,
     _parse_extraction_response,
     _split_into_paragraph_chunks,
     candidate_to_particle,
+    extract_prompt_components,
 )
+from particles.llm import CompletionRefused, EmptyCompletionError
 from tests._client_fixtures import stream_via_create
 
 
@@ -311,8 +313,12 @@ class TestParseExtractionResponse:
             get_config().extraction_modality.enabled = True
 
     def test_prompt_weaves_modality_only_when_enabled(self) -> None:
-        with_modality = _build_extract_prompt(scope_enabled=False, modality_enabled=True)
-        without = _build_extract_prompt(scope_enabled=False, modality_enabled=False)
+        with_modality = assemble_prompt(
+            extract_prompt_components(scope_enabled=False, modality_enabled=True)
+        )
+        without = assemble_prompt(
+            extract_prompt_components(scope_enabled=False, modality_enabled=False)
+        )
         assert "assertion_modality" in with_modality
         assert "assertion_modality" not in without
 
@@ -511,13 +517,15 @@ class TestReferenceResolutionRule:
     def test_rule_rides_every_prompt_shape(self, flag_on: bool) -> None:
         from particles.extraction.general import REFERENCE_RULE
 
-        prompt = _build_extract_prompt(
-            scope_enabled=flag_on,
-            modality_enabled=flag_on,
-            polarity_enabled=flag_on,
-            stance_enabled=flag_on,
-            validity_enabled=flag_on,
-            structure_enabled=flag_on,
+        prompt = assemble_prompt(
+            extract_prompt_components(
+                scope_enabled=flag_on,
+                modality_enabled=flag_on,
+                polarity_enabled=flag_on,
+                stance_enabled=flag_on,
+                validity_enabled=flag_on,
+                structure_enabled=flag_on,
+            )
         )
         assert REFERENCE_RULE in prompt
         # Exactly one date anchor, the prompt's last line (0.21.0).
@@ -3169,6 +3177,171 @@ class TestReplyBudgetRetry:
         for budget in (cfg.max_tokens, cfg.retry_max_tokens):
             if budget <= _NONSTREAMING_MAX_TOKENS:
                 client._calculate_nonstreaming_timeout(budget, None)  # raises if too large
+
+
+_ARTICLE = "The ferry carries more passengers every year. " * 40
+
+
+class TestEmptyReplyRecheck:
+    """``[]`` for a substantial text is asked again before it is believed."""
+
+    @staticmethod
+    async def _call(replies: list[Any], text: str = _ARTICLE) -> tuple[Any, AsyncMock, Any]:
+        from particles.extraction.general import _call_llm, tally_replies
+
+        complete = AsyncMock(
+            side_effect=[r if isinstance(r, Exception) else (r, "fake:model") for r in replies]
+        )
+        with (
+            patch("particles.llm.complete_with_provider_model", complete),
+            tally_replies() as tally,
+        ):
+            result = await _call_llm(text)
+        return result, complete, tally
+
+    @pytest.mark.asyncio
+    async def test_the_second_ask_drops_the_schema_and_its_claims_are_kept(self) -> None:
+        (candidates, notes, transient), complete, tally = await self._call(["[]", _ONE_CLAIM])
+
+        assert [c.content for c in candidates] == ["The deploy key rotates monthly."]
+        assert candidates[0].provider_model == "fake:model"
+        assert transient is False
+        first, second = complete.await_args_list
+        assert first.kwargs["response_schema"] is not None
+        assert second.kwargs["response_schema"] is None
+        assert second.args == first.args  # the same prompt
+        assert any(n.startswith("EMPTY_REPLY_RECOVERED") for n in notes)
+        assert (tally.answered, tally.retried) == (1, 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("second", "outcome"),
+        [
+            ("[]", "so did the second ask"),
+            ("There are no claims here.", "the second ask was unparsed"),
+            (EmptyCompletionError("no text"), "the second ask carried no text"),
+            (
+                CompletionRefused("declined", provider_model="fake:model"),
+                "the second ask was declined",
+            ),
+        ],
+    )
+    async def test_no_claims_twice_is_accepted_and_disclosed(
+        self, second: Any, outcome: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A text can hold no claims, so this is not a transient failure, which
+        would re-send the snapshot on every run. It is disclosed instead."""
+        with caplog.at_level("WARNING"):
+            (candidates, notes, transient), complete, tally = await self._call(["[]", second])
+
+        assert (candidates, transient) == ([], False)
+        assert complete.await_count == 2
+        assert any(n.startswith("EMPTY_REPLY:") and outcome in n for n in notes)
+        assert (tally.answered, tally.retried) == (1, 1)
+        assert any("listed no claims" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_an_unanswered_second_ask_is_a_transient_failure(self) -> None:
+        """Nobody confirmed the empty list, so the snapshot must stay retryable."""
+        (candidates, notes, transient), _, tally = await self._call(
+            ["[]", RuntimeError("connection reset")]
+        )
+        assert (candidates, transient) == ([], True)
+        assert any("API error" in n for n in notes)
+        assert tally.answered == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first", [EmptyCompletionError("no text"), "Not JSON."])
+    async def test_an_empty_list_on_the_budget_retry_is_asked_again_too(self, first: Any) -> None:
+        (candidates, _, transient), complete, _ = await self._call([first, "[]", _ONE_CLAIM])
+        assert (len(candidates), transient) == (1, False)
+        schemas = [c.kwargs["response_schema"] is None for c in complete.await_args_list]
+        assert schemas == [False, False, True]
+
+    @pytest.mark.asyncio
+    async def test_the_pooled_path_checks_its_budget_retry_too(self) -> None:
+        """A cut reply that kept claims wins over an empty retry and is not asked again."""
+        from particles.extraction.general import _build_llm_request, _pooled_extract
+        from particles.llm import CompletionPool
+
+        pooled = AsyncMock(
+            side_effect=[
+                (["Not JSON.", _CUT_REPLY], "fake:first"),
+                (["[]", "[]"], "fake:retry"),
+                ([_ONE_CLAIM], "fake:again"),
+            ]
+        )
+        with patch("particles.extraction.general._pooled_group_complete", pooled):
+            settled = await _pooled_extract(
+                CompletionPool("extraction"), [_build_llm_request(_ARTICLE) for _ in range(2)]
+            )
+        assert [(len(c), t) for c, _, t in settled] == [(1, False), (2, False)]
+
+    @pytest.mark.asyncio
+    async def test_an_account_level_failure_on_the_second_ask_still_stops_the_run(self) -> None:
+        from particles.llm import AccountLevelLLMError
+
+        with (
+            patch("particles.llm.is_account_level_failure", return_value=True),
+            pytest.raises(AccountLevelLLMError),
+        ):
+            await self._call(["[]", RuntimeError("no credit")])
+
+    @pytest.mark.asyncio
+    async def test_the_floor_is_on_the_text_sent_and_zero_disables_the_check(self) -> None:
+        from particles.config import get_config
+
+        cfg = get_config().extraction
+        floor = cfg.empty_reply_recheck_min_chars
+        for text, calls in (("x" * (floor - 1), 1), ("x" * floor, 2)):
+            _, complete, _ = await self._call(["[]", "[]"], text)
+            assert complete.await_count == calls
+        cfg.empty_reply_recheck_min_chars = 0
+        result, complete, _ = await self._call(["[]"])
+        assert complete.await_count == 1
+        assert result == ([], [], False)
+
+    @pytest.mark.asyncio
+    async def test_the_pooled_path_asks_again_in_a_group_of_its_own(self) -> None:
+        """Beside a cut reply, whose retry keeps the schema: two follow-up groups,
+        each reply settled at its own position."""
+        from particles.extraction.general import (
+            _build_llm_request,
+            _pooled_extract,
+            tally_replies,
+        )
+        from particles.llm import CompletionPool
+
+        pooled = AsyncMock(
+            side_effect=[
+                (["[]", _CUT_REPLY, "[]", "[]", _ONE_CLAIM], "fake:first"),
+                ([_THREE_CLAIMS], "fake:retry"),
+                ([_ONE_CLAIM, None], "fake:again"),
+            ]
+        )
+        texts = [_ARTICLE, _ARTICLE, "Too short to doubt.", _ARTICLE, _ARTICLE]
+        planned = [_build_llm_request(t) for t in texts]
+        with (
+            patch("particles.extraction.general._pooled_group_complete", pooled),
+            tally_replies() as tally,
+        ):
+            settled = await _pooled_extract(CompletionPool("extraction"), planned)
+
+        assert [(len(c), t) for c, _, t in settled] == [
+            (1, False),
+            (3, False),
+            (0, False),
+            (0, True),
+            (1, False),
+        ]
+        assert settled[0][0][0].provider_model == "fake:again"
+        assert settled[2][1] == []
+        assert any("the second ask was not answered" in n for n in settled[3][1])
+        retry, recheck = (call.args[1] for call in pooled.await_args_list[1:])
+        assert [p.response_schema is None for p in retry] == [False]
+        assert [p.response_schema is None for p in recheck] == [True, True]
+        assert [p.request for p in recheck] == [planned[0].request, planned[3].request]
+        assert (tally.answered, tally.retried) == (5, 3)
 
 
 # ---------------------------------------------------------------------------

@@ -38,6 +38,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from particles.config import get_config, sqlite_file_path
+from particles.render.escape import csv_row
 
 _COLUMNS = ("verdict_id", "recorded_at", "earlier", "later", "label")
 
@@ -121,8 +122,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         conn.close()
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-    writer.writerow(_COLUMNS)
-    writer.writerows(rows)
+    writer.writerow(csv_row(_COLUMNS))
+    for row in rows:
+        writer.writerow(csv_row(row))
     return 0
 
 

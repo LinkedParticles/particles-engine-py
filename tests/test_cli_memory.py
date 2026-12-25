@@ -433,6 +433,71 @@ class TestSweepRankLiftOutput:
         assert mock_sweep.await_args.kwargs["target_ids"] == [TARGET_UUID]
 
 
+class TestSweepRankLiftPress:
+    """``--press`` simulates one useful press per named belief."""
+
+    def test_press_lift_needs_press(self, cli_db: Path) -> None:
+        result = runner.invoke(app, ["memory", "sweep-rank-lift", "--press-lift", "0.09"])
+        assert result.exit_code == 2
+        assert "--press-lift needs --press" in result.output
+
+    def test_negative_press_lift_exits_2(self, cli_db: Path) -> None:
+        _seed_particle(TARGET_UUID)
+        result = runner.invoke(
+            app, ["memory", "sweep-rank-lift", "--press", TARGET_UUID, "--press-lift", "-1"]
+        )
+        assert result.exit_code == 2
+        assert "--press-lift must be at least 0" in result.output
+
+    def test_press_does_not_combine_with_off_head_cohort(self, cli_db: Path) -> None:
+        result = runner.invoke(
+            app, ["memory", "sweep-rank-lift", "--press", TARGET_UUID, "--off-head-cohort"]
+        )
+        assert result.exit_code == 2
+        assert "--off-head-cohort" in result.output
+
+    def test_unresolvable_press_exits_2(self, cli_db: Path) -> None:
+        _seed_particle(TARGET_UUID)
+        result = runner.invoke(app, ["memory", "sweep-rank-lift", "--press", "p-deadbeef"])
+        assert result.exit_code == 2
+        assert "--press" in result.output
+
+    def test_reports_the_rank_after_one_press(self, cli_db: Path) -> None:
+        _seed_particle(TARGET_UUID)
+        _seed_particle("00000000-0000-4000-8000-000000000001", content="other")
+        result = runner.invoke(
+            app,
+            [
+                "memory",
+                "sweep-rank-lift",
+                "--press",
+                "p-4fbcc320",
+                "--grid-max",
+                "0.1",
+                "--grid-steps",
+                "2",
+                "--format",
+                "json",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        press = json.loads(result.output)["press"]
+        assert press["target_lift"] == 0.09
+        lifts = [round(landing["lift"], 6) for landing in press["landings"]]
+        assert lifts == [0.0, 0.09, 0.09]
+        # Both beliefs tie at λ = 0; one press lifts the target above the other.
+        assert [landing["ranks"][TARGET_UUID] for landing in press["landings"]] == [2, 1, 1]
+
+    def test_markdown_names_the_held_lift(self, cli_db: Path) -> None:
+        _seed_particle(TARGET_UUID)
+        result = runner.invoke(
+            app, ["memory", "sweep-rank-lift", "--press", TARGET_UUID, "--grid-steps", "2"]
+        )
+        assert result.exit_code == 0, result.output
+        assert "One simulated press" in result.output
+        assert "held at a lift of `0.09`" in result.output
+
+
 class TestSweepRankLiftTargetResolution:
     """An unresolvable ``--target`` is a hard error, never a silent rank-0.
 

@@ -13,14 +13,15 @@ lint finding emits per-particle, so it becomes a single batch card.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.config import get_config
 from particles.core.equivalence import co_evidential_components
-from particles.core.ladders import IDENTIFIER_CROSS
+from particles.core.ladders import IDENTIFIER_CROSS, RESTATEMENT_KEY
+from particles.core.rung_ladder import RungStamp
 from particles.core.schema import (
     LintFinding,
     Particle,
@@ -32,18 +33,21 @@ from particles.corpus.store import get_entry_uri_map, get_snapshot_captured_at
 from particles.operations.abstraction import pending_candidate_events
 from particles.operations.contradiction_disclosure import covered_pair_set
 from particles.operations.deposit_suggest import suggest_deposits
+from particles.operations.episode import subject_cards_left_out
 from particles.operations.links_suggest import suggest_co_evidential
 from particles.operations.lint import ContradictionProbeControl, run_lint
+from particles.operations.lint.contradictions import contradiction_partner
 from particles.operations.quality import get_quality_report
 from particles.operations.rank_lift_monitor import (
     RankLiftMonitorReport,
     latest_monitor_block,
-    render_rank_lift_lines,
+    rank_lift_decision,
 )
 from particles.operations.reanchor import pending_unrestated_events
-from particles.operations.subject_relink import plan_gated_relink
+from particles.operations.update_starvation import latest_streak
 from particles.store.particle_store import get_particles_by_ids, get_recorded_demotions
 from particles.store.relation_store import get_all_relations
+from particles.store.subject_store import get_subject_names
 
 from .cards import (
     CardKind,
@@ -52,8 +56,17 @@ from .cards import (
     DuplicateVerdict,
     gestures_for,
 )
-from .duplicate_groups import ElectionKey, election_key, group_pairs, pair_withheld
+from .duplicate_groups import (
+    ElectionKey,
+    election_key,
+    group_diagnostic,
+    group_pairs,
+    pair_withheld,
+)
+from .stitch import stranded_region_cards
+from .suggested import apply_suggestions, orphan_suggestions
 from .suppression import dismissed_members, group_rulings, suppressed_keys
+from .unexamined import unexamined_cards
 
 # Lint finding_type → the card kind it produces. Only per-record findings (those
 # carrying a particle_id) become cards; the rest of lint's INFO/aggregate
@@ -68,7 +81,7 @@ _LINT_KIND: dict[str, CardKind] = {
     "RECENCY_DECAY": CardKind.RECENCY_DECAY,
     "CONTRADICTION": CardKind.CONTRADICTION,
     # the most common finding becomes a card now that assign-subject
-    # (a provenance-preserving operator-supersede) is the resolving write-op.
+    # (an in-place subject link since) is the resolving write-op.
     "NO_SUBJECT": CardKind.NO_SUBJECT,
     # the contested class moves onto the composed finder, so
     # the card covers all three bases instead of the inconsistency one, and the
@@ -78,7 +91,19 @@ _LINT_KIND: dict[str, CardKind] = {
     "CONTESTED": CardKind.CONTESTED,
     # one card per open INCONSISTENCY record, keyed by the record.
     "OPEN_INCONSISTENCY": CardKind.INCONSISTENCY,
+    # an ACTIVE belief near a claim the operator retracted.
+    "RETRACTED_RESTATEMENT": CardKind.RETRACTED_RESTATEMENT,
 }
+
+
+def _verbatim(decided_by: str | None) -> bool:
+    """Whether a restatement finding was decided by the verbatim-copy rung."""
+    if not decided_by:
+        return False
+    try:
+        return RungStamp.parse(decided_by).name == RESTATEMENT_KEY.stamp.name
+    except ValueError:
+        return False
 
 
 def cards_from_findings(findings: Sequence[LintFinding]) -> list[CurationCard]:
@@ -96,6 +121,20 @@ def cards_from_findings(findings: Sequence[LintFinding]) -> list[CurationCard]:
         if kind is CardKind.INCONSISTENCY:
             cards.append(_conflict_card(f))
             continue
+        if kind is CardKind.RETRACTED_RESTATEMENT:
+            if f.retracted_id is None:
+                continue
+            similarity = "" if f.similarity is None else f"Similarity {f.similarity:.3f}. "
+            cards.append(
+                CurationCard(
+                    kind=kind,
+                    particle_ids=[f.particle_id, f.retracted_id],
+                    diagnostic=similarity + f.detail,
+                    suggested_gestures=gestures_for(kind),
+                    restates_verbatim=_verbatim(f.decided_by),
+                )
+            )
+            continue
         bases = f.contested_bases if kind is CardKind.CONTESTED else None
         diagnostic = f.detail
         if bases is not None:
@@ -106,10 +145,19 @@ def cards_from_findings(findings: Sequence[LintFinding]) -> list[CurationCard]:
                 continue
             if "inconsistency" in bases and f.inconsistency_id:
                 diagnostic += f". Settle the conflict on card inconsistency:{f.inconsistency_id}"
+        ids = [f.particle_id]
+        if kind is CardKind.CONTRADICTION:
+            # The pair's other claim is named only in the detail. It joins the
+            # card so the queue briefs both sides: a contradiction cannot be
+            # judged from one of them. The finding's claim stays first, since
+            # the key and every gesture read it.
+            partner = contradiction_partner(f.detail)
+            if partner is not None and partner != f.particle_id:
+                ids.append(partner)
         cards.append(
             CurationCard(
                 kind=kind,
-                particle_ids=[f.particle_id],
+                particle_ids=ids,
                 diagnostic=diagnostic,
                 suggested_gestures=gestures_for(kind),
                 contested_bases=list(bases) if bases is not None else None,
@@ -140,43 +188,6 @@ def _conflict_card(f: LintFinding) -> CurationCard:
     )
 
 
-async def _fold_recoverable_orphans(
-    session: AsyncSession, cards: list[CurationCard]
-) -> list[CurationCard]:
-    """Replace the NO_SUBJECT cards a relink can resolve with one batch card.
-
-    An orphan whose gated subject names the accepted relink tiers recover (and
-    whose project is known) is not a per-belief question: the relink answers
-    it. Those orphans become one ``gated_subjects`` card that names them all,
-    so its leverage is scored over its beliefs. Every other orphan keeps its
-    own ``no_subject`` card.
-    """
-    orphan_ids = {c.particle_ids[0] for c in cards if c.kind is CardKind.NO_SUBJECT}
-    if not orphan_ids:
-        return cards
-    plan = await plan_gated_relink(session)
-    recoverable = [item.particle_id for item in plan.items if item.particle_id in orphan_ids]
-    if not recoverable:
-        return cards
-    covered = set(recoverable)
-    kept = [
-        c for c in cards if c.kind is not CardKind.NO_SUBJECT or c.particle_ids[0] not in covered
-    ]
-    tiers = ", ".join(str(t) for t in plan.tiers)
-    kept.append(
-        CurationCard(
-            kind=CardKind.GATED_SUBJECTS,
-            particle_ids=sorted(covered),
-            diagnostic=(
-                f"{len(covered)} belief(s) with no subject name a file, record, identifier "
-                f"or command the extraction gate withheld; relink tiers {tiers} recover them"
-            ),
-            suggested_gestures=gestures_for(CardKind.GATED_SUBJECTS),
-        )
-    )
-    return kept
-
-
 #: The fewest subjectless beliefs one source needs for a card of its own.
 #: A lone orphan keeps its one-gesture ``no_subject`` card.
 _SOURCE_GROUP_MIN = 2
@@ -198,6 +209,7 @@ def group_orphans_by_source(
     uris: Mapping[str, str],
     suppressed: set[str],
     dismissed: set[str],
+    left_out: Collection[str] = frozenset(),
 ) -> list[CurationCard]:
     """Fold the per-belief NO_SUBJECT cards into one card per source (pure).
 
@@ -207,7 +219,9 @@ def group_orphans_by_source(
     A belief a source dismissal named (``dismissed``) has been ruled on and
     leaves the collection. A belief whose own ``no_subject`` key is snoozed or
     dismissed (``suppressed``) is not grouped: it keeps its card, which the
-    live half hides by key as before (§4).
+    live half hides by key as before (§4). A belief in ``left_out`` reports
+    only its session's moment under an admitted stamp: it joins
+    no card, and a source it leaves with one orphan gets a lone card.
     """
     groups: dict[str, list[str]] = {}
     for card in cards:
@@ -215,11 +229,11 @@ def group_orphans_by_source(
             continue
         pid = card.particle_ids[0]
         entry = sources.get(pid)
-        if pid in dismissed or card.key in suppressed or entry is None:
+        if pid in dismissed or pid in left_out or card.key in suppressed or entry is None:
             continue
         groups.setdefault(entry, []).append(pid)
     grouped = {e: ids for e, ids in groups.items() if len(ids) >= _SOURCE_GROUP_MIN}
-    gone = dismissed | {pid for ids in grouped.values() for pid in ids}
+    gone = dismissed | set(left_out) | {pid for ids in grouped.values() for pid in ids}
     out = [c for c in cards if c.kind is not CardKind.NO_SUBJECT or c.particle_ids[0] not in gone]
     for entry, ids in sorted(grouped.items()):
         ids.sort(key=lambda pid: (asserted_at.get(pid, _EPOCH), pid))
@@ -235,11 +249,30 @@ def group_orphans_by_source(
     return out
 
 
-async def _group_orphans(session: AsyncSession, cards: list[CurationCard]) -> list[CurationCard]:
-    """Gather what :func:`group_orphans_by_source` decides over."""
+async def _group_orphans(
+    session: AsyncSession,
+    cards: list[CurationCard],
+    *,
+    suggested: Collection[str] = frozenset(),
+    session_bound: list[str] | None = None,
+) -> list[CurationCard]:
+    """Gather what :func:`group_orphans_by_source` decides over.
+
+    ``suggested`` names the orphans that carry a suggested subject,
+    which are never left out. ``session_bound``, when given, receives the
+    orphans left out as reporting only their session's moment;
+    a belief a source dismissal named is not among them, since it left the
+    collection already.
+    """
     orphan_ids = [c.particle_ids[0] for c in cards if c.kind is CardKind.NO_SUBJECT]
     if not orphan_ids:
         return cards
+    dismissed = await dismissed_members(session)
+    left_out = await subject_cards_left_out(
+        session, [pid for pid in orphan_ids if pid not in dismissed], suggested=suggested
+    )
+    if session_bound is not None:
+        session_bound.extend(left_out)
     particles = await get_particles_by_ids(session, orphan_ids)
     sources = {
         pid: entry for pid, p in particles.items() if (entry := _first_source_entry(p)) is not None
@@ -258,7 +291,8 @@ async def _group_orphans(session: AsyncSession, cards: list[CurationCard]) -> li
             if uri
         },
         suppressed=await suppressed_keys(session),
-        dismissed=await dismissed_members(session),
+        dismissed=dismissed,
+        left_out=frozenset(left_out),
     )
 
 
@@ -270,6 +304,7 @@ async def collect_cards(
     contradiction_probe: ContradictionProbeControl | None = None,
     duplicate_scope_ids: frozenset[str] | None = None,
     withheld: dict[str, int | None] | None = None,
+    session_bound: list[str] | None = None,
 ) -> list[CurationCard]:
     """Gather every curation card from the existing finders.
 
@@ -301,6 +336,10 @@ async def collect_cards(
     ``withheld``, when given, is filled with the duplicate candidate pairs each
     withholding rung kept out of the queue, keyed by its stamp:
     ``{"identifier_cross@1": 1160}``, or ``None`` for a rung switched off.
+
+    ``session_bound``, when given, receives the subjectless claims left out of
+    the subject cards as reporting only their session's moment, under a stamp
+    listed in ``curation.episode.subject_admitted``, sorted.
     """
     cards: list[CurationCard] = []
 
@@ -324,10 +363,20 @@ async def collect_cards(
         contradiction_probe=contradiction_probe,
         granularity_probe=False,
     )
-    orphans_folded = await _fold_recoverable_orphans(session, cards_from_findings(report.findings))
-    cards.extend(await _group_orphans(session, orphans_folded))
+    # every orphan is grouped by source, and each one a relink tier
+    # recovers a name for carries that name as a suggestion on its own card.
+    # The suggestions are read first: a suggested orphan is never left out as
+    # reporting only its session's moment.
+    found = cards_from_findings(report.findings)
+    suggestions = await orphan_suggestions(
+        session, {c.particle_ids[0] for c in found if c.kind is CardKind.NO_SUBJECT}
+    )
+    grouped = await _group_orphans(
+        session, found, suggested=suggestions.keys(), session_bound=session_bound
+    )
+    cards.extend(apply_suggestions(grouped, suggestions))
 
-    # --- duplicate pairs: co-evidential candidates within a Subject ---
+    # --- duplicate pairs: co-evidential candidates, across Subjects ---
     # with semantic finders on, run the duplicate finder in LLM_JUDGE
     # mode so each candidate carries the model's same-claim verdict (advisory) —
     # not raw cosine alone; with semantic off it stays REPORT (similarity only),
@@ -350,7 +399,8 @@ async def collect_cards(
     edges: list[DuplicateEdge] = []
     subject_names: dict[str, str] = {}
     for cluster in suggest.clusters:
-        subject_names[cluster.subject_id] = cluster.subject_name or cluster.subject_id
+        if cluster.subject_id is not None:
+            subject_names[cluster.subject_id] = cluster.subject_name or cluster.subject_id
         for c in cluster.candidates:
             verdict = (
                 DuplicateVerdict(
@@ -367,6 +417,7 @@ async def collect_cards(
                     similarity=c.similarity,
                     subject_id=cluster.subject_id,
                     verdict=verdict,
+                    cross_subject=c.cross_subject,
                 )
             )
     cards.extend(await duplicate_group_cards(session, edges, subject_names=subject_names))
@@ -470,10 +521,21 @@ async def collect_cards(
     card = await rank_lift_card(session)
     if card is not None:
         cards.append(card)
+    # --- attribution starved the update sweep, from the run record ---
+    starved = await update_starved_card(session)
+    if starved is not None:
+        cards.append(starved)
     # --- refused sources: held because the extraction model declined them ---
     refused = await refused_snapshots_card(session)
     if refused is not None:
         cards.append(refused)
+
+    # --- stranded regions, from the latest graph snapshot ---
+    if get_config().consolidation.stitch.enabled:
+        cards.extend(await stranded_region_cards(session))
+
+    # --- unexamined reliance: last, over what the others placed ---
+    cards.extend(await unexamined_cards(session, cards))
 
     return cards
 
@@ -495,15 +557,49 @@ async def duplicate_group_cards(
     rulings = await group_rulings(session)
     withheld = pair_withheld(await suppressed_keys(session), rulings)
     linked = await linked_components(session)
-    ids = sorted({pid for e in edges for pid in (e.a, e.b)})
-    return group_pairs(
+    particles = await get_particles_by_ids(
+        session, sorted({pid for e in edges for pid in (e.a, e.b)})
+    )
+    # a card holds every Subject its members are linked to.
+    subjects = {pid: list(p.subject_ids) for pid, p in particles.items()}
+    cards = group_pairs(
         edges,
         linked=linked,
         withheld=withheld,
-        rank=await election_ranks(session, ids),
+        rank=await _election_ranks_of(session, particles),
         rulings=rulings,
         subject_names=subject_names,
+        subjects=subjects,
     )
+    return await name_group_subjects(session, cards, subject_names)
+
+
+async def name_group_subjects(
+    session: AsyncSession, cards: list[CurationCard], known: Mapping[str, str] | None = None
+) -> list[CurationCard]:
+    """Each group card's diagnostic, its first two Subjects named.
+
+    A card's leading Subjects can now be a member's, not the one its pairs were
+    found under, so the names the finder reported may not cover them; the rest
+    are read in one batch. A card whose names were all known is left as built.
+    """
+    names = dict(known or {})
+    wanted = {sid for c in cards for sid in c.subject_ids[:2] if sid not in names}
+    if not wanted:
+        return cards
+    names.update(await get_subject_names(session, wanted))
+    return [
+        c.model_copy(
+            update={
+                "diagnostic": group_diagnostic(
+                    len(c.particle_ids), c.pairs or [], c.subject_ids, names
+                )
+            }
+        )
+        if any(sid in wanted for sid in c.subject_ids[:2])
+        else c
+        for c in cards
+    ]
 
 
 async def linked_components(session: AsyncSession) -> dict[str, frozenset[str]]:
@@ -524,7 +620,13 @@ async def election_ranks(session: AsyncSession, ids: list[str]) -> dict[str, Ele
     capture among the snapshots its ``SOURCE`` refs cite, then
     ``asserted_at`` and id. An id not in the store is left out.
     """
-    particles = await get_particles_by_ids(session, ids)
+    return await _election_ranks_of(session, await get_particles_by_ids(session, ids))
+
+
+async def _election_ranks_of(
+    session: AsyncSession, particles: Mapping[str, Particle]
+) -> dict[str, ElectionKey]:
+    """:func:`election_ranks` over claims already read."""
     snapshot_ids = {
         r.snapshot_id
         for p in particles.values()
@@ -556,21 +658,50 @@ async def rank_lift_card(session: AsyncSession) -> CurationCard | None:
     """One card while the latest monitor reading carries an alert.
 
     The alert is raised only on a transition into an out-of-band verdict, so a
-    standing verdict known at activation never becomes a card. The card names
-    the reading and the sweep that reproduces it; choosing a new ``λ`` is the
-    operator's act, outside the queue.
+    standing verdict known at activation never becomes a card. The card states
+    the decision: which head fails which test, the values to choose from and
+    what each costs, where the value is set, and the sweep that reproduces the
+    reading. Choosing a new ``λ`` stays the operator's act, outside the queue.
     """
     block = await latest_monitor_block(session)
     if not block or not block.get("alert"):
         return None
     report = RankLiftMonitorReport.model_validate(block)
-    lines = render_rank_lift_lines(report)
-    diagnostic = " ".join(line.strip() for line in lines).removeprefix("rank-lift").strip()
     return CurationCard(
         kind=CardKind.RANK_LIFT,
         rank_lift_alert=report.alert,
-        diagnostic=f"Usefulness rank-lift: {diagnostic}",
+        diagnostic=rank_lift_decision(report),
         suggested_gestures=gestures_for(CardKind.RANK_LIFT),
+    )
+
+
+async def update_starved_card(session: AsyncSession) -> CurationCard | None:
+    """One card while the newest run record carries ``update_starved``.
+
+    Keyed on the streak's start, so a snooze covers the streak for as long as
+    it lasts and a later streak raises a new card. The card names the one
+    remedy it offers, attributing future sources; the regime setting is left to
+    the operator guide, since it also changes how every contradiction resolves.
+    """
+    streak = await latest_streak(session)
+    if streak is None:
+        return None
+    since = streak.since.astimezone(UTC)
+    days = f"{streak.days} day" + ("" if streak.days == 1 else "s")
+    return CurationCard(
+        kind=CardKind.UPDATE_STARVED,
+        update_starved_since=since.isoformat(),
+        diagnostic=(
+            f"Attribution refused every pair the update sweep gathered, {days} running "
+            f"since {since:%Y-%m-%d}. The store reconciles in the multi regime, where two "
+            "claims are one lineage only when the same author, contributor set or owner "
+            "harvest names both. A text deposit records its depositor as the author "
+            "(particles deposit --text --deposited-by, or an agent's key); a file or URL "
+            "deposit carries only the author its source names. Sources already stored keep "
+            "theirs. The regime setting is described in the operator guide's configuration "
+            "page."
+        ),
+        suggested_gestures=gestures_for(CardKind.UPDATE_STARVED),
     )
 
 

@@ -21,7 +21,7 @@
  */
 import { ApiError, ParticlesApiClient, QueryResponse } from "./api";
 import { loadCytoscape, renderGraph } from "./graphRender";
-import { navigate, routeHash } from "./router";
+import { markAsked, navigate, routeHash } from "./router";
 
 export interface QueryViewDeps {
   client: ParticlesApiClient;
@@ -67,9 +67,13 @@ export function renderQueryView(
     if (e.key === "Enter") run();
   });
 
-  const initialQ = (params.get("q") ?? "").trim();
-  if (initialQ) {
-    void runQuery(results, deps, initialQ);
+  // A question in the address is filled in and waits for Ask: the address may
+  // have come from another site, and asking is a paid call made with the key.
+  if (input.value.trim()) {
+    results.appendChild(
+      banner("info", "This question came from the page address. Press Ask to run it."),
+    );
+    ask.focus();
   } else {
     input.focus();
   }
@@ -191,6 +195,7 @@ function renderResponse(
         full.className = "subject-link";
         full.textContent = "open in Browse ↗";
         full.href = routeHash("browse", { scope: "query", q });
+        full.onclick = () => markAsked(routeHash("browse", { scope: "query", q }));
         graphHost.appendChild(full);
       } catch (e) {
         graphHost.innerHTML = "";

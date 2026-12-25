@@ -170,8 +170,8 @@
     {
       "key": "contradiction:00000000-0000-4000-8000-000000000006",
       "kind": "contradiction",
-      "title": "Contradiction",
-      "question": "The belief contradicts another active belief. Which one is right?",
+      "title": "Unrecorded contradiction",
+      "question": "The belief contradicts another active belief, and no conflict record pairs them yet. Which one is right?",
       "leverage": 0.42,
       "diagnostic": "Contradicts another active belief.",
       "particle_ids": [
@@ -217,8 +217,8 @@
     {
       "key": "contested:00000000-0000-4000-8000-000000000008",
       "kind": "contested",
-      "title": "Contested belief",
-      "question": "Sources or trust policies disagree about this belief. Does it stand?",
+      "title": "Disputed by a stance or trust policy",
+      "question": "A stance disputes this belief, or two trust policies disagree about it. No conflict record is open on it. Does it stand?",
       "leverage": 0.42,
       "diagnostic": "A stance signal disagrees.",
       "particle_ids": [
@@ -252,8 +252,8 @@
     {
       "key": "contested:00000000-0000-4000-8000-000000000010",
       "kind": "contested",
-      "title": "Contested belief",
-      "question": "Sources or trust policies disagree about this belief. Does it stand?",
+      "title": "Disputed by a stance or trust policy",
+      "question": "A stance disputes this belief, or two trust policies disagree about it. No conflict record is open on it. Does it stand?",
       "leverage": 0.42,
       "diagnostic": "Contested by an open conflict (older engine).",
       "particle_ids": [
@@ -369,10 +369,10 @@
     {
       "key": "subjectless_source:file:///notes/operator-guide.md",
       "kind": "subjectless_source",
-      "title": "Subjectless beliefs from one source",
-      "question": "These beliefs from one source are attached to no subject, so subject-scoped reads never see them. Can they stand without one?",
+      "title": "Suggested subjects from one source",
+      "question": "Each of these names something the store can link it to. Is the suggestion right?",
       "leverage": 0.42,
-      "diagnostic": "7 belief(s) with no subject from file:///notes/operator-guide.md",
+      "diagnostic": "2 suggestions to confirm; 5 others with no subject, from file:///notes/operator-guide.md",
       "particle_ids": [
         "00000000-0000-4000-8000-000000000016",
         "00000000-0000-4000-8000-000000000017",
@@ -399,7 +399,17 @@
               "example-project"
             ],
             "widened": false
-          }
+          },
+          "suggested_subjects": [
+            {
+              "name": "operator-guide.md",
+              "token_class": "filename",
+              "class_label": "file",
+              "project": "example-project",
+              "namespace_key": "-notes-example-project",
+              "subject_id": "22222222-2222-4222-8222-222222222222"
+            }
+          ]
         },
         {
           "particle_id": "00000000-0000-4000-8000-000000000017",
@@ -416,65 +426,61 @@
               "example-project"
             ],
             "widened": false
-          }
-        },
-        {
-          "particle_id": "00000000-0000-4000-8000-000000000018",
-          "content": "Subjectless claim number 2 from one page.",
-          "subject_labels": [],
-          "effective_confidence": 0.72,
-          "status": "ACTIVE",
-          "status_reason": null,
-          "asserted_at": "2026-07-25T10:00:00Z",
-          "source_uri": "file:///notes/operator-guide.md",
-          "observer_scope": {
-            "kind": "projects",
-            "projects": [
-              "example-project"
-            ],
-            "widened": false
-          }
-        },
-        {
-          "particle_id": "00000000-0000-4000-8000-000000000019",
-          "content": "Subjectless claim number 3 from one page.",
-          "subject_labels": [],
-          "effective_confidence": 0.72,
-          "status": "ACTIVE",
-          "status_reason": null,
-          "asserted_at": "2026-07-25T10:00:00Z",
-          "source_uri": "file:///notes/operator-guide.md",
-          "observer_scope": {
-            "kind": "projects",
-            "projects": [
-              "example-project"
-            ],
-            "widened": false
-          }
-        },
-        {
-          "particle_id": "00000000-0000-4000-8000-000000000020",
-          "content": "Subjectless claim number 4 from one page.",
-          "subject_labels": [],
-          "effective_confidence": 0.72,
-          "status": "ACTIVE",
-          "status_reason": null,
-          "asserted_at": "2026-07-25T10:00:00Z",
-          "source_uri": "file:///notes/operator-guide.md",
-          "observer_scope": {
-            "kind": "projects",
-            "projects": [
-              "example-project"
-            ],
-            "widened": false
-          }
+          },
+          "suggested_subjects": [
+            {
+              "name": "scripts/pregen.py",
+              "token_class": "filename",
+              "class_label": "file",
+              "project": "example-project",
+              "namespace_key": "-notes-example-project",
+              "subject_id": null
+            },
+            {
+              "name": "particles lint",
+              "token_class": "cli_command",
+              "class_label": "command",
+              "project": "example-project",
+              "namespace_key": "-notes-example-project",
+              "subject_id": "33333333-3333-4333-8333-333333333333"
+            }
+          ]
         }
       ],
       "suggested_gestures": [
-        "dismiss",
         "snooze"
       ],
       "corpus_entry_id": "00000000-0000-4000-8000-000000000023",
+      "suggested_subjects": {
+        "00000000-0000-4000-8000-000000000016": [
+          {
+            "name": "operator-guide.md",
+            "token_class": "filename",
+            "class_label": "file",
+            "project": "example-project",
+            "namespace_key": "-notes-example-project",
+            "subject_id": "22222222-2222-4222-8222-222222222222"
+          }
+        ],
+        "00000000-0000-4000-8000-000000000017": [
+          {
+            "name": "scripts/pregen.py",
+            "token_class": "filename",
+            "class_label": "file",
+            "project": "example-project",
+            "namespace_key": "-notes-example-project",
+            "subject_id": null
+          },
+          {
+            "name": "particles lint",
+            "token_class": "cli_command",
+            "class_label": "command",
+            "project": "example-project",
+            "namespace_key": "-notes-example-project",
+            "subject_id": "33333333-3333-4333-8333-333333333333"
+          }
+        ]
+      },
       "fixture": "10-subjectless_source"
     },
     {
@@ -585,7 +591,7 @@
       "title": "Usefulness ranking out of band",
       "question": "The nightly monitor found the usefulness rank-lift no longer puts the beliefs used outside the head into it, or leaves no room for new ones. Re-check it with the sweep shown?",
       "leverage": 0.42,
-      "diagnostic": "λ is out of band.",
+      "diagnostic": "\u03bb is out of band.",
       "particle_ids": [],
       "subject_ids": [],
       "particles": [],
@@ -917,8 +923,28 @@
       "suggested_gestures": [
         "affirm",
         "dismiss",
+        "restore",
         "snooze"
       ],
+      "demotion": {
+        "retired_id": "00000000-0000-4000-8000-000000000042",
+        "replacement_id": "00000000-0000-4000-8000-000000000043",
+        "event_id": "00000000-0000-4000-8000-0000000000e1",
+        "retired_at": "2026-07-26T09:30:00Z",
+        "route": "ladder",
+        "decided_by": "update_slot_passage@0000000000000000",
+        "born_retired": true,
+        "retired_source_date": "2026-07-24T08:00:00Z",
+        "replacement_source_date": "2026-07-24T08:00:18Z",
+        "same_source": false,
+        "notes": [
+          "Retired claim 00000000-0000-4000-8000-000000000042, replaced by 00000000-0000-4000-8000-000000000043.",
+          "Retired on 2026-07-26 09:30 UTC by event 00000000-0000-4000-8000-0000000000e1, decided by update_slot_passage@0000000000000000 (route: ladder).",
+          "The retired claim was never active: it was retired as it was extracted.",
+          "The retired claim's source is dated 2026-07-24 08:00:00 UTC and the replacement's source 2026-07-24 08:00:18 UTC. Each is the date of the whole source, not of the passage that states the claim.",
+          "The two claims come from different sources."
+        ]
+      },
       "fixture": "21-demotion"
     },
     {
@@ -959,9 +985,9 @@
       "key": "inconsistency:00000000-0000-4000-8000-000000000045",
       "kind": "inconsistency",
       "title": "Restated after retraction",
-      "question": "This claim was retracted on 2026-07-25, with the reason “The daemon moved to port 7001”. A restatement from file:///home/example/notes/MEMORY.md is held for review. Keep the retraction, or restore the claim?",
+      "question": "This claim was retracted on 2026-07-25, with the reason \u201cThe daemon moved to port 7001\u201d. A restatement from file:///home/example/notes/MEMORY.md is held for review. Keep the retraction, or restore the claim?",
       "leverage": 0.42,
-      "diagnostic": "Restated after retraction: “The daemon listens on port 7000.” [RETRACTED / EXPLICIT_RETRACTION] was retracted, and a later source states it again [PROVENANCE_STALE / CONFLICT_PENDING], held for review",
+      "diagnostic": "Restated after retraction: \u201cThe daemon listens on port 7000.\u201d [RETRACTED / EXPLICIT_RETRACTION] was retracted, and a later source states it again [PROVENANCE_STALE / CONFLICT_PENDING], held for review",
       "particle_ids": [
         "00000000-0000-4000-8000-000000000046",
         "00000000-0000-4000-8000-000000000047"
@@ -1051,7 +1077,7 @@
       "title": "Possible duplicates",
       "question": "These beliefs may state one claim. Which of them are the same claim?",
       "leverage": 0.4,
-      "diagnostic": "4 possible duplicates in 'Example subject' (4 similar pairs, similarity 0.92–0.97)",
+      "diagnostic": "4 possible duplicates in 'Example subject' (4 similar pairs, similarity 0.92\u20130.97)",
       "particle_ids": [
         "00000000-0000-4000-8000-000000000060",
         "00000000-0000-4000-8000-000000000061",
@@ -1169,6 +1195,431 @@
       ],
       "survivor_id": "00000000-0000-4000-8000-000000000060",
       "fixture": "24-duplicate_group"
+    },
+    {
+      "key": "update_starved:2026-10-27T10:30:00+00:00",
+      "kind": "update_starved",
+      "title": "Update sweep starved",
+      "question": "Every pair the nightly update sweep gathered was refused because no common author, contributor set or owner harvest names it, so no changed fact has been replaced for days. Record an author on the sources you deposit?",
+      "leverage": 0.4,
+      "diagnostic": "Attribution refused every pair the update sweep gathered, 3 days running since 2026-10-27.",
+      "particle_ids": [],
+      "subject_ids": [],
+      "particles": [],
+      "suggested_gestures": [
+        "snooze"
+      ],
+      "fixture": "25-update_starved"
+    },
+    {
+      "key": "retracted_restatement:00000000-0000-4000-8000-000000000070|00000000-0000-4000-8000-000000000071",
+      "kind": "retracted_restatement",
+      "title": "Restates a retracted claim",
+      "question": "This belief reads like a claim you retracted. Is it the same claim?",
+      "leverage": 0.48,
+      "diagnostic": "Similarity 0.978. Restates a claim the operator retracted on 2026-09-19: \u201cCommands need the DEVELOPER_DIR prefix.\u201d (stated after the retraction). Retracted because: the license was accepted",
+      "particle_ids": [
+        "00000000-0000-4000-8000-000000000070",
+        "00000000-0000-4000-8000-000000000071"
+      ],
+      "subject_ids": [],
+      "particles": [
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000070",
+          "content": "Commands need the `DEVELOPER_DIR` prefix.",
+          "subject_labels": [
+            "Example subject"
+          ],
+          "effective_confidence": 0.72,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-10-23T10:00:00Z",
+          "source_uri": "https://example.org/notes/page",
+          "observer_scope": null
+        },
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000071",
+          "content": "Commands need the DEVELOPER_DIR prefix.",
+          "subject_labels": [
+            "Example subject"
+          ],
+          "effective_confidence": 0.72,
+          "status": "RETRACTED",
+          "status_reason": "EXPLICIT_RETRACTION",
+          "asserted_at": "2026-07-25T10:00:00Z",
+          "source_uri": "https://example.org/notes/other",
+          "observer_scope": null
+        }
+      ],
+      "suggested_gestures": [
+        "retract",
+        "dismiss",
+        "snooze"
+      ],
+      "fixture": "26-retracted_restatement"
+    },
+    {
+      "key": "retracted_restatement:00000000-0000-4000-8000-000000000072|00000000-0000-4000-8000-000000000073",
+      "kind": "retracted_restatement",
+      "title": "Restates a retracted claim",
+      "question": "This belief is word for word a claim you retracted. Does the retraction hold here too?",
+      "leverage": 0.48,
+      "diagnostic": "Similarity 1.000. Restates a claim the operator retracted on 2026-09-19: \u201cCommands need the DEVELOPER_DIR prefix.\u201d (stated after the retraction). Retracted because: the license was accepted",
+      "particle_ids": [
+        "00000000-0000-4000-8000-000000000072",
+        "00000000-0000-4000-8000-000000000073"
+      ],
+      "subject_ids": [],
+      "particles": [
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000072",
+          "content": "Commands need the DEVELOPER_DIR prefix.",
+          "subject_labels": [
+            "Example subject"
+          ],
+          "effective_confidence": 0.72,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-10-23T10:00:00Z",
+          "source_uri": "https://example.org/notes/page",
+          "observer_scope": null
+        },
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000073",
+          "content": "Commands need the DEVELOPER_DIR prefix.",
+          "subject_labels": [
+            "Example subject"
+          ],
+          "effective_confidence": 0.72,
+          "status": "RETRACTED",
+          "status_reason": "EXPLICIT_RETRACTION",
+          "asserted_at": "2026-07-25T10:00:00Z",
+          "source_uri": "https://example.org/notes/other",
+          "observer_scope": null
+        }
+      ],
+      "suggested_gestures": [
+        "retract",
+        "dismiss",
+        "snooze"
+      ],
+      "fixture": "26b-retracted_restatement-verbatim",
+      "restates_verbatim": true,
+      "source_note": "Its source still states the claim: https://example.org/notes/page. Retracting the belief does not change that source, and a later change to it can extract the claim again."
+    },
+    {
+      "key": "no_subject:00000000-0000-4000-8000-000000000090",
+      "kind": "no_subject",
+      "title": "Belief with no subject",
+      "question": "The belief is attached to no subject, so subject-scoped reads never see it. Which subject is it about?",
+      "leverage": 0.42,
+      "diagnostic": "Attached to no subject.",
+      "particle_ids": [
+        "00000000-0000-4000-8000-000000000090"
+      ],
+      "subject_ids": [],
+      "particles": [
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000090",
+          "content": "The generators are run by scripts/pregen.py before a commit.",
+          "subject_labels": [],
+          "effective_confidence": 0.72,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-07-25T10:00:00Z",
+          "source_uri": "https://example.org/notes/page",
+          "observer_scope": null,
+          "suggested_subjects": [
+            {
+              "name": "scripts/pregen.py",
+              "token_class": "filename",
+              "class_label": "file",
+              "project": "example-project",
+              "namespace_key": "-notes-example-project",
+              "subject_id": null
+            }
+          ]
+        }
+      ],
+      "suggested_gestures": [
+        "accept-subject",
+        "assign-subject",
+        "supersede",
+        "retract",
+        "snooze"
+      ],
+      "fixture": "27-no_subject"
+    },
+    {
+      "key": "subjectless_source:file:///notes/session-log.md",
+      "kind": "subjectless_source",
+      "title": "Subjectless beliefs from one source",
+      "question": "These beliefs from one source are attached to no subject, so subject-scoped reads never see them. Can they stand without one?",
+      "leverage": 0.42,
+      "diagnostic": "7 belief(s) with no subject from file:///notes/session-log.md",
+      "particle_ids": [
+        "00000000-0000-4000-8000-000000000116",
+        "00000000-0000-4000-8000-000000000117",
+        "00000000-0000-4000-8000-000000000118",
+        "00000000-0000-4000-8000-000000000119",
+        "00000000-0000-4000-8000-000000000120",
+        "00000000-0000-4000-8000-000000000121",
+        "00000000-0000-4000-8000-000000000122"
+      ],
+      "subject_ids": [],
+      "particles": [
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000116",
+          "content": "Subjectless claim number 0 from one page.",
+          "subject_labels": [],
+          "effective_confidence": 0.72,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-07-25T10:00:00Z",
+          "source_uri": "file:///notes/session-log.md",
+          "observer_scope": {
+            "kind": "projects",
+            "projects": [
+              "example-project"
+            ],
+            "widened": false
+          }
+        },
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000117",
+          "content": "Subjectless claim number 1 from one page.",
+          "subject_labels": [],
+          "effective_confidence": 0.72,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-07-25T10:00:00Z",
+          "source_uri": "file:///notes/session-log.md",
+          "observer_scope": {
+            "kind": "projects",
+            "projects": [
+              "example-project"
+            ],
+            "widened": false
+          }
+        },
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000118",
+          "content": "Subjectless claim number 2 from one page.",
+          "subject_labels": [],
+          "effective_confidence": 0.72,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-07-25T10:00:00Z",
+          "source_uri": "file:///notes/session-log.md",
+          "observer_scope": {
+            "kind": "projects",
+            "projects": [
+              "example-project"
+            ],
+            "widened": false
+          }
+        },
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000119",
+          "content": "Subjectless claim number 3 from one page.",
+          "subject_labels": [],
+          "effective_confidence": 0.72,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-07-25T10:00:00Z",
+          "source_uri": "file:///notes/session-log.md",
+          "observer_scope": {
+            "kind": "projects",
+            "projects": [
+              "example-project"
+            ],
+            "widened": false
+          }
+        },
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000120",
+          "content": "Subjectless claim number 4 from one page.",
+          "subject_labels": [],
+          "effective_confidence": 0.72,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-07-25T10:00:00Z",
+          "source_uri": "file:///notes/session-log.md",
+          "observer_scope": {
+            "kind": "projects",
+            "projects": [
+              "example-project"
+            ],
+            "widened": false
+          }
+        }
+      ],
+      "suggested_gestures": [
+        "dismiss",
+        "snooze"
+      ],
+      "corpus_entry_id": "00000000-0000-4000-8000-000000000123",
+      "suggested_subjects": {},
+      "fixture": "28-subjectless_source"
+    },
+    {
+      "fixture": "unexamined_reliance",
+      "key": "unexamined_reliance:00000000-0000-4000-8000-000000000433",
+      "kind": "unexamined_reliance",
+      "title": "Shown to many sessions, never examined",
+      "question": "Sessions keep being shown these beliefs from one source, no session acted on them, and nobody has ruled on them. Are they right, and worth keeping?",
+      "leverage": 0.442,
+      "diagnostic": "3 belief(s) from file:///notes/session-2026-07-25.jsonl, shown to up to 104 sessions in 90 days, never used",
+      "particle_ids": [
+        "00000000-0000-4000-8000-000000000430",
+        "00000000-0000-4000-8000-000000000431",
+        "00000000-0000-4000-8000-000000000432"
+      ],
+      "subject_ids": [],
+      "particles": [
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000430",
+          "content": "The release checklist runs the docs build before tagging.",
+          "subject_labels": [
+            "release"
+          ],
+          "effective_confidence": 0.74,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-07-25T10:00:00Z",
+          "source_uri": "file:///notes/session-2026-07-25.jsonl",
+          "exposure_sessions": 104,
+          "last_exposed_at": "2026-12-01T09:00:00Z",
+          "grounds": "Shown to 104 sessions in 90 days; no session acted on it; nobody has ruled on it."
+        },
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000431",
+          "content": "The session moved the helper into its own module.",
+          "subject_labels": [],
+          "effective_confidence": 0.74,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-07-25T10:00:00Z",
+          "source_uri": "file:///notes/session-2026-07-25.jsonl",
+          "exposure_sessions": 38,
+          "last_exposed_at": "2026-12-01T09:00:00Z",
+          "grounds": "Shown to 38 sessions in 90 days; no session acted on it; nobody has ruled on it."
+        },
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000432",
+          "content": "The owner prefers short commit subjects.",
+          "subject_labels": [],
+          "effective_confidence": 0.74,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-07-25T10:00:00Z",
+          "source_uri": "file:///notes/session-2026-07-25.jsonl",
+          "exposure_sessions": 12,
+          "last_exposed_at": "2026-12-01T09:00:00Z",
+          "grounds": "Shown to 12 sessions in 90 days; no session acted on it; nobody has ruled on it."
+        }
+      ],
+      "suggested_gestures": [
+        "affirm",
+        "retire",
+        "supersede",
+        "retract",
+        "snooze"
+      ],
+      "corpus_entry_id": "00000000-0000-4000-8000-000000000433",
+      "exposures": {
+        "00000000-0000-4000-8000-000000000430": {
+          "sessions": 104,
+          "last_at": "2026-12-01T09:00:00Z"
+        },
+        "00000000-0000-4000-8000-000000000431": {
+          "sessions": 38,
+          "last_at": "2026-12-01T09:00:00Z"
+        },
+        "00000000-0000-4000-8000-000000000432": {
+          "sessions": 12,
+          "last_at": "2026-12-01T09:00:00Z"
+        }
+      }
+    },
+    {
+      "fixture": "stranded_region",
+      "key": "stranded_region:00000000-0000-4000-8000-000000000437",
+      "kind": "stranded_region",
+      "title": "Stranded subjects",
+      "question": "These subjects reach the rest of the store through one claim or not at all, and a check found a link that would join them. Is it right?",
+      "leverage": 0.31,
+      "diagnostic": "2 subject(s) and 4 belief(s), held on to the main body by 1 belief(s) alone (graph of 2026-12-15). Merge 'curation_core' into 'curation-core' (alias_collision@a681236d7a82). Link belief 00000000-0000-4000-8000-000000000440 to 'web-ui', which it names as 'web-ui' (verbatim_identifier@a681236d7a82).",
+      "particle_ids": [
+        "00000000-0000-4000-8000-000000000440"
+      ],
+      "subject_ids": [
+        "00000000-0000-4000-8000-000000000437",
+        "00000000-0000-4000-8000-000000000438"
+      ],
+      "particles": [
+        {
+          "particle_id": "00000000-0000-4000-8000-000000000440",
+          "content": "The pane renders the same cards as the web-ui does.",
+          "subject_labels": [
+            "curation_core"
+          ],
+          "effective_confidence": 0.71,
+          "status": "ACTIVE",
+          "status_reason": null,
+          "asserted_at": "2026-12-01T10:00:00Z",
+          "source_uri": "file:///notes/session-2026-12-01.jsonl"
+        }
+      ],
+      "suggested_gestures": [
+        "merge-subjects",
+        "link-subject",
+        "separate",
+        "snooze"
+      ],
+      "region_key": "00000000-0000-4000-8000-000000000437",
+      "region": {
+        "subjects": [
+          {
+            "subject_id": "00000000-0000-4000-8000-000000000437",
+            "name": "curation_core"
+          },
+          {
+            "subject_id": "00000000-0000-4000-8000-000000000438",
+            "name": "pane bundle"
+          }
+        ],
+        "beliefs": 4,
+        "held_by": [
+          "00000000-0000-4000-8000-000000000441"
+        ],
+        "candidates": [
+          {
+            "id": "identity:00000000-0000-4000-8000-000000000437:00000000-0000-4000-8000-000000000439",
+            "kind": "identity",
+            "source": "00000000-0000-4000-8000-000000000437",
+            "source_name": "curation_core",
+            "belief": null,
+            "target": "00000000-0000-4000-8000-000000000439",
+            "target_name": "curation-core",
+            "matched": null,
+            "rung": "alias_collision@a681236d7a82"
+          },
+          {
+            "id": "mention:00000000-0000-4000-8000-000000000440:00000000-0000-4000-8000-000000000442",
+            "kind": "mention",
+            "source": null,
+            "source_name": null,
+            "belief": "00000000-0000-4000-8000-000000000440",
+            "target": "00000000-0000-4000-8000-000000000442",
+            "target_name": "web-ui",
+            "matched": "web-ui",
+            "rung": "verbatim_identifier@a681236d7a82"
+          }
+        ],
+        "separate": [],
+        "snapshot": "2026-12-15"
+      }
     }
   ]
 }

@@ -223,7 +223,17 @@ The retired claim is not revived in place; a new active claim is minted from
 it, so the history stays intact. `wrong` retracts the replacing claim, and
 `holds` keeps both and protects the restored claim from being replaced again.
 `--from-entry` restores everything one source replaced, which is the undo for
-a source that should not have been trusted. Details are in
+a source that should not have been trusted.
+
+The curation queue asks about each such retirement on a "Retired as replaced"
+card. Under the two claims, behind "How was it retired?", the card lists both
+claim ids, the event that retired the claim, the check that decided it, and
+the source dates the engine compared. Those dates are the dates of the two
+sources, which can differ from when each claim was said inside them. In the
+web UI each claim id opens that claim's own page, with its source passage and
+the events that touched it. **Replacement is wrong** on that card
+restores the retired claim and retracts the replacement, as
+`--replacement wrong` does. Details are in
 [Operator guide → restoring a replaced claim](../operator-guide/lint-and-review.md#restoring-a-replaced-claim).
 
 ## Settings that change the outcome

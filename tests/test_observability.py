@@ -977,11 +977,11 @@ def test_sqlalchemy_span_has_no_user_literal_in_subprocess() -> None:
     assert result.returncode == 0, result.stderr
     # The bound user literal never reaches any exported attribute...
     assert "SENTINELSUBJECTXYZ" not in result.stdout
-    if "falls outside of that range" in result.stderr:
-        # The instrumentor declines a SQLAlchemy release it does not list as
-        # supported and exports no DB span at all, so the literal cannot leak
-        # through one; the placeholder half below has nothing to read.
-        pytest.skip("the SQLAlchemy instrumentor does not support this SQLAlchemy")
+    # The instrumentor declines a SQLAlchemy release it does not list as
+    # supported and then exports no DB span, which would leave the placeholder
+    # half below with nothing to read. The `otel` extra's floor admits the
+    # locked SQLAlchemy, so a decline is a regression.
+    assert "falls outside of that range" not in result.stderr, result.stderr
     # ...and the DB span was exported with the parameterized statement.
     assert "db.statement" in result.stdout
     assert "WHERE name = ?" in result.stdout

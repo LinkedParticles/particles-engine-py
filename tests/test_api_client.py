@@ -153,6 +153,25 @@ class TestHttpBackendRoundTrip:
         report = asyncio.run(http_backend.lint(fix=False, semantic=False, low_coverage_threshold=3))
         assert isinstance(report, LintReport)
 
+    def test_lint_sends_verify_to_the_engine(self, http_backend: HttpBackend) -> None:
+        """``--no-verify`` crosses the wire; the plan callback cannot."""
+        from unittest.mock import AsyncMock, patch
+
+        run = AsyncMock(return_value=LintReport())
+        plans: list[int] = []
+        with patch("particles.api.app.run_lint", run):
+            asyncio.run(
+                http_backend.lint(
+                    fix=False,
+                    semantic=False,
+                    low_coverage_threshold=3,
+                    verify=False,
+                    on_verify_plan=lambda n, usd: plans.append(n),
+                )
+            )
+        assert run.await_args.kwargs["verify"] is False
+        assert plans == []
+
     def test_extract_404_surfaces_engine_detail(self, http_backend: HttpBackend) -> None:
         from particles.api.client.http import EngineHttpError
 
@@ -370,7 +389,7 @@ class TestHttpBackendUnreachable:
 # ---------------------------------------------------------------------------
 
 
-async def _seed_subject(name: str) -> str:
+async def _seed_subject(name: str, *, subject_id: str | None = None) -> str:
     from datetime import UTC, datetime
 
     from particles.core.schema import Subject
@@ -378,6 +397,8 @@ async def _seed_subject(name: str) -> str:
     from particles.store.subject_store import insert_subject
 
     subj = Subject(canonical_name=name, created_at=datetime.now(UTC), asserted_by="test")
+    if subject_id is not None:
+        subj = subj.model_copy(update={"id": subject_id})
     async with session_scope() as session:
         await insert_subject(session, subj)
         await session.commit()
@@ -698,6 +719,100 @@ class TestHttpBackendMcpReads:
         assert detail.particle_count == 0
         with pytest.raises(ValueError, match="not found"):
             asyncio.run(http_backend.subject_detail("does-not-exist", particle_id_limit=100))
+
+    def test_subject_show_by_name_resolves_on_the_engine(self, http_backend: HttpBackend) -> None:
+        """a name, an alias, a name with ``/`` and a prefix all resolve remotely."""
+        sid = asyncio.run(_seed_subject("Kreuzer"))
+        slashed = asyncio.run(_seed_subject("AC/DC"))
+        for ref in ("Kreuzer", "kreuzer", sid[:12]):
+            shown = asyncio.run(http_backend.subject_show(ref, by_name=True))
+            assert shown is not None and shown.id == sid, ref
+        shown = asyncio.run(http_backend.subject_show("AC/DC", by_name=True))
+        assert shown is not None and shown.id == slashed
+        assert asyncio.run(http_backend.subject_show("No such subject", by_name=True)) is None
+        # A missed name holding ``/`` never reaches another route by the ID fallback.
+        for missed in ("x/particles", "x/accept", "x/particle-ids"):
+            assert asyncio.run(http_backend.subject_show(missed, by_name=True)) is None, missed
+        # Without ``by_name`` a name is still not an ID.
+        assert asyncio.run(http_backend.subject_show("Kreuzer")) is None
+
+    def test_subject_show_by_alias(self, http_backend: HttpBackend) -> None:
+        sid = asyncio.run(_seed_subject("Groschen"))
+        asyncio.run(http_backend.subject_alias(sid, ["Silbergroschen"]))
+        shown = asyncio.run(http_backend.subject_show("Silbergroschen", by_name=True))
+        assert shown is not None and shown.id == sid
+
+    def test_ambiguous_name_is_a_409_naming_the_candidates(self, http_backend: HttpBackend) -> None:
+        a = asyncio.run(_seed_subject("Heller"))
+        b = asyncio.run(_seed_subject("Heller"))
+        resp = asyncio.run(
+            http_backend._request("GET", "/subjects/lookup", params={"ref": "Heller"})
+        )
+        assert resp.status_code == 409
+        detail = resp.json()["detail"]
+        assert a[:8] in detail and b[:8] in detail
+        with pytest.raises(ValueError, match="Heller") as excinfo:
+            asyncio.run(http_backend.subject_show("Heller", by_name=True))
+        assert a[:8] in str(excinfo.value) and b[:8] in str(excinfo.value)
+        with pytest.raises(ValueError, match="Heller"):
+            asyncio.run(http_backend.subject_detail("Heller", particle_id_limit=10))
+
+    def test_lookup_route_refuses_an_empty_ref(self, http_backend: HttpBackend) -> None:
+        resp = asyncio.run(http_backend._request("GET", "/subjects/lookup", params={"ref": ""}))
+        assert resp.status_code == 422
+
+    def test_subject_detail_by_name_and_prefix_lists_the_particles(
+        self, http_backend: HttpBackend
+    ) -> None:
+        """The particle IDs are read by the resolved ID, not the typed reference."""
+        from particles.db import session_scope
+        from particles.store.subject_store import link_particle_to_subjects
+
+        sid = asyncio.run(_seed_subject("Batzen"))
+        pid = asyncio.run(_seed_particle("A Batzen claim."))
+
+        async def _link() -> None:
+            async with session_scope() as session:
+                await link_particle_to_subjects(session, pid, [sid])
+                await session.commit()
+
+        asyncio.run(_link())
+        for ref in ("Batzen", sid[:12], sid):
+            detail = asyncio.run(http_backend.subject_detail(ref, particle_id_limit=10))
+            assert detail.subject.id == sid, ref
+            assert detail.particle_ids == [pid], ref
+            assert detail.particle_count == 1, ref
+
+    def test_shared_id_prefix_is_a_400_not_a_500(self, http_backend: HttpBackend) -> None:
+        """``GET /subjects/{id}`` refuses a prefix two Subjects share, as accept does."""
+        a = asyncio.run(_seed_subject("Ort", subject_id="abcd0000-0000-4000-8000-000000000001"))
+        b = asyncio.run(_seed_subject("Rappen", subject_id="abcd0000-0000-4000-8000-000000000002"))
+        resp = asyncio.run(http_backend._request("GET", "/subjects/abcd"))
+        assert resp.status_code == 400
+        assert "Ambiguous subject prefix 'abcd'" in resp.json()["detail"]
+        with pytest.raises(ValueError, match="Ambiguous subject prefix 'abcd'"):
+            asyncio.run(http_backend.subject_show("abcd"))
+        # The full ID still resolves each.
+        for sid in (a, b):
+            shown = asyncio.run(http_backend.subject_show(sid))
+            assert shown is not None and shown.id == sid
+
+    def test_older_engine_without_the_lookup_route_falls_back_to_the_id_route(
+        self, http_backend: HttpBackend, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An engine that 404s ``/subjects/lookup`` still resolves an ID (version skew)."""
+        sid = asyncio.run(_seed_subject("Pfund"))
+        real_request = http_backend._request
+
+        async def _old_engine(method: str, path: str, **kwargs: Any) -> httpx.Response:
+            if path == "/subjects/lookup":
+                return httpx.Response(404, json={"detail": "Subject not found"})
+            return await real_request(method, path, **kwargs)
+
+        monkeypatch.setattr(http_backend, "_request", _old_engine)
+        shown = asyncio.run(http_backend.subject_show(sid, by_name=True))
+        assert shown is not None and shown.id == sid
+        assert asyncio.run(http_backend.subject_show("Pfund", by_name=True)) is None
 
     def test_subjects_list_pagination(self, http_backend: HttpBackend) -> None:
         asyncio.run(_seed_subject("Aaa subj"))
@@ -1336,3 +1451,51 @@ class TestPathSegments:
             "/particles/..%2Fhealth",
             "/particles/..%2Fcorpus%2Fe1%2Fretract%23/tags",
         ]
+
+
+class TestHttpBackendSessionBound:
+    """The session-bound listing against an engine older than the flag."""
+
+    @staticmethod
+    def _wire(monkeypatch: pytest.MonkeyPatch, body: dict[str, Any]) -> list[httpx.Request]:
+        monkeypatch.setenv("PARTICLES_ENGINE_BASE_URL", "http://localhost:8000")
+        monkeypatch.delenv("PARTICLES_ENGINE_TOKEN", raising=False)
+        from particles.config import reset_config
+
+        reset_config()
+        seen: list[httpx.Request] = []
+        real_async_client = httpx.AsyncClient
+
+        def _answer(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json=body)
+
+        def _client(
+            *, base_url: str, timeout: float, headers: dict[str, str], purpose: str = ""
+        ) -> httpx.AsyncClient:
+            return real_async_client(
+                transport=httpx.MockTransport(_answer), base_url=base_url, headers=headers
+            )
+
+        monkeypatch.setattr("particles.api.client.http.egress_client", _client)
+        return seen
+
+    def test_an_engine_without_the_field_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from particles.api.client.http import EngineHttpError
+
+        seen = self._wire(monkeypatch, {"cards": [], "count": 0, "open_count": 7})
+        with pytest.raises(EngineHttpError, match="upgrade the engine"):
+            asyncio.run(
+                HttpBackend().curation_queue(
+                    limit=None, kind=None, semantic=False, no_snapshot=False, session_bound=True
+                )
+            )
+        assert seen and seen[0].url.params["session_bound"] == "true"
+
+    def test_the_default_queue_never_sends_the_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen = self._wire(monkeypatch, {"cards": [], "count": 0, "open_count": 7})
+        result = asyncio.run(
+            HttpBackend().curation_queue(limit=None, kind=None, semantic=False, no_snapshot=False)
+        )
+        assert result.session_bound == 0
+        assert "session_bound" not in seen[0].url.params

@@ -42,6 +42,7 @@ from particles.ingest.second_reading import (
     in_flight_context,
     reading_for,
 )
+from tests._session_capture import harvested_after_start
 from tests._upstream import REPO_ROOT, upstream_only
 from tests.test_benchmark_rot import bow_encoder  # noqa: F401 — a fixture
 from tests.test_observer_gate import scripted_probe  # noqa: F401 — a fixture
@@ -387,8 +388,8 @@ class TestSameEntry:
         real_lock = db.write_lock
 
         @contextlib.asynccontextmanager
-        async def watched(store: str = "default") -> AsyncIterator[None]:
-            async with real_lock(store):
+        async def watched(store: str = "default", *, bounded: bool = False) -> AsyncIterator[None]:
+            async with real_lock(store, bounded=bounded):
                 held[0] = True
                 try:
                     yield
@@ -445,6 +446,7 @@ async def _two_sessions(session: AsyncSession) -> Any:
             # One project: a session's lineage is its project.
             tags=["project:-Users-o-src-app"],
         )
+        await harvested_after_start(session, snapshot_id)
         await session.commit()
         await extract_snapshot(
             session, entry_id, snapshot_id, extractor=extractor, outcome_out=outcome
@@ -595,3 +597,65 @@ def test_the_reading_pins_no_import_linter_edge() -> None:
     ]
     assert not [e for e in pinned if "second_reading" in e or "breaker" in e]
     assert not [e for e in pinned if "source_passage" in e]
+
+
+# ---------------------------------------------------------------------------
+# read_pairs: the set twin of the sequential reading
+# ---------------------------------------------------------------------------
+
+
+def _reading_ctx(content: str) -> ClaimContext:
+    return ClaimContext(content=content, source="n.md", date="2026-11-01", passage="")
+
+
+@pytest.mark.asyncio
+async def test_read_pairs_retries_unusable_and_empty_replies_once_and_nothing_else() -> None:
+    from particles.config import get_config
+    from particles.ingest import second_reading
+    from particles.llm.registry import RequestFailure
+
+    calls: list[tuple[int, int]] = []
+    unusable = "REASON: cut off mid-sentence"
+    answers = [
+        # first attempt: usable, unusable text, empty, dead, usable NO
+        (
+            [
+                "REASON: values disagree\nVERDICT: YES",
+                unusable,
+                None,
+                None,
+                "REASON: no\nVERDICT: NO",
+            ],
+            [None, None, RequestFailure.EMPTY, RequestFailure.UNAVAILABLE, None],
+        ),
+        # the retry: only the unusable and the empty one come back
+        (["REASON: on retry\nVERDICT: YES", unusable], [None, None]),
+    ]
+
+    async def many(requests: list[object], **kwargs: object) -> list[str | None]:
+        calls.append((len(requests), int(kwargs["max_tokens"])))  # type: ignore[call-overload]
+        replies, failures = answers.pop(0)
+        kwargs["failures_out"].extend(failures)  # type: ignore[attr-defined]
+        assert kwargs["purpose"] == "verification"
+        assert kwargs["latency_tolerant"] is True
+        return replies
+
+    pairs = [(_reading_ctx(f"a{i}"), _reading_ctx(f"b{i}")) for i in range(5)]
+    with patch.object(second_reading, "_llm_call_many", many):
+        verdicts = await second_reading.read_pairs(pairs, latency_tolerant=True)
+
+    cfg = get_config().audit
+    assert calls == [(5, cfg.verify_max_tokens), (2, cfg.verify_retry_max_tokens)]
+    assert [v is not None and v.contradicts for v in verdicts] == [True, True, False, False, False]
+    assert verdicts[1] is not None and verdicts[1].description.startswith("on retry")
+    # Still unusable after the retry, and never answered: both failed readings.
+    assert verdicts[2] is None and verdicts[3] is None
+    assert verdicts[4] is not None and verdicts[4].contradicts is False
+
+
+@pytest.mark.asyncio
+async def test_read_pairs_of_nothing_sends_nothing() -> None:
+    from particles.ingest import second_reading
+
+    with patch.object(second_reading, "_llm_call_many", side_effect=AssertionError("no call")):
+        assert await second_reading.read_pairs([], latency_tolerant=True) == []

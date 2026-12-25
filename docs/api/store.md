@@ -30,7 +30,7 @@ SQLAlchemy repository functions for particles and subjects.
 
 ::: particles.store.subject_store.add_aliases
 
-::: particles.store.subject_store.merge_subjects
+::: particles.store.subject_store.merge_subjects_many
 
 ::: particles.store.subject_store.set_subject_class
 

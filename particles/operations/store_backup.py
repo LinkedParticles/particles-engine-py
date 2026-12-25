@@ -74,6 +74,7 @@ from particles.config import (
 from particles.corpus.blob_fsck import BlobRef, FsckReport, audit_blobs
 from particles.corpus.blob_io import read_blob, write_blob
 from particles.corpus.deposit import blob_path
+from particles.db import make_private_directory
 
 _SHARD_RE = re.compile(r"^[0-9a-f]{2}$")
 
@@ -197,17 +198,18 @@ def copy_database(source_db: Path, target_db: Path) -> None:
     ``mode=ro``: a store file that vanished since it was checked is an error
     rather than a new empty database, and closing the connection never
     checkpoints the live store's WAL into its database file, which a
-    read-write connection does when it is the last one open. The copy is made
-    owner-only, and a partial file left by a failed copy is removed.
+    read-write connection does when it is the last one open. The copy is
+    created owner-only before anything is written to it (``VACUUM INTO`` takes
+    an empty file), and a partial file left by a failed copy is removed.
     """
     source_uri = f"file:{quote(str(source_db), safe='/')}?mode=ro"
+    os.close(os.open(target_db, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     try:
         with contextlib.closing(
             sqlite3.connect(source_uri, uri=True, isolation_level=None)
         ) as conn:
             conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("VACUUM INTO ?", (str(target_db),))
-        os.chmod(target_db, 0o600)
     except BaseException:
         with contextlib.suppress(OSError):
             target_db.unlink()
@@ -223,7 +225,7 @@ def copy_blobs(source_blobs: Path, target_blobs: Path) -> BlobCopyOutcome:
     so a symlink is refused and the bytes are checked against their name on
     both sides. A blob that cannot be copied is recorded and the rest go on.
     """
-    target_blobs.mkdir(parents=True, exist_ok=True)
+    make_private_directory(target_blobs)
     copied = 0
     failed: list[tuple[str, str]] = []
     if not source_blobs.is_dir():

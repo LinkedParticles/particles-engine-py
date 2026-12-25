@@ -186,7 +186,7 @@ client writes) and its **role**.
 | Role | May call | Records its writes as |
 |---|---|---|
 | `reader` | every read route, and the report or dry run of a write-on-one-branch route | nothing; it writes nothing |
-| `agent` | what a reader may, plus the agent writes: the deposits, `POST /particles/assert` and its siblings, `POST /memory/useful`, `POST /session-exposures` | its own principal, always |
+| `agent` | what a reader may, plus the agent writes: the deposits, `POST /particles/assert` and its siblings, `POST /memory/useful`, `POST /session-exposures`, `POST /served-results` | its own principal, always |
 | `operator` | review, operator supersede and retract, curation, trust, subjects, links and tags, `/extract`, the write branches, and `/db/init`, in addition to ordinary reads and deposits | the operator or an explicitly named author or depositor on ordinary intake |
 | `codex-capture` | Codex conversation deposit, exact-session continuity proof, and credential identity | `codex-hook` |
 
@@ -315,7 +315,7 @@ A key whose role cannot call a route gets `403` with a message naming the role
 it needs; the web app and the Obsidian plugin show that message.
 
 **Binding an agent key to a project.** `--project KEY` binds an agent key's
-writes, and the session exposures it records, to one project's
+writes, and the session exposures and served results it records, to one project's
 scope. An unbound agent key names the project of each write, and its deposit that names no project and carries no harvest tag is
 marked unattributed, never global. Two repositories whose paths differ only
 in characters other than ASCII letters and digits share one project key, so a

@@ -79,6 +79,8 @@ already in a store, `particles validity` reads the absolute dates the
 extractor writes into claim prose and sets a default from a short list of
 cues (`on`, `since`, `from`, `as of`, `in <year>`), at no model cost; a claim
 with two dates, or a date behind no listed cue, is skipped and counted.
+`particles memory consolidate` runs the same pass on every cycle, so a claim
+stored since is dated by the next run.
 `particles particle date` sets one claim by hand. `particle show` prints the
 interval and how it was set.
 

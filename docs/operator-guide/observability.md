@@ -111,8 +111,55 @@ checks and the one the exporter is given.
   1 for that reason and 0 for the others), and when it finished. Three
   `*_to_date` gauges sum cost, extraction spend and snapshots over every stored
   run record, so a panel can read what a span of nights spent even across an
-  engine restart. Each carries a `store` label. A night that skipped extraction
-  leaves the backlog unset rather than reporting zero.
+  engine restart, and two `*_30d` gauges sum cost and extraction spend over the
+  runs that finished in the 30 days up to this one.
+  `particles_consolidation_added` counts the snapshots that joined the backlog
+  since the previous run listed it. Each carries a `store` label. A night that
+  skipped extraction leaves the backlog unset rather than reporting zero.
+  Three gauges watch the capped sweeps, labelled `sweep` (`update`,
+  `reconcile` and the weekly contradiction `census`):
+  `particles_consolidation_probes_run`, the probes the sweep ran;
+  `particles_consolidation_probes_left`, the qualifying pairs its cap left
+  unprobed (for the census, pairs a stored verdict already cleared are not
+  counted); and
+  `particles_consolidation_capped_streak`, how many runs in a row the sweep
+  left pairs unprobed. The streak is counted from the stored run records, so a
+  night the sweep did not run neither breaks nor extends it, and a gauge that
+  holds its value between runs is never counted twice. A streak of three or
+  more on the `update` or `reconcile` sweep means the cap stops the sweep
+  every night rather than on a busy one: raise its cap
+  (`consolidation.max_update_probes`, `consolidation.max_reconcile_probes`)
+  or read why the queue grows. The census samples by design, so its streak is
+  informational. A sweep that does not run sets none of the three, so a sweep
+  switched off keeps its last values on the graph.
+  Four gauges follow the subject graph the `stitch` pass measures:
+  `particles_consolidation_island_subject_share`, the share of subjects
+  outside the main body; `particles_consolidation_new_subject_island_rate_30d`,
+  the share of subjects first placed in the last 30 days that started on an
+  island, deleted subjects counted back in; `particles_consolidation_load_bearing_10plus`,
+  the beliefs whose removal would cut 10 or more beliefs off the main body;
+  and `particles_consolidation_regions_with_admitted_candidate`, the regions
+  an admitted check found a link for, which stays 0 while every check is in
+  shadow. A night the pass did not run sets none
+  of them. See
+  [Scheduled consolidation → The subject graph](scheduled-consolidation.md#the-subject-graph).
+- **Store gauges**, set by the engine's daemon every
+  `daemon.store_metrics_minutes` (default 15) while observability is on: the
+  figures `particles quality` prints, read by the same function. Particles by
+  status (`particles_store_particles`, labelled `status`), ACTIVE particles by
+  calibration source, ACTIVE particles with no embedding, structured claims,
+  corpus entries, snapshots by extraction state (`particles_store_snapshots`,
+  labelled `status`; the `PENDING` series is the extraction backlog between
+  nightly runs), refused snapshots held, subjects and subjects with no ACTIVE
+  particle, and recorded LLM spend. Once the store has a curation collection,
+  `particles_curation_cards` counts the open cards by `kind` and `state`
+  (`awake`, offered by the queue; `dormant`, no session reached their beliefs;
+  `on_request`, listed only when the kind is asked for), and
+  `particles_curation_rulings` counts the operator's rulings in the precision
+  window by `kind` and `outcome` (`acted`, `dismissed`). Every label value the
+  SDK knows is set on each read, zero included, so a count that empties reads
+  zero rather than its last value. Each carries a `store` label;
+  `particles_store_read_at_seconds` says when they were read.
 - **Logs**: the existing stdlib logs, with the active trace/span ID injected so
   a log line ties back to its span.
 
@@ -122,8 +169,15 @@ A ready-made dashboard ships alongside this page:
 [`particles-dashboard.json`](particles-dashboard.json). It covers HTTP RED
 (request rate, errors, and latency by route), the **Particles-internal metrics**
 (extraction throughput, SQLite write-lock contention, LLM + embedding call
-latency), outbound httpx calls, a recent-traces table, log volume + a live log
-panel, and host CPU / memory / load / network / disk.
+latency), the **store** (particles by status, snapshots waiting or failed, the
+open curation cards by kind and by whether the queue offers them, queue
+precision by kind, coverage of ACTIVE particles), the **nightly consolidation**
+(backlog, snapshots read, spend against the budget, why extraction stopped),
+outbound httpx calls, a recent-traces table, log volume + a live log panel, and
+host CPU / memory / load / network / disk. The store and nightly rows read the
+gauges above, so they fill in once an engine in daemon mode with
+observability on has read the store or finished a run; their time series show
+the last 7 and 30 days respectively, whatever range the dashboard is set to.
 
 **Import it:** Grafana → Dashboards → New → Import → upload the JSON, then pick
 your Prometheus, Tempo, and Loki data sources when prompted. The dashboard uses

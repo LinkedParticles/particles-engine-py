@@ -113,7 +113,7 @@ class _Recorder:
             host = args[0]
             if isinstance(host, bytes):
                 host = host.decode()
-            if isinstance(host, str) and host and egress._ip_or_none(host) is None:
+            if isinstance(host, str) and host and egress.ip_literal(host) is None:
                 self.lookups.append(host)
 
 
@@ -577,13 +577,13 @@ class TestEncoderAndTelemetry:
 
         seen: list[dict[str, Any]] = []
 
-        class _ST:
-            def __init__(self, model_id: str, **kwargs: Any) -> None:
-                seen.append(kwargs)
-                raise OSError("not cached")
+        def download(repo: str, name: str, **kwargs: Any) -> str:
+            seen.append({k: kwargs.get(k) for k in ("revision", "local_files_only")})
+            raise FileNotFoundError("not cached")
 
+        monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
         monkeypatch.setitem(
-            sys.modules, "sentence_transformers", types.SimpleNamespace(SentenceTransformer=_ST)
+            sys.modules, "sentence_transformers", types.SimpleNamespace(SentenceTransformer=None)
         )
         original = ep._embedding_model
         ep.set_embedding_model(None)
@@ -602,13 +602,17 @@ class TestEncoderAndTelemetry:
 
         from particles import network_posture
 
-        def fake(repo: str, filename: str, revision: str | None = None) -> str | None:
+        def fake(
+            repo: str, filename: str, cache_dir: str, revision: str | None = None
+        ) -> str | None:
             return "/cache/config.json" if revision == ep.EMBEDDING_MODEL_REVISION else None
 
         monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", fake)
         assert network_posture.encoder_cached() is True
 
-        def legacy(repo: str, filename: str, revision: str | None = None) -> str | None:
+        def legacy(
+            repo: str, filename: str, cache_dir: str, revision: str | None = None
+        ) -> str | None:
             return "/cache/config.json" if revision is None else None
 
         # A cache holding only another revision is not the encoder the load
@@ -633,6 +637,15 @@ class TestReports:
         kinds = {item.kind for item in report.items}
         assert {"llm", "authority", "encoder"} <= kinds
         assert all(not i.allowed for i in report.items if i.kind in ("llm", "authority"))
+
+    def test_refused_semantic_lint_names_what_is_off(self, refusing: None) -> None:
+        """The note names the one consequence, and no removed feature."""
+        from particles.network_posture import posture
+
+        lint = [i for i in posture().items if i.kind == "llm" and "semantic_lint" in i.name]
+        assert len(lint) == 1
+        assert "contradiction detection is off" in lint[0].note
+        assert "agent-side" not in lint[0].note
 
     def test_config_validate_fails_on_a_refused_engine(
         self, refusing: None, monkeypatch: pytest.MonkeyPatch

@@ -10,6 +10,7 @@ import pytest
 
 from particles.config import NetworkConfig, get_config
 from particles.core.rung_ladder import (
+    WRITE_BAR,
     Availability,
     ContradictionVerdict,
     CostClass,
@@ -96,6 +97,7 @@ class TestDrive:
                 cost=CostClass.PURE,
                 decide=lambda i: V.NO,
                 shadow=True,
+                bar=WRITE_BAR,
             ),
             Rung(name="key", version="1", cost=CostClass.LOCAL, decide=lambda i: V.NO),
         )

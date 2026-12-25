@@ -231,9 +231,6 @@ class Subgraph:
         """Exact-name lookup **ignoring** tombstones — the revive path needs it."""
         return self._by_name.get(name.lower())
 
-    def is_tombstoned(self, subject_id: str) -> bool:
-        return subject_id in self.tombstoned_subject_ids
-
     def tombstone_particles_for(self, subject_id: str) -> list[Any]:
         """The ACTIVE tombstones on a Subject, retracted when the entity is re-created."""
         return list(self._tombstones_by_subject.get(subject_id, []))

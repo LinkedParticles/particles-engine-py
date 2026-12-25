@@ -40,7 +40,7 @@ _OS_SPAWNS = frozenset({"system", "popen"})
 #: The function every pinned environment is built from.
 _PRIMITIVE = "pinned_subprocess_env"
 #: The ``url_safety`` helpers built on it (checked below, not trusted by name alone).
-_HELPERS = frozenset({"trusted_path", "trusted_which", "isolated_git_env"})
+_HELPERS = frozenset({"trusted_path", "trusted_which", "isolated_git_env", "local_git_env"})
 _PINNING = frozenset({_PRIMITIVE, *_HELPERS})
 
 #: Spawns the structural rule cannot read, keyed by (file, enclosing function)

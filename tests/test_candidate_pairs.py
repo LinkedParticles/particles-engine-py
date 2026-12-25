@@ -13,6 +13,7 @@ covered by ``test_lint.py`` and ``test_links_suggest.py``.
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from particles.core.equivalence import co_evidential_components
 from particles.core.schema import (
@@ -32,6 +33,7 @@ from particles.extraction.polarity import POLARITY_DECLINED, POLARITY_KEY
 from particles.operations.candidate_pairs import (
     CandidatePair,
     enumerate_candidate_pairs,
+    enumerate_pair_table,
     is_pair_eligible,
 )
 
@@ -298,3 +300,219 @@ class TestCrossSourceFirst:
             cross_source_first=True,
         )
         assert _ids(pairs) == [("a", "b"), ("a", "c"), ("b", "c")]
+
+
+class TestBlockScan:
+    """The scan in blocks finds what the per-row loop found."""
+
+    def test_the_scan_crosses_block_boundaries(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        import particles.operations.candidate_pairs as cp
+
+        monkeypatch.setattr(cp, "_BLOCK_ROWS", 2)
+        cands = [(_p(f"p{k}"), _emb(0.01 * k)) for k in range(7)]
+        pairs = enumerate_candidate_pairs(cands, threshold=0.999, linked={})
+        expected = {
+            (f"p{i}", f"p{j}")
+            for i in range(7)
+            for j in range(i + 1, 7)
+            if np.cos(0.01 * (j - i)) >= 0.999
+        }
+        assert set(_ids(pairs)) == expected
+
+    def test_a_reached_pair_after_the_last_in_scope_claim_is_found(self) -> None:
+        cands = [
+            (_p("s"), _emb(1.5)),
+            (_p("r1"), _emb(0.0)),
+            (_p("r2"), _emb(0.001)),
+        ]
+        pairs = enumerate_candidate_pairs(
+            cands,
+            threshold=0.99,
+            linked={},
+            scope=frozenset({"s"}),
+            reached=frozenset({"r1", "r2"}),
+        )
+        assert _ids(pairs) == [("r1", "r2")]
+        assert pairs[0].tier == 2
+
+    def test_rows_past_the_scope_are_not_scanned(self) -> None:
+        cands = [(_p("s"), _emb(0.0)), (_p("x"), _emb(1.0)), (_p("y"), _emb(1.0005))]
+        pairs = enumerate_candidate_pairs(cands, threshold=0.99, linked={}, scope=frozenset({"s"}))
+        assert pairs == []
+
+    def test_a_zero_threshold_admits_an_opposite_pair_at_zero(self) -> None:
+        cands = [(_p("a"), _emb(0.0)), (_p("b"), _emb(np.pi))]
+        [pair] = enumerate_candidate_pairs(cands, threshold=0.0, linked={})
+        assert pair.similarity == 0.0
+
+
+class TestBoundedScan:
+    """The scan never holds every hit at once, and a scope masks hits per block."""
+
+    def test_hits_come_one_block_at_a_time(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        import particles.operations.candidate_pairs as cp
+
+        monkeypatch.setattr(cp, "_BLOCK_ROWS", 2)
+        matrix = np.asarray([_emb(0.0)] * 7, dtype=np.float32)
+        blocks = cp._similar_blocks(matrix, 0.5, 7)
+        first_i, first_j, first_sim = next(blocks)
+        # Rows 0 and 1 only: 6 + 5 pairs, as arrays, before any later block runs.
+        assert sorted(set(first_i.tolist())) == [0, 1]
+        assert len(first_i) == len(first_j) == len(first_sim) == 11
+        assert sum(len(i) for i, _, _ in blocks) == 21 - 11
+
+    def test_out_of_scope_hits_never_reach_the_pair_rules(self) -> None:
+        asked: list[tuple[str, str]] = []
+
+        def decline(a: Particle, b: Particle) -> bool:
+            asked.append((a.id, b.id))
+            return False
+
+        cands = [(_p("s"), _emb(0.0))] + [(_p(f"x{k}"), _emb(0.0)) for k in range(20)]
+        # Order the scoped claim last, so every row is scanned.
+        cands = cands[1:] + cands[:1]
+        pairs = enumerate_candidate_pairs(
+            cands, threshold=0.5, linked={}, scope=frozenset({"s"}), decline=decline
+        )
+        assert len(pairs) == 20
+        assert len(asked) == 20  # not the 210 hits the scan found
+
+    def test_matches_a_brute_force_reference(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        import particles.operations.candidate_pairs as cp
+
+        monkeypatch.setattr(cp, "_BLOCK_ROWS", 5)
+        rng = np.random.default_rng(7)
+        vectors = rng.normal(size=(40, 6)).astype(np.float32)
+        cands = [(_p(f"p{k:02d}"), vectors[k]) for k in range(40)]
+        scope = frozenset(f"p{k:02d}" for k in (3, 11, 12, 30))
+        reached = frozenset(f"p{k:02d}" for k in (5, 6, 38))
+        unit = vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-10)
+        for use_scope in (False, True):
+            got = enumerate_candidate_pairs(
+                cands,
+                threshold=0.3,
+                linked={},
+                scope=scope if use_scope else None,
+                reached=reached,
+            )
+            expected = {}
+            for i in range(40):
+                for j in range(i + 1, 40):
+                    sim = float(np.clip(unit[i] @ unit[j], 0.0, 1.0))
+                    a, b = cands[i][0].id, cands[j][0].id
+                    inside = (a in scope) + (b in scope)
+                    if sim < 0.3:
+                        continue
+                    if use_scope and not inside and not (a in reached and b in reached):
+                        continue
+                    expected[(a, b)] = 2 - inside if use_scope else 0
+            assert {(c.a.id, c.b.id): c.tier for c in got} == expected
+            for c in got:
+                i, j = int(c.a.id[1:]), int(c.b.id[1:])
+                assert c.similarity == pytest.approx(float(unit[i] @ unit[j]), abs=1e-5)
+
+
+class TestPairTable:
+    """The same pairs in the same order, held as rows and built on demand."""
+
+    def _cands(self) -> list[tuple[Particle, np.ndarray]]:  # type: ignore[type-arg]
+        rng = np.random.default_rng(11)
+        vectors = rng.normal(size=(30, 4)).astype(np.float32)
+        # Two exact duplicates, so equal similarities fall to the id tie-break.
+        vectors[7] = vectors[3]
+        vectors[21] = vectors[3]
+        return [
+            (
+                _p(f"p{(k * 7) % 30:02d}").model_copy(
+                    update={
+                        "provenance": [
+                            ProvenanceRef(
+                                type=ProvenanceRefType.SOURCE, corpus_entry_id=f"e{k % 4}"
+                            )
+                        ]
+                    }
+                ),
+                vectors[k],
+            )
+            for k in range(30)
+        ]
+
+    def test_the_table_is_the_list_in_the_same_order(self) -> None:
+        cands = self._cands()
+        scope = frozenset({"p03", "p10", "p11", "p25"})
+        reached = frozenset({"p01", "p02", "p28"})
+        for kwargs in (
+            {},
+            {"cross_source_first": True},
+            {"scope": scope, "reached": reached, "cross_source_first": True},
+        ):
+            table = enumerate_pair_table(cands, threshold=0.2, linked={}, **kwargs)  # type: ignore[arg-type]
+            got = [(c.tier, c.same_source, c.similarity, c.a.id, c.b.id) for c in table]
+            assert len(got) > 20
+            assert got == sorted(
+                got,
+                key=lambda row: (
+                    row[0],
+                    bool(kwargs.get("cross_source_first")) and row[1],
+                    -row[2],
+                    row[3],
+                    row[4],
+                ),
+            )
+            assert list(table) == list(
+                enumerate_candidate_pairs(cands, threshold=0.2, linked={}, **kwargs)  # type: ignore[arg-type]
+            )
+
+    def test_rows_read_as_a_sequence(self) -> None:
+        cands = [(_p("a"), _emb(0.0)), (_p("b"), _emb(0.01)), (_p("c"), _emb(0.4))]
+        table = enumerate_pair_table(cands, threshold=0.5, linked={})
+        assert len(table) == 3
+        assert [(c.a.id, c.b.id) for c in table[:2]] == [("a", "b"), ("b", "c")]
+        assert table[-1] == table[2]
+        assert table.side_in(frozenset({"a"})).tolist() == [True, False, True]
+        assert table.side_in(frozenset()).tolist() == [False, False, False]
+        kept = table.take(np.asarray([True, False, True]))
+        assert [(c.a.id, c.b.id) for c in kept] == [("a", "b"), ("a", "c")]
+        assert [(c.a.id, c.b.id) for c in table.take(np.asarray([2, 0]))] == [
+            ("a", "c"),
+            ("a", "b"),
+        ]
+
+    def test_no_candidates_is_an_empty_table(self) -> None:
+        assert len(enumerate_pair_table([], threshold=0.5, linked={})) == 0
+        table = enumerate_pair_table(
+            [(_p("a"), _emb(0.0)), (_p("b"), _emb(1.5))], threshold=0.9, linked={}
+        )
+        assert list(table) == [] and table.truncated is False
+
+
+class TestMaxHits:
+    """The scan stops at ``max_hits`` and marks the result."""
+
+    def test_the_scan_stops_and_marks_the_result(self) -> None:
+        cands = [(_p(f"p{k}"), _emb(0.0)) for k in range(5)]
+        pairs = enumerate_candidate_pairs(cands, threshold=0.5, linked={}, max_hits=3)
+        assert len(pairs) == 3
+        assert pairs.truncated is True
+
+    def test_the_cap_counts_hits_across_blocks(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        import particles.operations.candidate_pairs as cp
+
+        monkeypatch.setattr(cp, "_BLOCK_ROWS", 2)
+        # Seven identical claims: blocks of 11, 7 and 3 hits. A cap of 15
+        # falls inside the second block.
+        cands = [(_p(f"p{k}"), _emb(0.0)) for k in range(7)]
+        pairs = enumerate_candidate_pairs(cands, threshold=0.5, linked={}, max_hits=15)
+        assert len(pairs) == 15
+        assert pairs.truncated is True
+        # A cap that lands exactly on a block's end stops there.
+        pairs = enumerate_candidate_pairs(cands, threshold=0.5, linked={}, max_hits=18)
+        assert len(pairs) == 18
+        assert pairs.truncated is True
+        assert len(enumerate_candidate_pairs(cands, threshold=0.5, linked={}, max_hits=22)) == 21
+
+    def test_a_scan_under_the_cap_is_not_truncated(self) -> None:
+        cands = [(_p(f"p{k}"), _emb(0.0)) for k in range(3)]
+        pairs = enumerate_candidate_pairs(cands, threshold=0.5, linked={}, max_hits=4)
+        assert len(pairs) == 3
+        assert pairs.truncated is False

@@ -379,6 +379,13 @@ def estimate_rot_run(
             f"{overhead} prompt-overhead tokens per extraction call "
             f"(benchmark_rot.estimate_*, extraction.estimate_prompt_overhead_tokens)"
         )
+        # a live run reads most of its extraction input from the
+        # prompt cache (about 1.1M tokens a world on 2026-11-08), which this
+        # projection prices at the full input rate.
+        est.assumptions.append(
+            "prompt-cache reads are not modelled: all extraction input is priced "
+            "at the full input rate"
+        )
     if arm in ("probe", "live"):
         est.probe_calls = int(events * cfg.estimate_probe_calls_per_update)
         est.probe_input_tokens = est.probe_calls * cfg.estimate_probe_input_tokens

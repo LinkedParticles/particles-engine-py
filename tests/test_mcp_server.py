@@ -187,6 +187,154 @@ class TestServerRegistration:
                 )
 
 
+_RARELY_CALLED = [
+    "particles_list",
+    "particle_search",
+    "subjects_list",
+    "subjects_search",
+    "subjects_show",
+    "list_taxonomies",
+    "list_corpus_entries",
+    "lint",
+    "quality_report",
+    "links_suggest",
+    "corpus_links_suggest",
+    "event_show",
+    "graph_view",
+]
+
+
+class TestBareTools:
+    """``mcp.bare_tools`` lists a tool by its first paragraphs; ``tool_help`` has the rest."""
+
+    @pytest.fixture(autouse=True)
+    def _bare(self) -> None:
+        from particles.config import get_config
+
+        get_config().mcp.bare_tools = list(_RARELY_CALLED)
+
+    @pytest.mark.asyncio
+    async def test_a_bare_tool_lists_no_argument_notes_and_points_at_tool_help(self) -> None:
+        from particles.mcp import build_server
+
+        tools = {t.name: t for t in await build_server().list_tools()}
+        bare = tools["graph_view"]
+        assert "Args:" not in (bare.description or "")
+        assert "Returns:" not in (bare.description or "")
+        assert (bare.description or "").endswith(
+            'Arguments and result: call tool_help(name="graph_view").'
+        )
+        # The schema an agent fills is untouched.
+        assert "subject_id" in bare.inputSchema["properties"]
+
+    @pytest.mark.asyncio
+    async def test_a_tool_that_is_not_named_is_listed_whole(self) -> None:
+        from particles.mcp import build_server
+
+        tools = {t.name: t for t in await build_server().list_tools()}
+        for name in ("query", "particle_show", "events_list"):
+            assert "Args:" in (tools[name].description or ""), name
+
+    @pytest.mark.asyncio
+    async def test_a_tool_with_no_manual_is_listed_whole(self) -> None:
+        """``quality_report`` has no ``Args:`` block, so there is nothing to move."""
+        from particles.mcp import build_server
+
+        tools = {t.name: t for t in await build_server().list_tools()}
+        assert "tool_help" not in (tools["quality_report"].description or "")
+
+    @pytest.mark.asyncio
+    async def test_tool_help_returns_the_whole_docstring(self) -> None:
+        import inspect
+
+        from particles.mcp import build_server
+        from particles.mcp.tools.graph import graph_view
+
+        result = await build_server().call_tool("tool_help", {"name": "graph_view"})
+        blocks = result[0] if isinstance(result, tuple) else result
+        assert blocks[0].text == inspect.getdoc(graph_view)
+
+    @pytest.mark.asyncio
+    async def test_tool_help_names_the_tools_for_an_unknown_name(self) -> None:
+        from particles.mcp import build_server
+
+        result = await build_server().call_tool("tool_help", {"name": "nope"})
+        blocks = result[0] if isinstance(result, tuple) else result
+        assert "No tool named 'nope'" in blocks[0].text
+        assert "graph_view" in blocks[0].text
+
+    @pytest.mark.asyncio
+    async def test_the_compiled_default_lists_every_tool_whole(self) -> None:
+        import inspect
+
+        from particles.config import McpConfig, get_config
+        from particles.mcp import build_server
+        from particles.mcp.server import _TOOL_REGISTRATION_ORDER, SERVER_INSTRUCTIONS
+
+        get_config().mcp.bare_tools = McpConfig().bare_tools
+        assert get_config().mcp.bare_tools == []
+        server = build_server()
+        tools = {t.name: t for t in await server.list_tools()}
+        assert "tool_help" not in tools
+        for fn in _TOOL_REGISTRATION_ORDER:
+            assert inspect.cleandoc(tools[fn.__name__].description or "") == inspect.getdoc(fn)
+        assert server.instructions == SERVER_INSTRUCTIONS
+
+    @pytest.mark.asyncio
+    async def test_the_instructions_mention_tool_help_when_a_tool_is_bare(self) -> None:
+        from particles.mcp import build_server
+
+        assert "tool_help" in (build_server().instructions or "")
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_name_is_skipped_with_a_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from particles.config import get_config
+        from particles.mcp import build_server
+
+        get_config().mcp.bare_tools = ["lint", "no_such_tool"]
+        with caplog.at_level("WARNING", logger="particles.mcp.server"):
+            tools = {t.name: t for t in await build_server().list_tools()}
+        assert "no_such_tool" in caplog.text
+        assert "tool_help" in (tools["lint"].description or "")
+        assert "Args:" in (tools["graph_view"].description or "")
+
+    @pytest.mark.asyncio
+    async def test_a_write_tool_named_while_writes_are_off_earns_no_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from particles.config import get_config
+        from particles.mcp import build_server
+
+        get_config().mcp.bare_tools = ["lint", "particle_assert"]
+        with caplog.at_level("WARNING", logger="particles.mcp.server"):
+            tools = {t.name for t in await build_server().list_tools()}
+        assert "particle_assert" not in tools
+        assert "particle_assert" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_write_tool_is_listed_whole_unless_named(self) -> None:
+        from particles.config import get_config
+        from particles.db import DEFAULT_STORE
+        from particles.mcp import build_server
+
+        get_config().mcp.write.enabled_stores = [DEFAULT_STORE]
+        tools = {t.name: t for t in await build_server().list_tools()}
+        assert "Args:" in (tools["particle_assert"].description or "")
+        result = await build_server().call_tool("tool_help", {"name": "particle_assert"})
+        blocks = result[0] if isinstance(result, tuple) else result
+        assert "Args:" in blocks[0].text
+
+    def test_split_manual_cuts_at_the_first_section_header(self) -> None:
+        from particles.mcp.menu import split_manual
+
+        menu, manual = split_manual("One line.\n\nMore.\n\nArgs:\n    x: a thing.\n")
+        assert menu == "One line.\n\nMore."
+        assert manual == "Args:\n    x: a thing."
+        assert split_manual("No sections here.") == ("No sections here.", "")
+
+
 class TestSubjectsTools:
     @pytest.mark.asyncio
     async def test_subjects_list_returns_inserted_subjects(self, db_session: AsyncSession) -> None:
@@ -957,6 +1105,73 @@ class TestGraphView:
         # No engine configured → no deep link (the stdio install has no HTTP
         # server; the url field is additive, never assumed).
         assert "url" not in result
+
+    @pytest.mark.asyncio
+    async def test_graph_view_returns_the_overview_past_the_node_cap(
+        self, db_session: AsyncSession
+    ) -> None:
+        """The tool's `view` defaults to `auto`: a neighbourhood the
+        node cap would cut comes back as counted parts, a small one as subjects."""
+        from particles.mcp import build_server
+        from particles.store.particle_store import insert_particle
+        from particles.store.subject_store import insert_subject
+
+        hub = Subject(id=str(uuid.uuid4()), canonical_name="Hub", asserted_by="test")
+        spokes = [
+            Subject(id=str(uuid.uuid4()), canonical_name=f"Spoke {n}", asserted_by="test")
+            for n in range(3)
+        ]
+        for s in (hub, *spokes):
+            await insert_subject(db_session, s)
+        for s in spokes:
+            await insert_particle(
+                db_session,
+                _make_particle(content=f"Hub uses {s.canonical_name}.", subject_ids=[hub.id, s.id]),
+            )
+        await db_session.commit()
+
+        server = build_server()
+        small = await _call_tool(server, "graph_view", {"subject_id": hub.id})
+        assert small["view"] == "subjects" and len(small["nodes"]) == 4
+        capped = await _call_tool(server, "graph_view", {"subject_id": hub.id, "max_nodes": 2})
+        assert capped["view"] == "groups"
+        assert [n["subject_id"] for n in capped["nodes"]] == [hub.id]
+        assert sum(g["member_count"] for g in capped["groups"]) == 3
+        # Asking for subjects keeps the capped render and its disclosure.
+        forced = await _call_tool(
+            server, "graph_view", {"subject_id": hub.id, "max_nodes": 2, "view": "subjects"}
+        )
+        assert forced["view"] == "subjects" and len(forced["nodes"]) == 2
+        assert any("graph.max_nodes" in line for line in forced["disclosures"])
+        # A part opens with the address the overview gave.
+        part = capped["groups"][0]
+        opened = await _call_tool(
+            server,
+            "graph_view",
+            {"subject_id": hub.id, "part": part["part"], "part_kind": part["kind"]},
+        )
+        assert opened["view"] == "subjects"
+        assert {n["subject_id"] for n in opened["nodes"]} == {hub.id, *(s.id for s in spokes)}
+        # The member list is the first few unless the caller asks for all,
+        # so an agent's opened part does not grow by default.
+        from particles.config import get_config
+
+        original = get_config().graph.group_members_listed
+        get_config().graph.group_members_listed = 2
+        try:
+            few = await _call_tool(
+                server, "graph_view", {"subject_id": hub.id, "part": part["part"]}
+            )
+            every = await _call_tool(
+                server,
+                "graph_view",
+                {"subject_id": hub.id, "part": part["part"], "members": "all"},
+            )
+        finally:
+            get_config().graph.group_members_listed = original
+        assert len(few["groups"][0]["members"]) == 2
+        assert len(every["groups"][0]["members"]) == 3
+        assert [n["text"] for n in every["notices"]] == every["disclosures"]
 
     @pytest.mark.asyncio
     async def test_projection_scope_opens_no_host_file_without_a_root(

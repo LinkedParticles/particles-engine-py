@@ -12,10 +12,10 @@ this table is the L2 layer that survives between processes.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 
-from sqlalchemy import DateTime, String, Text
+from sqlalchemy import DateTime, String, Text, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -33,6 +33,20 @@ class WikidataLabelRow(Base):
 async def get_label(session: AsyncSession, qid: str) -> str | None:
     row = await session.get(WikidataLabelRow, qid)
     return row.label if row else None
+
+
+async def get_labels(session: AsyncSession, qids: Iterable[str]) -> dict[str, str]:
+    """The cached labels of ``qids``; an id with no row is absent."""
+    wanted = sorted(set(qids))
+    found: dict[str, str] = {}
+    for start in range(0, len(wanted), 500):
+        chunk = wanted[start : start + 500]
+        stmt = select(WikidataLabelRow.qid, WikidataLabelRow.label).where(
+            WikidataLabelRow.qid.in_(chunk)
+        )
+        for qid, label in (await session.execute(stmt)).all():
+            found[qid] = label
+    return found
 
 
 async def set_label(session: AsyncSession, qid: str, label: str) -> None:

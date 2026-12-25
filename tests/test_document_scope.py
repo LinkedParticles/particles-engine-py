@@ -30,7 +30,8 @@ from particles.core.schema import (
 )
 from particles.core.scoring.confidence import CalibrationSource
 from particles.core.status import Status
-from particles.extraction.general import _build_extract_prompt, _parse_extraction_response
+from particles.extraction.components import assemble_prompt
+from particles.extraction.general import _parse_extraction_response, extract_prompt_components
 from particles.extraction.scope import (
     SCOPE_ACTION_KEY,
     SCOPE_ACTION_OBSERVE,
@@ -73,7 +74,9 @@ class TestIsExcludedDocumentMeta:
 
 class TestBuildExtractPrompt:
     def test_scope_clause_present_when_enabled(self) -> None:
-        prompt = _build_extract_prompt(scope_enabled=True, modality_enabled=False)
+        prompt = assemble_prompt(
+            extract_prompt_components(scope_enabled=True, modality_enabled=False)
+        )
         assert "DOCUMENT_META" in prompt
         assert '"scope"' in prompt
         # F3: the source is now fenced in the user turn, so the trusted prompt
@@ -85,7 +88,9 @@ class TestBuildExtractPrompt:
         )
 
     def test_scope_clause_absent_when_disabled(self) -> None:
-        prompt = _build_extract_prompt(scope_enabled=False, modality_enabled=False)
+        prompt = assemble_prompt(
+            extract_prompt_components(scope_enabled=False, modality_enabled=False)
+        )
         assert "DOCUMENT_META" not in prompt
         assert '"scope"' not in prompt
         assert "SOURCE TEXT:" not in prompt

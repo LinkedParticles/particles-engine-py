@@ -36,15 +36,16 @@ import hashlib
 import logging
 import math
 import re
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, computed_field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from particles.config import TokenPrice, get_config, lookup_by_model
+from particles import egress
+from particles.config import ProviderSelection, TokenPrice, get_config, lookup_by_model
 from particles.core.contradiction_disclosure import census_sides, group_pairs
 from particles.core.ladders import WITHHELD_REASONS
 from particles.core.progress import ProgressEvent
@@ -63,7 +64,13 @@ from particles.db import store_is_in_memory
 from particles.ingest.absence import absences_last
 from particles.ingest.ladder_shell import rung_tally
 from particles.llm.errors import AccountLevelLLMError, describe_account_level_failure
-from particles.llm.usage import LLMUsage, format_usd, render_usage_line, track_usage
+from particles.llm.usage import (
+    LLMUsage,
+    UsageAccumulator,
+    format_usd,
+    render_usage_line,
+    track_usage,
+)
 from particles.operations._llm import (
     llm_circuit_open,
     llm_failure_count,
@@ -86,6 +93,7 @@ from particles.store.particle_store import (
 
 if TYPE_CHECKING:
     from particles.ingest.pipeline import SnapshotOutcome
+    from particles.operations.extract_run import BudgetGate
 
 log = logging.getLogger(__name__)
 
@@ -105,6 +113,9 @@ class AuditCost(BaseModel):
     expected_low_usd: float
     expected_high_usd: float
     ceiling_usd: float
+    #: The subject-resolution calls' part of the high end and the ceiling
+    #: (none of the low end), so the estimate can say what share they are.
+    resolution_usd: float = 0.0
 
 
 def price_range(
@@ -121,6 +132,9 @@ def price_range(
     verify_input_tokens: int = 0,
     verify_output_tokens: int = 0,
     verify_price: TokenPrice | None = None,
+    resolution_input_tokens: int = 0,
+    resolution_output_tokens: int = 0,
+    resolution_price: TokenPrice | None = None,
 ) -> AuditCost | None:
     """Price the audit's token projection, or ``None`` when any spending model is unpriced.
 
@@ -128,16 +142,19 @@ def price_range(
     and the ceiling add the retries' re-sent input and every probe. The probe
     tokens are the audit cap plus the expected §6.6 probes, so the expected
     range spans no probes (low) to all of them (high). The second readings of
-    flagged contradictions are priced the same way: none (low) to
-    every one spent (high). A partial figure would read as a total, so a single
-    unpriced component that is actually spent on prices nothing.
+    flagged contradictions and the subject-resolution calls
+    are priced the same way: none (low) to every one spent (high).
+    A partial figure would read as a total, so a single unpriced component
+    that is actually spent on prices nothing.
     """
     probes_spent = probe_input_tokens > 0 or probe_output_tokens > 0
     verify_spent = verify_input_tokens > 0 or verify_output_tokens > 0
+    resolution_spent = resolution_input_tokens > 0 or resolution_output_tokens > 0
     if (
         extraction_price is None
         or (probes_spent and probe_price is None)
         or (verify_spent and verify_price is None)
+        or (resolution_spent and resolution_price is None)
     ):
         return None
 
@@ -155,11 +172,18 @@ def price_range(
         probes += (
             verify_input_tokens * verify_price.input + verify_output_tokens * verify_price.output
         ) / 1_000_000
+    resolution = 0.0
+    if resolution_price is not None:
+        resolution = (
+            resolution_input_tokens * resolution_price.input
+            + resolution_output_tokens * resolution_price.output
+        ) / 1_000_000
     with_retries = input_tokens + retry_input_tokens
     return AuditCost(
         expected_low_usd=_extraction(input_tokens, output_tokens_low),
-        expected_high_usd=_extraction(with_retries, output_tokens_high) + probes,
-        ceiling_usd=_extraction(with_retries, output_tokens_ceiling) + probes,
+        expected_high_usd=_extraction(with_retries, output_tokens_high) + probes + resolution,
+        ceiling_usd=_extraction(with_retries, output_tokens_ceiling) + probes + resolution,
+        resolution_usd=resolution,
     )
 
 
@@ -177,7 +201,12 @@ class AuditEstimate(BaseModel):
     that whole first budget plus a retry at ``extraction.retry_max_tokens``.
     Contradiction probes are density-dependent, so they enter the dollar range
     as zero to the audit cap (``audit.max_contradiction_probes``) plus the
-    expected §6.6 probes the extraction pipeline makes.
+    expected §6.6 probes the extraction pipeline makes. So do the
+    subject-resolution calls the pipeline makes for ambiguous names:
+    zero to ``audit.estimate_resolution_calls_per_1k_output_tokens``
+    times the high end's extraction output, counted over the reply each call
+    keeps and only for sources that may reach the judge
+    (:func:`resolves_subjects`), none when no name can (:func:`resolution_off`).
     """
 
     entries: int = 0
@@ -233,13 +262,23 @@ class AuditEstimate(BaseModel):
     verify_model: str = ""
     verify_input_tokens: int = 0
     verify_output_tokens: int = 0
-    #: Expected wall time in seconds: every call, retries, probes and second
-    #: readings included, in turn.
+    #: Subject-resolution calls at the high end: the Wikidata judge
+    #: asked about ambiguous names while extraction resolves the subjects of
+    #: new claims, priced on ``llm.subject_resolution``. 0 when no name can
+    #: reach the judge, and ``resolution_off`` then says why.
+    resolution_calls: int = 0
+    resolution_model: str = ""
+    resolution_input_tokens: int = 0
+    resolution_output_tokens: int = 0
+    resolution_off: str = ""
+    #: Expected wall time in seconds: every call, retries, probes, second
+    #: readings and subject-resolution calls included, in turn.
     wall_seconds: float = 0.0
     #: List prices used, ``None`` for an unpriced model.
     extraction_price: TokenPrice | None = None
     probe_price: TokenPrice | None = None
     verify_price: TokenPrice | None = None
+    resolution_price: TokenPrice | None = None
     #: ``None`` when a model that would be spent on has no price entry.
     cost: AuditCost | None = None
     #: ``provider:model (llm.<purpose>)`` for each unpriced model.
@@ -315,6 +354,21 @@ class ExtractionCall:
     #: Scale on the per-character output rate for the call's source type
     #: (:func:`output_density`).
     density: float = 1.0
+    #: Whether the pipeline may ask the subject-resolution judge about the
+    #: names this call's claims bring (:func:`resolves_subjects`).
+    resolves_subjects: bool = True
+
+
+def resolves_subjects(source_type: object) -> bool:
+    """Whether extracting a source of ``source_type`` may call the subject-resolution judge.
+
+    A type in ``subjects.skip_live_authorities_source_types`` (transcripts and
+    journals by default) never asks Wikidata, so its names never reach the
+    judge. An unknown type may.
+    """
+    if not isinstance(source_type, str):
+        return True
+    return source_type not in get_config().subjects.skip_live_authorities_source_types
 
 
 def output_density(source_type: object) -> float:
@@ -361,22 +415,48 @@ def _overflow_probability(expected: float, spread: float, max_tokens: int) -> fl
     return (high - max_tokens) / (high - low)
 
 
-def estimate_extraction(char_counts: Sequence[int], *, already_captured: int = 0) -> AuditEstimate:
+def resolution_off() -> str:
+    """Why extraction would make no subject-resolution call, or ``""`` when it may.
+
+    The judge is asked only under ``subjects.wikidata_candidate_selection``
+    ``llm_judge``, and only about the candidates a Wikidata search returned,
+    so a posture that refuses the Wikidata host leaves it nothing to judge.
+    """
+    selection = get_config().subjects.wikidata_candidate_selection
+    if selection != "llm_judge":
+        return f"subjects.wikidata_candidate_selection is {selection}"
+    if not egress.allows(*egress.WIKIDATA_HOST):
+        return "network.egress refuses www.wikidata.org"
+    return ""
+
+
+def estimate_extraction(
+    char_counts: Sequence[int],
+    *,
+    already_captured: int = 0,
+    resolves: Sequence[bool] | None = None,
+) -> AuditEstimate:
     """Estimate extraction LLM calls, tokens, dollars, and wall time for texts of these sizes.
 
     ``char_counts`` are the sources the run will extract (``plan_extraction``
     sizes them and drops what is already captured); ``already_captured`` is
     how many harvested entries it skips, disclosed beside the count.
+    ``resolves``, aligned with ``char_counts``, says which sources may call
+    the subject-resolution judge (:func:`resolves_subjects`); every one may
+    when it is omitted.
     """
+    if resolves is not None and len(resolves) != len(char_counts):
+        raise ValueError("resolves must have one entry per char count")
     entries = 0
     unread_chars = 0
     calls: list[ExtractionCall] = []
-    for n in char_counts:
+    for i, n in enumerate(char_counts):
         if n <= 0:
             continue
         entries += 1
         sizes = chunk_sizes(n)
-        calls.extend(ExtractionCall(chars=size) for size in sizes)
+        resolving = True if resolves is None else resolves[i]
+        calls.extend(ExtractionCall(chars=size, resolves_subjects=resolving) for size in sizes)
         unread_chars += n - sum(sizes)
     return estimate_extraction_calls(
         calls, entries=entries, unread_chars=unread_chars, already_captured=already_captured
@@ -404,6 +484,7 @@ def estimate_extraction_calls(
     extraction_sel = config.llm.for_purpose("extraction")
     probe_sel = config.llm.for_purpose("semantic_lint")
     verify_sel = config.llm.for_purpose("verification")
+    resolution_sel = config.llm.for_purpose("subject_resolution")
     output_model = extraction_output_model(extraction_sel.provider, extraction_sel.model)
     spread = audit_cfg.estimate_output_spread
     retry_enabled = cfg.retry_max_tokens > cfg.max_tokens
@@ -496,23 +577,49 @@ def estimate_extraction_calls(
     )
     verify_input = verify_cap * audit_cfg.estimate_verify_input_tokens
     verify_output = verify_cap * audit_cfg.estimate_verify_output_tokens
+    # The judge is asked once per ambiguous name the new claims bring, so the
+    # calls follow the claims written: a rate per extraction output token, at
+    # the high end of the band, over the reply each call keeps (a cut first
+    # reply is billed but its claims are written again by the retry) and only
+    # for the calls whose source may reach the judge.
+    resolving = [call for call in planned if call.resolves_subjects]
+    off = resolution_off() if resolving else ""
+    final_budget = max(cfg.max_tokens, cfg.retry_max_tokens)
+    claims_output = sum(
+        min(output_model.expected(c.chars, c.density) * (1 + spread), final_budget)
+        for c in resolving
+    )
+    resolution_calls = (
+        0
+        if off or not resolving
+        else math.ceil(
+            claims_output * audit_cfg.estimate_resolution_calls_per_1k_output_tokens / 1000
+        )
+    )
+    resolution_input = resolution_calls * audit_cfg.estimate_resolution_input_tokens
+    resolution_output = resolution_calls * audit_cfg.estimate_resolution_output_tokens
 
     wall_seconds = (
         expected_out / audit_cfg.estimate_extraction_output_tokens_per_second
-        + probes * audit_cfg.estimate_seconds_per_probe
+        + (probes + resolution_calls) * audit_cfg.estimate_seconds_per_probe
         + verify_cap * audit_cfg.estimate_seconds_per_verification
     )
 
     extraction_price = config.llm.price_for(extraction_sel)
     probe_price = config.llm.price_for(probe_sel)
     verify_price = config.llm.price_for(verify_sel)
+    resolution_price = config.llm.price_for(resolution_sel)
     unpriced: list[str] = []
-    if extraction_price is None and calls:
-        unpriced.append(f"{extraction_sel.provider}:{extraction_sel.model} (llm.extraction)")
-    if probe_price is None and probes and probe_sel != extraction_sel:
-        unpriced.append(f"{probe_sel.provider}:{probe_sel.model} (llm.semantic_lint)")
-    if verify_price is None and verify_cap and verify_sel not in (extraction_sel, probe_sel):
-        unpriced.append(f"{verify_sel.provider}:{verify_sel.model} (llm.verification)")
+    listed: list[ProviderSelection] = []
+    for selection, price, spent, purpose in (
+        (extraction_sel, extraction_price, calls, "extraction"),
+        (probe_sel, probe_price, probes, "semantic_lint"),
+        (verify_sel, verify_price, verify_cap, "verification"),
+        (resolution_sel, resolution_price, resolution_calls, "subject_resolution"),
+    ):
+        if price is None and spent and selection not in listed:
+            listed.append(selection)
+            unpriced.append(f"{selection.provider}:{selection.model} (llm.{purpose})")
 
     return AuditEstimate(
         entries=entries,
@@ -543,10 +650,16 @@ def estimate_extraction_calls(
         verify_model=verify_sel.model,
         verify_input_tokens=verify_input,
         verify_output_tokens=verify_output,
+        resolution_calls=resolution_calls,
+        resolution_model=resolution_sel.model,
+        resolution_input_tokens=resolution_input,
+        resolution_output_tokens=resolution_output,
+        resolution_off=off,
         wall_seconds=wall_seconds,
         extraction_price=extraction_price,
         probe_price=probe_price,
         verify_price=verify_price,
+        resolution_price=resolution_price,
         cost=price_range(
             input_tokens=input_tokens,
             retry_input_tokens=retry_input,
@@ -560,6 +673,9 @@ def estimate_extraction_calls(
             verify_input_tokens=verify_input,
             verify_output_tokens=verify_output,
             verify_price=verify_price,
+            resolution_input_tokens=resolution_input,
+            resolution_output_tokens=resolution_output,
+            resolution_price=resolution_price,
         ),
         unpriced=unpriced,
     )
@@ -586,6 +702,9 @@ class ExtractionPlan:
 
     char_counts: list[int]
     already_captured: int
+    #: Aligned with ``char_counts``: whether each source may call the
+    #: subject-resolution judge (:func:`resolves_subjects`).
+    resolves: list[bool] = field(default_factory=list)
 
 
 def extraction_chars(text: str, prior: PriorCapture | None) -> int:
@@ -610,18 +729,23 @@ def extraction_chars(text: str, prior: PriorCapture | None) -> int:
 
 
 async def plan_extraction(
-    session: AsyncSession, sources: Sequence[tuple[str, str]]
+    session: AsyncSession,
+    sources: Sequence[tuple[str, str]],
+    source_types: Sequence[str] | None = None,
 ) -> ExtractionPlan:
     """Size what a harvest of ``(uri_r, text)`` sources will extract, before depositing it.
 
     ``run_memory_audit`` extracts only the PENDING snapshots of the harvested
     entries, so an unchanged file whose snapshot is COMPLETE costs nothing and
     is counted in ``already_captured`` instead (read-only; nothing is written).
+    ``source_types``, aligned with ``sources``, decides which of them may call
+    the subject-resolution judge; every one may when it is omitted.
     """
     collapse = get_config().extraction.collapse_superseded_pending
     counts: list[int] = []
+    resolves: list[bool] = []
     skipped = 0
-    for uri_r, text in sources:
+    for index, (uri_r, text) in enumerate(sources):
         prior: PriorCapture | None = None
         entry = await get_entry_by_uri(session, uri_r)
         snaps = await list_snapshots_for_entry(session, entry.entry_id) if entry else []
@@ -652,9 +776,12 @@ async def plan_extraction(
         chars = extraction_chars(text, prior)
         if chars > 0:
             counts.append(chars)
+            resolves.append(
+                True if source_types is None else resolves_subjects(source_types[index])
+            )
         else:
             skipped += 1
-    return ExtractionPlan(char_counts=counts, already_captured=skipped)
+    return ExtractionPlan(char_counts=counts, already_captured=skipped, resolves=resolves)
 
 
 def _per_mtok(price: TokenPrice) -> str:
@@ -730,8 +857,28 @@ def render_cost(estimate: AuditEstimate) -> str:
         prices += (
             f", second readings at {estimate.verify_model} ({_per_mtok(estimate.verify_price)})"
         )
+    if (
+        estimate.resolution_calls
+        and estimate.resolution_price is not None
+        and (
+            estimate.resolution_model != estimate.extraction_model
+            or estimate.resolution_price != estimate.extraction_price
+        )
+    ):
+        prices += (
+            f", subject resolution at {estimate.resolution_model} "
+            f"({_per_mtok(estimate.resolution_price)})"
+        )
+    share = ""
+    if estimate.resolution_calls and cost.expected_high_usd > 0:
+        percent = round(100 * cost.resolution_usd / cost.expected_high_usd)
+        share = (
+            f" Of the high end, {format_usd(cost.resolution_usd)} ({percent}%) is "
+            f"{estimate.resolution_calls} subject-resolution call(s) on "
+            f"{estimate.resolution_model}."
+        )
     return (
-        f"Cost: {expected} at {prices}. "
+        f"Cost: {expected} at {prices}.{share} "
         "Actual cost depends on output length. This is an estimate from list price; "
         "prompt-cache and batch discounts are not applied."
     )
@@ -776,7 +923,8 @@ def render_estimate(estimate: AuditEstimate) -> str:
             f"(audit.max_contradiction_verifications)."
             if estimate.verify_cap
             else "."
-        ),
+        )
+        + _resolution_clause(estimate),
         render_cost(estimate),
     ]
     elapsed = time_summary(estimate)
@@ -794,8 +942,9 @@ def render_estimate(estimate: AuditEstimate) -> str:
         lines.append(
             timing + f"~{audit_cfg.estimate_extraction_output_tokens_per_second:g} output tokens a "
             f"second for extraction and ~{audit_cfg.estimate_seconds_per_probe:g} s per probe "
-            f"(audit.estimate_extraction_output_tokens_per_second, "
-            f"audit.estimate_seconds_per_probe)"
+            + ("or subject-resolution call " if estimate.resolution_calls else "")
+            + "(audit.estimate_extraction_output_tokens_per_second, "
+            "audit.estimate_seconds_per_probe)"
             + (
                 f", ~{audit_cfg.estimate_seconds_per_verification:g} s per second reading "
                 f"(audit.estimate_seconds_per_verification)."
@@ -831,12 +980,36 @@ def render_estimate(estimate: AuditEstimate) -> str:
         + (
             f"; up to {estimate.verify_cap} second reading(s) of flagged contradictions at "
             f"~{audit_cfg.estimate_verify_input_tokens} in / "
-            f"{audit_cfg.estimate_verify_output_tokens} out tokens each."
+            f"{audit_cfg.estimate_verify_output_tokens} out tokens each"
             if estimate.verify_cap
+            else ""
+        )
+        + (
+            f"; up to {estimate.resolution_calls} subject-resolution call(s) at "
+            f"~{audit_cfg.estimate_resolution_input_tokens} in / "
+            f"{audit_cfg.estimate_resolution_output_tokens} out tokens each "
+            "(audit.estimate_resolution_input_tokens, estimate_resolution_output_tokens)."
+            if estimate.resolution_calls
             else "."
         )
     )
     return "\n".join(lines)
+
+
+def _resolution_clause(estimate: AuditEstimate) -> str:
+    """The estimate's sentence on subject-resolution calls, or why there are none."""
+    if estimate.resolution_calls:
+        rate = get_config().audit.estimate_resolution_calls_per_1k_output_tokens
+        return (
+            f" Up to {estimate.resolution_calls} subject-resolution call(s) on "
+            f"{estimate.resolution_model} (llm.subject_resolution) while extraction "
+            f"resolves the names in new claims: one per ambiguous name, at "
+            f"~{rate:g} per 1,000 extraction output tokens "
+            "(audit.estimate_resolution_calls_per_1k_output_tokens)."
+        )
+    if estimate.resolution_off and estimate.estimated_llm_calls:
+        return f" No subject-resolution calls: {estimate.resolution_off}."
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -894,12 +1067,30 @@ class AuditReport(BaseModel):
     # counts the snapshots it left PENDING, including the one that hit it.
     extraction_stopped_reason: str | None = None
     extraction_untried: int = 0
+    # ``--budget-usd``, the stop. ``extraction_budget_left``
+    # counts the snapshots the budget left PENDING (0 when it never bound);
+    # ``extraction_spent_usd`` is the extraction phase's metered spend at list
+    # price, and the finish figures price what is left on the extraction model.
+    extraction_budget_usd: float | None = None
+    extraction_budget_left: int = 0
+    extraction_budget_left_chars: int = 0
+    extraction_spent_usd: float | None = None
+    extraction_finish_low_usd: float | None = None
+    extraction_finish_high_usd: float | None = None
     # Store-level counts (the get_quality_report header).
     beliefs: int = 0
     subjects: int = 0
     snapshots_failed: int = 0
     # The census: complete per-kind counts + leverage-ranked exemplars.
     buckets: list[AuditBucket] = Field(default_factory=list)
+    # the subjectless beliefs whose card carries a suggested
+    # subject, each counted once. They are among the no-subject counts above,
+    # and are what `particles subjects relink-gated` would link.
+    subjects_suggested: int = 0
+    # the subjectless beliefs no card asks about, as reporting
+    # only their session's moment under an admitted stamp. Counted in the
+    # no-subject count with the rest, and named in its clause.
+    subjects_session_bound: int = 0
     # ``--judge``: duplicate pairs carry LLM_JUDGE verdicts and the
     # label upgrades to "verified duplicates".
     judged: bool = False
@@ -1001,11 +1192,12 @@ class AuditReport(BaseModel):
     def complete(self) -> bool:
         """False when the audit did less than asked.
 
-        Three causes, each disclosed on its own: the semantic phase was skipped
+        Four causes, each disclosed on its own: the semantic phase was skipped
         (the contradiction check did not run), a harvested file produced no
         beliefs because its extraction failed (the census never saw what it
-        says), or extraction stopped on an account-level LLM failure and left
-        the rest of the harvest untried. The structural findings
+        says), extraction stopped on an account-level LLM failure and left
+        the rest of the harvest untried, or the ``--budget-usd``
+        stop left it untried. The structural findings
         still stand. The CLI turns this into its exit status and headline, and
         ``--format json`` carries it next to ``semantic_skip_reason`` and
         ``extraction_failed_files``.
@@ -1014,6 +1206,7 @@ class AuditReport(BaseModel):
             not self.semantic_skipped
             and not self.extraction_failures
             and self.extraction_stopped_reason is None
+            and not self.extraction_budget_left
         )
 
     @computed_field  # type: ignore[prop-decorator]
@@ -1078,8 +1271,16 @@ _BUCKET_ORDER: tuple[CardKind, ...] = (
     CardKind.BROKEN_PROVENANCE,
     CardKind.FAILED_SNAPSHOTS,
     CardKind.RANK_LIFT,
+    CardKind.UPDATE_STARVED,
     CardKind.REFUSED_SNAPSHOTS,
+    CardKind.RETRACTED_RESTATEMENT,
+    CardKind.UNEXAMINED_RELIANCE,
 )
+
+
+def count_suggested(cards: Sequence[CurationCard]) -> int:
+    """The beliefs carrying a suggested subject in this collection, each once."""
+    return len({pid for card in cards for pid, names in card.suggested_subjects.items() if names})
 
 
 def build_buckets(cards: Sequence[CurationCard], exemplars_per_class: int) -> list[AuditBucket]:
@@ -1098,9 +1299,10 @@ def build_buckets(cards: Sequence[CurationCard], exemplars_per_class: int) -> li
             for card in group:
                 for basis in card.contested_bases or ():
                     bases[basis] = bases.get(basis, 0) + 1
-        # A batch card or a source card is one card
-        # over many beliefs; the census counts the beliefs, so folding orphans
-        # into it never shrinks the count.
+        # A source card is one card over many beliefs, as the
+        # batch card of an older collection was; the census
+        # counts the beliefs, so folding orphans into it never shrinks the
+        # count.
         count = (
             sum(len(c.particle_ids) for c in group)
             if kind in (CardKind.GATED_SUBJECTS, CardKind.SUBJECTLESS_SOURCE)
@@ -1237,6 +1439,58 @@ class _ReadSlot:
             self._slots.release()
 
 
+@dataclass
+class ExtractionBudget:
+    """The audit's ``--budget-usd`` stop, asked before each extraction call is sent.
+
+    The decision is the extract verb's: ``gate`` is its
+    :class:`~particles.operations.extract_run.BudgetGate`, which scales each
+    snapshot's high-end estimate by the run's observed total-over-extraction
+    ratio and asks ``decide_spend``. What a concurrent loop adds is the
+    reservation: a snapshot admitted but not yet settled has spent little of
+    what it will, so its scaled estimate counts as spent until it settles.
+    Calls already in flight therefore cannot carry the run past the budget
+    together. A settled snapshot's spend is then the meter's. A snapshot's own
+    measured spend and its reservation overlap while it runs, which only makes
+    the check stricter.
+
+    Once one snapshot is refused, every later one is too, so what is left is
+    the tail of the read order and no later generation of an entry is read
+    before an earlier one. An absence costs nothing and is always admitted.
+    """
+
+    gate: BudgetGate
+    #: Each snapshot's high-end extraction estimate in US$, ``None`` unpriced.
+    estimates: Mapping[str, float | None]
+    usage: UsageAccumulator
+    absent: frozenset[str] = frozenset()
+    reserved: dict[str, float] = field(default_factory=dict)
+    #: Snapshots the budget refused, in refusal order.
+    left: list[str] = field(default_factory=list)
+    stopped: bool = False
+
+    def admit(self, snapshot_id: str) -> bool:
+        """Whether ``snapshot_id``'s extraction may be sent now; a refusal is recorded."""
+        if snapshot_id in self.absent:
+            return True
+        if not self.stopped:
+            so_far = self.usage.snapshot()
+            self.gate.observe(so_far)
+            estimate = self.estimates.get(snapshot_id)
+            spent = so_far.priced_cost_usd + sum(self.reserved.values())
+            if self.gate.allows(spent_usd=spent, estimate_usd=estimate):
+                if estimate is not None:
+                    self.reserved[snapshot_id] = estimate * self.gate.ratio
+                return True
+            self.stopped = True
+        self.left.append(snapshot_id)
+        return False
+
+    def settle(self, snapshot_id: str) -> None:
+        """``snapshot_id`` finished (or failed): its spend is now the meter's."""
+        self.reserved.pop(snapshot_id, None)
+
+
 # a token that carries a number or an ordinal: ``3``, ``0.81``,
 # ``#12``, ``v1.2``, ``3rd``, ``40%``, ``2026-09-25``, or a spelled-out one.
 _NUMBER_TOKEN_RE = re.compile(r"^[#v]?[+-]?\d[\d.,:/x×-]*(?:st|nd|rd|th|s|k|m|ms|h|d|%)?$")
@@ -1350,6 +1604,7 @@ async def _extract_concurrently(
     on_settled: Callable[[int, str, Sequence[object], SnapshotOutcome], None],
     on_failed: Callable[[int, str, str, str, Exception], None],
     on_untried: Callable[[str], None],
+    budget: ExtractionBudget | None = None,
 ) -> AccountLevelLLMError | None:
     """Extract ``pending`` with up to ``concurrency`` model calls at once.
 
@@ -1371,6 +1626,11 @@ async def _extract_concurrently(
     ``on_untried`` (in-flight calls that hit it too), and the error is
     returned. A stopped snapshot still waits its turn, so the writes that do
     land keep harvest order.
+
+    ``budget`` is asked once a snapshot holds a slot, right before
+    its call would be sent, so the check sees every call already in flight. A
+    snapshot it refuses is not sent, waits its turn like a stopped one, and
+    is recorded on the budget rather than passed to ``on_untried``.
     """
     from particles.db import session_scope
     from particles.operations.extract import SnapshotOutcome
@@ -1406,7 +1666,7 @@ async def _extract_concurrently(
                     async with slot:
                         # Checked once a slot is free, so no call is sent after
                         # a stop; the turn is waited for outside the slot.
-                        if not stopped:
+                        if not stopped and (budget is None or budget.admit(snapshot_id)):
                             written = await extract_snapshot(
                                 task_session,
                                 entry_id,
@@ -1418,7 +1678,8 @@ async def _extract_concurrently(
                             )
                     if written is None:
                         await _turn(i)
-                        on_untried(label)
+                        if budget is None or snapshot_id not in budget.left:
+                            on_untried(label)
                         return
                     # A snapshot skipped before its read never took its turn.
                     await _turn(i)
@@ -1435,6 +1696,8 @@ async def _extract_concurrently(
                 else:
                     on_settled(i + 1, label, written, outcome)
         finally:
+            if budget is not None:
+                budget.settle(snapshot_id)
             done[i].set()
 
     async with asyncio.TaskGroup() as group:
@@ -1459,6 +1722,7 @@ async def run_memory_audit(
     agent_id: str = "audit",
     on_progress: ProgressCallback | None = None,
     contradiction_scope: Literal["harvested", "store"] = "store",
+    budget_usd: float | None = None,
 ) -> AuditReport:
     """Extract the harvested entries, census the findings, assemble the report.
 
@@ -1488,6 +1752,12 @@ async def run_memory_audit(
     highest similarity within each — so a binding cap never starves the
     harvest's own pairs behind coincidental cross-store neighbours.
 
+    ``budget_usd`` is the extract verb's ``--budget-usd`` stop
+    over the extraction phase: a snapshot whose estimate would
+    carry the phase's spend past it is not sent, the run stops scheduling
+    there, and the report says what is left and its price. The census probes
+    that follow are bounded by ``audit.max_contradiction_probes``, not by it.
+
     Each run also records one ``CONSOLIDATION_RUN`` operator event
     (``actor: audit``) so the interactive audit contributes to —
     and its census deltas are readable from — the same delta chain the
@@ -1506,6 +1776,8 @@ async def run_memory_audit(
         held_labels: list[str] = []
         stopped: AccountLevelLLMError | None = None
         untried = 0
+        budget: ExtractionBudget | None = None
+        budget_finish: tuple[int, int, float | None, float | None] = (0, 0, None, None)
         if harvested_entry_ids:
             # Deferred import: the pipeline pulls the extractor registry / LLM
             # stack; load it only when there is something to extract (AGENTS.md
@@ -1549,8 +1821,29 @@ async def run_memory_audit(
             held_labels.extend(label for _, s, label in pending if s in held)
             absent = [a for (_, s, _), a in zip(pending, absent, strict=True) if s not in held]
             pending = [item for item in pending if item[1] not in held]
+            absent_ids = frozenset(s for (_, s, _), a in zip(pending, absent, strict=True) if a)
             # absences after the RESPONSE work, as every extract loop.
             pending = absences_last(pending, absent)
+            plan = None
+            if budget_usd is not None:
+                # Deferred import: extract_run imports this module (AGENTS.md
+                # deferred-import case 1).
+                from particles.operations.extract_run import (
+                    BudgetGate,
+                    PendingSnapshot,
+                    plan_run,
+                )
+
+                plan = await plan_run(
+                    session,
+                    [PendingSnapshot(e, s, absent=s in absent_ids) for e, s, _ in pending],
+                )
+                budget = ExtractionBudget(
+                    gate=BudgetGate(budget_usd),
+                    estimates=plan.high_usd,
+                    usage=usage,
+                    absent=absent_ids,
+                )
 
             def _settled(
                 index: int, label: str, written: Sequence[object], outcome: SnapshotOutcome
@@ -1625,9 +1918,12 @@ async def run_memory_audit(
                     on_settled=_settled,
                     on_failed=_failed,
                     on_untried=_untried,
+                    budget=budget,
                 )
             else:
                 for index, (entry_id, snapshot_id, label) in enumerate(pending, start=1):
+                    if budget is not None and not budget.admit(snapshot_id):
+                        continue
                     outcome = SnapshotOutcome()
                     try:
                         written = await extract_snapshot(
@@ -1651,6 +1947,9 @@ async def run_memory_audit(
                         await session.rollback()
                         _failed(index, entry_id, snapshot_id, label, exc)
                         continue
+                    finally:
+                        if budget is not None:
+                            budget.settle(snapshot_id)
                     _settled(index, label, written, outcome)
             if stopped is not None:
                 log.error(
@@ -1658,6 +1957,12 @@ async def run_memory_audit(
                     untried,
                     stopped,
                 )
+            if budget is not None and budget.left and plan is not None:
+                left = set(budget.left)
+                count, chars, rest = plan.remaining({s.snapshot_id for s in plan.snapshots} - left)
+                budget_finish = (count, chars, rest.low_usd, rest.high_usd)
+                log.info("audit: budget reached, %d snapshot(s) left pending", count)
+        extraction_spent = usage.snapshot().priced_cost_usd if budget_usd is not None else None
 
         # 2–3. Collect findings through the shared finder-normalization seam.
         duplicate_mode = SuggestMode.LLM_JUDGE if (judge and semantic) else SuggestMode.REPORT
@@ -1721,6 +2026,7 @@ async def run_memory_audit(
         failures_before = llm_failure_count()
         trips_before = llm_trip_count()
         withheld: dict[str, int | None] = {}
+        session_bound: list[str] = []
         cards = await collect_cards(
             session,
             semantic=semantic,
@@ -1728,6 +2034,7 @@ async def run_memory_audit(
             contradiction_probe=probe_control,
             duplicate_scope_ids=harvested_scope_ids,
             withheld=withheld,
+            session_bound=session_bound,
         )
         probe_failures = llm_failure_count() - failures_before
         # read the composed-badge set off the full collection, before
@@ -1806,10 +2113,18 @@ async def run_memory_audit(
                 describe_account_level_failure(stopped.cause) if stopped is not None else None
             ),
             extraction_untried=untried,
+            extraction_budget_usd=budget_usd,
+            extraction_budget_left=budget_finish[0],
+            extraction_budget_left_chars=budget_finish[1],
+            extraction_spent_usd=extraction_spent,
+            extraction_finish_low_usd=budget_finish[2],
+            extraction_finish_high_usd=budget_finish[3],
             beliefs=quality.active_particles,
             subjects=quality.total_subjects,
             snapshots_failed=quality.snapshots_failed,
             buckets=buckets,
+            subjects_suggested=count_suggested(cards),
+            subjects_session_bound=len(session_bound),
             judged=judge and semantic,
             duplicate_verdicts=verdict_counts,
             semantic_skipped=skipped,
@@ -1909,6 +2224,9 @@ def _incomplete_label(report: AuditReport) -> str:
     if report.extraction_stopped_reason is not None:
         n = report.extraction_untried
         causes.append(f"extraction stopped, {n} {_unit_noun(report, n)} untried")
+    if report.extraction_budget_left:
+        n = report.extraction_budget_left
+        causes.append(f"budget reached, {n} {_unit_noun(report, n)} untried")
     if report.extraction_failures:
         n = report.extraction_failures
         causes.append(f"{n} {_unit_noun(report, n)} not extracted")
@@ -1945,7 +2263,7 @@ def _extraction_lines(report: AuditReport) -> list[str]:
     """
     refused = report.extraction_refused_files + report.extraction_held_files
     attempted = report.extracted_snapshots + report.extraction_failures
-    stopped = report.extraction_stopped_reason is not None
+    stopped = report.extraction_stopped_reason is not None or report.extraction_budget_left > 0
     if not attempted and not refused and not stopped:
         return []
     held_lines = (
@@ -1961,6 +2279,12 @@ def _extraction_lines(report: AuditReport) -> list[str]:
         held_lines.append(
             f"    stopped: the LLM account is unavailable ({report.extraction_stopped_reason}), "
             f"so {n} {_unit_noun(report, n)} were not tried and are still pending"
+        )
+    if report.extraction_budget_left:
+        n = report.extraction_budget_left
+        held_lines.append(
+            f"    stopped: the budget was reached ({_budget_spend(report)} spent), so {n} "
+            f"{_unit_noun(report, n)} {_were(n)} not tried and {_are(n)} still pending"
         )
     if not attempted:
         head = (
@@ -1994,6 +2318,34 @@ def _extraction_lines(report: AuditReport) -> list[str]:
         )
     lines.extend(held_lines)
     return lines
+
+
+def _were(n: int) -> str:
+    return "was" if n == 1 else "were"
+
+
+def _are(n: int) -> str:
+    return "is" if n == 1 else "are"
+
+
+def _usd_or_unknown(value: float | None) -> str:
+    return "$?" if value is None else format_usd(value)
+
+
+def _budget_spend(report: AuditReport) -> str:
+    """``$1.20 of $3.00``: the extraction phase's spend against its budget."""
+    budget = _usd_or_unknown(report.extraction_budget_usd)
+    if report.extraction_spent_usd is None:
+        return budget
+    return f"{_usd_or_unknown(report.extraction_spent_usd)} of {budget}"
+
+
+def _finish_price(report: AuditReport) -> str:
+    """What reading the budget's remainder would cost, or why there is no figure."""
+    low, high = report.extraction_finish_low_usd, report.extraction_finish_high_usd
+    if high is None:
+        return "unpriced on the extraction model"
+    return f"about {_usd_or_unknown(low)}–{_usd_or_unknown(high)} at list price"
 
 
 def _count(n: int, singular: str, plural: str | None = None) -> str:
@@ -2196,16 +2548,31 @@ def render_audit_report(report: AuditReport) -> str:
     # --- Secondary line (only nonzero kinds; §5) ----------------------------
     also: list[str] = []
     uncited_n = report.count(CardKind.UNCITED_URL)
-    no_subject_n = report.count(CardKind.NO_SUBJECT) + report.count(CardKind.SUBJECTLESS_SOURCE)
+    no_subject_n = (
+        report.count(CardKind.NO_SUBJECT)
+        + report.count(CardKind.SUBJECTLESS_SOURCE)
+        + report.subjects_session_bound
+    )
     cascade_n = report.count(CardKind.RETRACTION_CASCADE)
     provenance_n = report.count(CardKind.BROKEN_PROVENANCE)
     if uncited_n:
         also.append(f"{uncited_n} cited sources never captured")
-    gated_n = report.count(CardKind.GATED_SUBJECTS)
-    if no_subject_n or gated_n:
-        line = f"{no_subject_n + gated_n} beliefs have no resolvable subject"
-        if gated_n:
-            line += f" ({gated_n} recoverable by `particles subjects relink-gated`)"
+    if no_subject_n:
+        line = f"{no_subject_n} beliefs have no resolvable subject"
+        notes: list[str] = []
+        if report.subjects_suggested:
+            # the beliefs whose card carries a suggested subject.
+            notes.append(
+                f"{report.subjects_suggested} recoverable by `particles subjects relink-gated`"
+            )
+        if report.subjects_session_bound:
+            # counted with the rest, and not asked about.
+            notes.append(
+                f"{report.subjects_session_bound} report only their session's moment "
+                "and are not asked for a subject"
+            )
+        if notes:
+            line += f" ({'; '.join(notes)})"
         also.append(line)
     if cascade_n:
         also.append(f"{cascade_n} beliefs depend on a retracted belief")
@@ -2270,6 +2637,16 @@ def render_audit_report(report: AuditReport) -> str:
             f"  Extraction stopped: the LLM account is unavailable, so {n} "
             f"{_unit_noun(report, n)} were not tried. They are still pending: re-run this "
             f"audit, or run 'particles extract --all-pending', once the account works."
+        )
+    if report.extraction_budget_left:
+        n = report.extraction_budget_left
+        lines.append("")
+        lines.append(
+            f"  Budget reached: spent {_budget_spend(report)} on extraction, so {n} "
+            f"{_unit_noun(report, n)} ({report.extraction_budget_left_chars:,} characters) "
+            f"{_were(n)} not tried. They stay pending and are not in query answers until read; "
+            f"finishing them is {_finish_price(report)}. Re-run this audit, with "
+            f"--budget-usd for the next part, or run 'particles extract --all-pending'."
         )
     if report.extraction_failures:
         n = report.extraction_failures

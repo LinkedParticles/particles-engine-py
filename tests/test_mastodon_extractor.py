@@ -245,26 +245,8 @@ class TestMastodonImporterUrls:
         # No handle until we fetch — None is the explicit signal.
         assert acct is None
 
-    def test_derive_fetch_instance_federation_safe(self) -> None:
-        """Exposes the routing decision as a public helper so operators can
-        confirm the importer is federation-aware before depositing."""
-        d = MastodonImporter()
-        assert (
-            d.derive_fetch_instance(
-                "https://fosstodon.org/@alice@mastodon.social/112345678901234567"
-            )
-            == "mastodon.social"
-        )
-        # Local view: viewing instance == home instance, so the fetch
-        # stays on the viewing host.
-        assert (
-            d.derive_fetch_instance("https://mastodon.social/@patio11/112345678901234567")
-            == "mastodon.social"
-        )
-
-    def test_derive_fetch_instance_returns_none_for_garbage(self) -> None:
-        d = MastodonImporter()
-        assert d.derive_fetch_instance("https://example.com/foo") is None
+    def test_parse_returns_none_for_garbage(self) -> None:
+        assert _parse_status_route("https://example.com/foo") is None
 
     # ----- primary_url -----
 
@@ -378,7 +360,7 @@ class TestMastodonImporterDeposit:
 
         snap = await get_snapshot(db_session, snapshot_id)  # type: ignore[arg-type]
         assert snap is not None
-        assert snap.author_id == "mastodon:patio11"
+        assert snap.author_id == "mastodon:patio11@mastodon.social"
         assert snap.content_published_at is not None
 
     @pytest.mark.asyncio

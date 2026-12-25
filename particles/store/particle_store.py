@@ -19,6 +19,7 @@ import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 import numpy as np
@@ -48,6 +49,7 @@ from particles.core.contradiction_disclosure import ORIGIN_KEY, is_census_record
 from particles.core.duplicate_key import content_hash
 from particles.core.fingerprint import context_fingerprint
 from particles.core.modality import OPERATOR_CLASSIFIER
+from particles.core.open_enum import decode_closed, known_values
 from particles.core.schema import (
     AssertionModality,
     CanonicalForm,
@@ -62,12 +64,13 @@ from particles.core.schema import (
     StructuredClaim,
     UncertaintyNature,
     ValidKind,
+    readable_structured_claim,
 )
 from particles.core.schema_version import major_prefix_range
 from particles.core.scoring.confidence import CalibrationSource
 from particles.core.status import Status, StatusReason, validate_born_demoted
 from particles.db import Base
-from particles.embeddings import EmbeddingProfile, get_embedding_model_id, get_embedding_profile
+from particles.embeddings import get_embedding_model_id
 from particles.extraction.incremental import register_carry_forward_lookup
 from particles.store.event_store import (
     EventRefKind,
@@ -265,9 +268,10 @@ class ParticleRow(Base):
     )
 
     def to_model(self) -> Particle:
+        form = decode_closed(CanonicalForm, self.canonical_form, "canonical_form")
         provenance = [
             ProvenanceRef(
-                type=ProvenanceRefType(p["type"]),
+                type=decode_closed(ProvenanceRefType, p["type"], "provenance.type"),
                 corpus_entry_id=p["corpus_entry_id"],
                 snapshot_id=p.get("snapshot_id"),
                 location=p.get("location"),
@@ -285,18 +289,22 @@ class ParticleRow(Base):
                 calibration_method=self.confidence_calibration_method,
                 calibration_ref=self.confidence_calibration_ref,
             ),
-            uncertainty_nature=UncertaintyNature(self.uncertainty_nature),
+            uncertainty_nature=decode_closed(
+                UncertaintyNature, self.uncertainty_nature, "uncertainty_nature"
+            ),
             provenance=provenance,
             asserted_by=self.asserted_by,
             asserted_at=self.asserted_at,
-            status=Status(self.status),
+            status=decode_closed(Status, self.status, "status"),
             status_reason=StatusReason(self.status_reason) if self.status_reason else None,
             schema_version=self.schema_version,
             particle_type=ParticleType(self.particle_type),
             assertion_modality=AssertionModality(self.assertion_modality),
             valid_until=self.valid_until,
             valid_from=self.valid_from,
-            valid_kind=ValidKind(self.valid_kind) if self.valid_kind else None,
+            valid_kind=(
+                decode_closed(ValidKind, self.valid_kind, "valid_kind") if self.valid_kind else None
+            ),
             supersedes=self.supersedes,
             extractor_ref=self._extractor_ref_to_model(),
             extraction_provider_model=self.extraction_provider_model,
@@ -309,8 +317,8 @@ class ParticleRow(Base):
                 if self.contributors_json
                 else None
             ),
-            structured_claim=self._structured_claim_to_model(),
-            canonical_form=CanonicalForm(self.canonical_form),
+            structured_claim=readable_structured_claim(self._structured_claim_to_model(), form),
+            canonical_form=form,
         )
 
     def _extractor_ref_to_model(self) -> ExtractorRef | None:
@@ -550,6 +558,28 @@ async def get_particle(session: AsyncSession, particle_id: str) -> Particle | No
     """Fetch a particle by UUID. Returns None if not found."""
     row = await session.get(ParticleRow, particle_id)
     return row.to_model() if row else None
+
+
+async def resolve_particle_id(session: AsyncSession, raw: str) -> str:
+    """Resolve a full id, an unambiguous id prefix, or the display form to a full id.
+
+    Strips a leading ``p-`` / ``p:`` display prefix (the form the digest and
+    MEMORY.md print). A string of 8 to 35 characters that prefixes exactly one
+    particle id, of any status, resolves to that id. Anything else is returned
+    unchanged, so a caller's exact lookup reports it missing: a prefix that
+    matches no id or several, or one shorter than 8 characters.
+    """
+    for display in ("p-", "p:"):
+        if raw.startswith(display):
+            raw = raw[len(display) :]
+            break
+    if not 8 <= len(raw) < 36:
+        return raw
+    result = await session.execute(
+        select(ParticleRow.id).where(ParticleRow.id.startswith(raw, autoescape=True)).limit(2)
+    )
+    ids = result.scalars().all()
+    return ids[0] if len(ids) == 1 else raw
 
 
 async def get_particle_status(session: AsyncSession, particle_id: str) -> Status | None:
@@ -857,12 +887,42 @@ async def get_active_particles_by_content_hashes(
     return out
 
 
+async def get_contents_by_content_hashes(
+    session: AsyncSession, content_hashes: Sequence[str]
+) -> dict[str, str]:
+    """One stored claim text per normalized-content hash, any status.
+
+    A labelling sheet reads it to show the claim a ledger row is keyed on: a
+    retired claim is still the claim the row was recorded for. Rows sharing a
+    hash share their text up to normalisation; the oldest is returned.
+    """
+    keys = [h for h in dict.fromkeys(content_hashes) if h]
+    rowid: ColumnClause[Any] = literal_column("particles.rowid")
+    out: dict[str, str] = {}
+    for start in range(0, len(keys), 500):
+        result = await session.execute(
+            select(ParticleRow.content_norm_hash, ParticleRow.content)
+            .where(ParticleRow.content_norm_hash.in_(keys[start : start + 500]))
+            .order_by(rowid)
+        )
+        for norm_hash, content in result:
+            if norm_hash is not None:
+                out.setdefault(norm_hash, content)
+    return out
+
+
 async def get_particles_by_content_hashes_and_state(
     session: AsyncSession,
     content_hashes: Sequence[str],
     states: Sequence[tuple[Status, StatusReason]],
+    *,
+    unrecognised_reason_statuses: Sequence[Status] = (),
 ) -> list[Particle]:
     """Particles in any of ``states`` whose normalized-content hash is in ``content_hashes``.
+
+    ``unrecognised_reason_statuses`` also selects rows in those statuses whose
+    reason is no member this SDK knows: a newer SDK's reason, which a caller
+    that guards a judgment reads as inside its set.
 
     The retired-value lookup — the same indexed probe as
     :func:`get_active_particles_by_content_hashes`, keyed on the
@@ -876,7 +936,7 @@ async def get_particles_by_content_hashes_and_state(
     gates. Rows with a NULL hash (pre-migration-031) are not returned.
     """
     keys = [h for h in dict.fromkeys(content_hashes) if h]
-    if not keys or not states:
+    if not keys or not (states or unrecognised_reason_statuses):
         return []
     out: list[Particle] = []
     for status, reason in states:
@@ -885,6 +945,18 @@ async def get_particles_by_content_hashes_and_state(
                 select(ParticleRow).where(
                     ParticleRow.status == status.value,
                     ParticleRow.status_reason == reason.value,
+                    ParticleRow.content_norm_hash.in_(keys[start : start + 500]),
+                )
+            )
+            out.extend(row.to_model() for row in result.scalars())
+    if unrecognised_reason_statuses:
+        known = known_values(StatusReason)
+        for start in range(0, len(keys), 500):
+            result = await session.execute(
+                select(ParticleRow).where(
+                    ParticleRow.status.in_([s.value for s in unrecognised_reason_statuses]),
+                    ParticleRow.status_reason.is_not(None),
+                    ParticleRow.status_reason.not_in(known),
                     ParticleRow.content_norm_hash.in_(keys[start : start + 500]),
                 )
             )
@@ -1266,16 +1338,6 @@ async def compute_context_fingerprint(session: AsyncSession) -> str:
     return context_fingerprint(row[0] for row in result.all())
 
 
-async def get_particles_by_context_fingerprint(
-    session: AsyncSession, fingerprint: str
-) -> list[Particle]:
-    """Return all particles sharing a given context_fingerprint."""
-    result = await session.execute(
-        select(ParticleRow).where(ParticleRow.context_fingerprint == fingerprint)
-    )
-    return [r.to_model() for r in result.scalars()]
-
-
 async def get_inconsistency_particles(session: AsyncSession) -> list[Particle]:
     return await get_particles_by_status(session, Status.INCONSISTENCY)
 
@@ -1370,13 +1432,23 @@ async def count_active_dependents(session: AsyncSession, particle_ids: set[str])
     counts: dict[str, int] = {pid: 0 for pid in particle_ids}
     if not particle_ids:
         return counts
-    for p in await get_active_particles(session):
+    # Two columns, and only the rows whose provenance names a particle at all:
+    # building every ACTIVE claim as a model to read its refs held 1.5 GB on a
+    # 113,000-claim store. The LIKE is a prefilter; the type is checked below.
+    marker = json.dumps(ProvenanceRefType.PARTICLE.value)
+    result = await session.execute(
+        select(ParticleRow.id, ParticleRow.provenance_json).where(
+            ParticleRow.status == Status.ACTIVE.value,
+            ParticleRow.provenance_json.contains(marker, autoescape=True),
+        )
+    )
+    for pid, provenance_json in result.all():
         seen: set[str] = set()
-        for ref in p.provenance:
-            if ref.type != ProvenanceRefType.PARTICLE:
+        for ref in json.loads(provenance_json):
+            if ref["type"] != ProvenanceRefType.PARTICLE.value:
                 continue
-            target = ref.corpus_entry_id
-            if target in particle_ids and target != p.id and target not in seen:
+            target = ref["corpus_entry_id"]
+            if target in particle_ids and target != pid and target not in seen:
                 seen.add(target)
                 counts[target] += 1
     return counts
@@ -1480,6 +1552,77 @@ async def get_active_particles_with_embeddings_by_ids(
     if skipped:
         log_skipped_embedding_models(skipped, current_id)
     return out
+
+
+@dataclass(frozen=True, slots=True)
+class RetractionAnchors:
+    """The explicitly retracted beliefs the restatement finder compares against.
+
+    ``anchors`` holds ``(particle, vector, retired_at)`` for the current embedding model,
+    the most recently retracted first, at most the cap. The counts say what
+    could not be compared: a vector under another model, no vector, or past
+    the cap.
+    """
+
+    anchors: list[tuple[Particle, np.ndarray[Any, np.dtype[np.float32]], datetime | None]]
+    other_model: int = 0
+    without_vector: int = 0
+    left_out: int = 0
+
+
+async def get_retraction_anchors(session: AsyncSession, limit: int) -> RetractionAnchors:
+    """Every belief retracted with ``EXPLICIT_RETRACTION``, most recently retracted first.
+
+    The order is ``retired_at`` descending (a row with none last), then
+    ``asserted_at`` descending. Only the first ``limit`` current-model vectors
+    are decoded.
+    """
+    rows = (
+        (
+            await session.execute(
+                select(ParticleRow)
+                .where(
+                    ParticleRow.status == Status.RETRACTED.value,
+                    ParticleRow.status_reason == StatusReason.EXPLICIT_RETRACTION.value,
+                )
+                .order_by(
+                    ParticleRow.retired_at.desc().nulls_last(),
+                    ParticleRow.asserted_at.desc(),
+                    ParticleRow.id,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    current_id = get_embedding_model_id()
+    anchors: list[tuple[Particle, np.ndarray[Any, np.dtype[np.float32]], datetime | None]] = []
+    other_model = without_vector = left_out = 0
+    for row in rows:
+        if row.embedding_json is None:
+            without_vector += 1
+        elif (row.embedding_model_id or LEGACY_EMBEDDING_MODEL_ID) != current_id:
+            other_model += 1
+        elif len(anchors) >= limit:
+            left_out += 1
+        else:
+            anchors.append((row.to_model(), decode_embedding(row.embedding_json), row.retired_at))
+    return RetractionAnchors(
+        anchors=anchors, other_model=other_model, without_vector=without_vector, left_out=left_out
+    )
+
+
+async def count_active_other_model(session: AsyncSession) -> int:
+    """ACTIVE beliefs with a vector under an embedding model other than the current one."""
+    stored = func.coalesce(ParticleRow.embedding_model_id, LEGACY_EMBEDDING_MODEL_ID)
+    result = await session.execute(
+        select(func.count(ParticleRow.id)).where(
+            ParticleRow.status == Status.ACTIVE.value,
+            ParticleRow.embedding_json.isnot(None),
+            stored != get_embedding_model_id(),
+        )
+    )
+    return int(result.scalar_one())
 
 
 def decode_embedding(embedding_json: str) -> np.ndarray[Any, np.dtype[np.float32]]:
@@ -1669,64 +1812,6 @@ async def load_born_retired_ids(session: AsyncSession) -> frozenset[str]:
     """
     result = await session.execute(select(ParticleRow.id).where(ParticleRow.born_retired.is_(True)))
     return frozenset(result.scalars().all())
-
-
-async def get_active_particles_with_stale_embedding_model(
-    session: AsyncSession, current_embedding_model_id: str
-) -> list[Particle]:
-    """Return ACTIVE particles whose embedding model id != the current one.
-
-    The embedding counterpart of :func:`get_active_particles_at_schema_versions`:
-    the read-side surface a future re-embed operation consumes to find vectors
-    that need recomputing after an embedding-model swap. A NULL
-    ``embedding_model_id`` is a legacy row, grandfathered as
-    :data:`LEGACY_EMBEDDING_MODEL_ID`; it counts as stale only when the current
-    model differs from that historical default. Rows without an embedding are
-    not returned (nothing to re-embed).
-    """
-    from sqlalchemy import func
-
-    result = await session.execute(
-        select(ParticleRow).where(
-            ParticleRow.status == Status.ACTIVE.value,
-            ParticleRow.embedding_json.isnot(None),
-            func.coalesce(ParticleRow.embedding_model_id, LEGACY_EMBEDDING_MODEL_ID)
-            != current_embedding_model_id,
-        )
-    )
-    return [row.to_model() for row in result.scalars()]
-
-
-async def get_store_embedding_profile(session: AsyncSession) -> EmbeddingProfile | None:
-    """Return the structured ``embedding_profile`` recorded in store metadata.
-
-    The profile is the ``{model, dim, normalization}`` triple that determines the
-    embedding space this store's vectors occupy. The ``model`` component is
-    persisted per-row as ``embedding_model_id``; ``dim`` and
-    ``normalization`` are store-uniform facts read from ``config.embeddings``
-    (a profile change requires re-embedding the whole store, so they cannot vary
-    row-to-row). This accessor reads the model marker off the most recent
-    embedded particle and combines it with the active config to surface the full
-    structured profile.
-
-    Returns ``None`` when the store holds no embedded particle yet (no profile
-    has been recorded). A NULL ``embedding_model_id`` on an embedded row is the
-    legacy default (:data:`LEGACY_EMBEDDING_MODEL_ID`), grandfathered the same
-    way the cosine query path treats it.
-    """
-    result = await session.execute(
-        select(ParticleRow.embedding_model_id)
-        .where(ParticleRow.embedding_json.isnot(None))
-        .order_by(ParticleRow.asserted_at.desc())
-        .limit(1)
-    )
-    row = result.first()
-    if row is None:
-        return None
-    stored_model = row[0] or LEGACY_EMBEDDING_MODEL_ID
-    # dim / normalization are store-uniform; take them from the active profile.
-    active = get_embedding_profile()
-    return EmbeddingProfile(model=stored_model, dim=active.dim, normalization=active.normalization)
 
 
 async def update_uncertainty_nature(
@@ -1993,6 +2078,68 @@ async def get_active_particles_at_schema_versions(
     return [row.to_model() for row in result.scalars()]
 
 
+#: The particle types expected to carry an embedding: every known type but the
+#: ``REVIEW`` audit record, which is written without one by design.
+_EMBEDDABLE_TYPES: list[str] = [t.value for t in ParticleType if t is not ParticleType.REVIEW]
+
+
+def _carries_unrecognised_member() -> Any:
+    """SQL: a row holding a member of an open enum this SDK does not know.
+
+    Covers the open columns a housekeeping replacement would lose. A structured
+    claim's term kinds live in JSON and are left out: the annotation is derived
+    and regenerates on any re-mint.
+    """
+    return or_(
+        ParticleRow.particle_type.not_in(known_values(ParticleType)),
+        ParticleRow.assertion_modality.not_in(known_values(AssertionModality)),
+        ParticleRow.confidence_calibration_source.not_in(known_values(CalibrationSource)),
+        and_(
+            ParticleRow.status_reason.is_not(None),
+            ParticleRow.status_reason.not_in(known_values(StatusReason)),
+        ),
+    )
+
+
+async def get_active_particles_with_unrecognised_members(session: AsyncSession) -> list[Particle]:
+    """ACTIVE particles holding a member of an open enum this SDK does not know.
+
+    A housekeeping replacement treats each as written by a newer SDK, whatever
+    its stamp, because a newer SDK may write a newer member into an older row
+    by a column update.
+    """
+    result = await session.execute(
+        select(ParticleRow).where(
+            ParticleRow.status == Status.ACTIVE.value, _carries_unrecognised_member()
+        )
+    )
+    return [row.to_model() for row in result.scalars()]
+
+
+async def count_unrecognised_members(session: AsyncSession) -> dict[tuple[str, str], int]:
+    """``{(field, value): count}`` over every row holding an unknown open-enum member.
+
+    The census behind lint's ``UNRECOGNISED_ENUM_MEMBER`` finding.
+    Each open column is grouped on its own, over every status.
+    """
+    columns: list[tuple[str, Any, type[StrEnum]]] = [
+        ("particle_type", ParticleRow.particle_type, ParticleType),
+        ("assertion_modality", ParticleRow.assertion_modality, AssertionModality),
+        ("calibration_source", ParticleRow.confidence_calibration_source, CalibrationSource),
+        ("status_reason", ParticleRow.status_reason, StatusReason),
+    ]
+    out: dict[tuple[str, str], int] = {}
+    for name, column, enum in columns:
+        result = await session.execute(
+            select(column, func.count())
+            .where(column.is_not(None), column.not_in(known_values(enum)))
+            .group_by(column)
+        )
+        for value, count in result.all():
+            out[(name, str(value))] = int(count)
+    return out
+
+
 async def get_active_particles(session: AsyncSession) -> list[Particle]:
     """Return all ACTIVE particles as models. Loads all rows into memory."""
     result = await session.execute(
@@ -2257,6 +2404,29 @@ async def get_particles_by_ids(
         )
         for row in result.scalars():
             out[row.id] = row.to_model()
+    return out
+
+
+async def get_asserted_at(
+    session: AsyncSession, particle_ids: Collection[str], *, active_only: bool = False
+) -> dict[str, datetime]:
+    """``asserted_at`` for each of ``particle_ids`` the store holds.
+
+    Reads the two columns only, never the row: a caller that wants ages for
+    the claims on a set of cards must not build every ACTIVE claim to get them
+    (113,000 claims held 1.5 GB). ``active_only`` leaves out a claim that is
+    not ACTIVE. Missing ids are absent from the map.
+    """
+    out: dict[str, datetime] = {}
+    ids = sorted(set(particle_ids))
+    for i in range(0, len(ids), 500):
+        stmt = select(ParticleRow.id, ParticleRow.asserted_at).where(
+            ParticleRow.id.in_(ids[i : i + 500])
+        )
+        if active_only:
+            stmt = stmt.where(ParticleRow.status == Status.ACTIVE.value)
+        for pid, at in (await session.execute(stmt)).all():
+            out[pid] = at
     return out
 
 
@@ -2826,7 +2996,8 @@ async def count_active_particles_without_embedding(session: AsyncSession) -> int
         select(func.count(ParticleRow.id)).where(
             ParticleRow.status == Status.ACTIVE.value,
             ParticleRow.embedding_json.is_(None),
-            ParticleRow.particle_type != ParticleType.REVIEW.value,
+            # Named positively, so a type this SDK does not know is left out.
+            ParticleRow.particle_type.in_(_EMBEDDABLE_TYPES),
         )
     )
     return int(count or 0)
@@ -2849,7 +3020,8 @@ async def list_active_particles_without_embedding(
         .where(
             ParticleRow.status == Status.ACTIVE.value,
             ParticleRow.embedding_json.is_(None),
-            ParticleRow.particle_type != ParticleType.REVIEW.value,
+            # Named positively, so a type this SDK does not know is left out.
+            ParticleRow.particle_type.in_(_EMBEDDABLE_TYPES),
         )
         .order_by(ParticleRow.asserted_at, ParticleRow.id)
         .limit(limit)
@@ -2898,8 +3070,10 @@ async def count_active_particles_with_other_embedding_model(
 ) -> int:
     """How many ACTIVE rows carry a vector from a model other than the current one.
 
-    The count form of :func:`get_active_particles_with_stale_embedding_model`,
-    with the same legacy rule for a NULL ``embedding_model_id``. The embed pass
+    A NULL ``embedding_model_id`` is a legacy row, grandfathered as
+    :data:`LEGACY_EMBEDDING_MODEL_ID`, so it counts only when the current model
+    differs from that historical default; rows without a vector are not
+    counted. The embed pass
     reports it, so a fill on a store whose older vectors every
     loader skips is not reported as a healthy one.
     """

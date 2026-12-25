@@ -99,6 +99,7 @@ async def export_vault(
     Returns a :class:`LogseqSummary`.
     """
     from particles.corpus.store import get_entry_uri_map
+    from particles.operations.subject_classes import with_effective_class
     from particles.store.particle_store import get_particles_by_status
     from particles.store.subject_store import (
         list_all_subjects,
@@ -108,7 +109,8 @@ async def export_vault(
     pages_dir = output_dir / "pages"
     # claim the target before writing anything. A pre-manifest
     # export's pages carry no marker to adopt them by, so a graph exported by
-    # an earlier release needs ``force`` once.
+    # an earlier release needs ``force`` once. So does one whose manifest
+    # records no digests: a page that changed cannot be told from an edited one.
     ledger = MarkdownExportLedger.claim(
         output_dir, exporter="logseq", scope=pages_dir, recursive=False, force=force
     )
@@ -117,7 +119,8 @@ async def export_vault(
     # compute the disambiguation map from the FULL subject set
     # up front. Page filenames, the H1 title, and the Contents index all
     # key on the disambiguated display name.
-    subjects = await list_all_subjects(session)
+    # pages carry the effective class, read from the cache only.
+    subjects = await with_effective_class(session, await list_all_subjects(session))
     subject_map: dict[str, Subject] = {s.id: s for s in subjects}
     naming = build_subject_naming(subjects)
 
@@ -180,7 +183,8 @@ async def export_vault(
             known_names,
             hash_field="article_input_hash",
             recursive=False,
-            only=ledger.owned,
+            only=ledger.unchanged(),
+            before_write=ledger.record,
         )
         stale_link_articles_invalidated = len(invalidated_paths)
         slug_to_subject_id = {_slug_for(s): s.id for s in subjects}
@@ -542,8 +546,8 @@ async def export_vault(
         log.info("Pruned %d obsolete page(s) from previous export", files_pruned)
     if ledger.skipped:
         log.warning(
-            "Skipped %d page(s) whose path holds a file this export did not write "
-            "(e.g. %s); pass --force to overwrite them",
+            "Skipped %d page(s) whose path holds a file this export did not write, or "
+            "one changed since it was exported (e.g. %s); pass --force to overwrite them",
             len(ledger.skipped),
             ledger.skipped[0].name,
         )

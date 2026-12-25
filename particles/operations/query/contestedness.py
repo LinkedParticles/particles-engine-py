@@ -38,16 +38,15 @@ from particles.config import get_config
 from particles.core.schema import ContestednessReading, Particle, PolicyRendering
 from particles.core.scoring.confidence import (
     compute_effective_confidence,
-    merge_co_evidential_confidence,
 )
 from particles.core.scoring.decay import recency_factor
+from particles.core.scoring.source_key import co_evidential_source_key, merge_group_confidence
 from particles.core.status import Status
 from particles.store.extractor_store import get_all_records
 from particles.store.lens_store import get_adopted_lenses
 from particles.store.particle_store import get_particle
-from particles.store.relation_store import get_co_evidential_group
+from particles.store.relation_store import get_co_evidential_parts
 
-from .rank import _first_source_key
 from .source_info import SourceRow, load_source_rows
 from .source_trust import TrustPolicy, lens_to_trust_policy, load_local_trust_policy
 
@@ -125,6 +124,7 @@ def spread_for_group(
     members: list[MemberPolicy],
     group: list[tuple[Particle, str]],
     source_rows: dict[str, SourceRow],
+    parts: list[frozenset[str]] | None = None,
 ) -> ContestednessReading | None:
     """Merge-then-spread over one co-evidential group under each member.
 
@@ -138,16 +138,23 @@ def spread_for_group(
     Returns ``None`` when there are fewer than two members (§3 degeneracy) or the
     group is empty — the caller renders absence, never 0.0. Renderings preserve
     member order (local first), so the extremes stay attributable.
+
+    ``parts`` cuts the group where only a model verdict's link joins it: the
+    merge runs within each part and the highest is taken.
+    ``None`` is one part, the whole group.
     """
     if len(members) < 2 or not group:
         return None
     renderings: list[PolicyRendering] = []
     for m in members:
-        entries = [
-            (m.effective_confidence(p, source_rows.get(p.id, _EMPTY_ROW)), source_key)
+        scored = {
+            p.id: (p, m.effective_confidence(p, source_rows.get(p.id, _EMPTY_ROW)), source_key)
             for p, source_key in group
-        ]
-        merged = merge_co_evidential_confidence(entries)
+        }
+        cuts = parts if parts is not None else [frozenset(scored)]
+        merged = merge_group_confidence(
+            [[scored[pid] for pid in sorted(part) if pid in scored] for part in cuts]
+        )
         renderings.append(PolicyRendering(policy=m.name, effective_confidence=merged))
     values = [r.effective_confidence for r in renderings]
     return ContestednessReading(spread=max(values) - min(values), renderings=renderings)
@@ -177,8 +184,11 @@ async def compute_contestedness(
     min_equivalence = get_config().query.equivalence_threshold
     cache: dict[str, Particle | None] = {t.id: t for t in targets}
     groups: list[list[Particle]] = []
+    group_parts: list[list[frozenset[str]]] = []
     for t in targets:
-        group_ids = await get_co_evidential_group(session, t.id, min_confidence=min_equivalence)
+        parts = await get_co_evidential_parts(session, t.id, min_confidence=min_equivalence)
+        group_parts.append(parts)
+        group_ids = set().union(*parts)
         group_particles: list[Particle] = []
         for pid in group_ids:
             if pid not in cache:
@@ -194,9 +204,9 @@ async def compute_contestedness(
     source_rows = await load_source_rows(session, list(all_particles.values()))
 
     readings: list[ContestednessReading] = []
-    for g in groups:
-        group_with_keys = [(p, _first_source_key(p)) for p in g]
-        reading = spread_for_group(members, group_with_keys, source_rows)
+    for g, parts in zip(groups, group_parts, strict=True):
+        group_with_keys = [(p, co_evidential_source_key(p)) for p in g]
+        reading = spread_for_group(members, group_with_keys, source_rows, parts)
         assert reading is not None  # len(members) >= 2 and group non-empty
         readings.append(reading)
     return readings

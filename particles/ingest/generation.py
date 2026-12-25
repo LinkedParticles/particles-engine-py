@@ -109,6 +109,51 @@ def late_generation_note(count: int) -> str:
     )
 
 
+@dataclass(frozen=True)
+class CascadeCandidates:
+    """The claims one cascade would retire, and the generation it measures against."""
+
+    current: CurrentGeneration
+    ids: tuple[str, ...]
+    """ACTIVE claims of superseded snapshots, less the exclusions and anything a
+    current snapshot attests, in query order."""
+
+
+async def cascade_candidates(
+    session: AsyncSession,
+    *,
+    entry_id: str,
+    current_snapshot_id: str,
+    exclude_ids: frozenset[str] = frozenset(),
+    include_unsnapshotted: bool = False,
+) -> CascadeCandidates | None:
+    """What :func:`cascade_superseded_generation` would retire; ``None`` off a ``MUTABLE`` entry.
+
+    The cascade's gather, read on its own by the question asked before it.
+    Writes nothing.
+    """
+    from particles.corpus.store import get_entry
+    from particles.store.particle_store import get_active_particle_ids_from_other_snapshots
+
+    entry = await get_entry(session, entry_id)
+    if entry is None or entry.mutability != Mutability.MUTABLE:
+        return None
+    current = await current_generation(session, entry_id, current_snapshot_id)
+    candidates = await get_active_particle_ids_from_other_snapshots(
+        session,
+        entry_id,
+        current.snapshot_id,
+        include_unsnapshotted=include_unsnapshotted or current.absent,
+    )
+    ids = await _unattested(
+        session,
+        [pid for pid in candidates if pid not in exclude_ids],
+        entry_id=entry_id,
+        current_snapshot_id=current.snapshot_id,
+    )
+    return CascadeCandidates(current=current, ids=tuple(ids))
+
+
 async def cascade_superseded_generation(
     session: AsyncSession,
     *,
@@ -162,30 +207,21 @@ async def cascade_superseded_generation(
         The ids demoted, in query order. Does not commit; the caller owns the
         transaction.
     """
-    from particles.corpus.store import get_entry
     from particles.store.event_store import record_claims_retired
-    from particles.store.particle_store import (
-        get_active_particle_ids_from_other_snapshots,
-        update_particle_status,
-    )
+    from particles.store.particle_store import update_particle_status
 
-    entry = await get_entry(session, entry_id)
-    if entry is None or entry.mutability != Mutability.MUTABLE:
-        return []
-
-    current = await current_generation(session, entry_id, current_snapshot_id)
-    current_snapshot_id = current.snapshot_id
-    include_unsnapshotted = include_unsnapshotted or current.absent
-
-    candidates = await get_active_particle_ids_from_other_snapshots(
-        session, entry_id, current_snapshot_id, include_unsnapshotted=include_unsnapshotted
-    )
-    candidates = await _unattested(
+    gathered = await cascade_candidates(
         session,
-        [pid for pid in candidates if pid not in exclude_ids],
         entry_id=entry_id,
         current_snapshot_id=current_snapshot_id,
+        exclude_ids=exclude_ids,
+        include_unsnapshotted=include_unsnapshotted,
     )
+    if gathered is None:
+        return []
+    current = gathered.current
+    current_snapshot_id = current.snapshot_id
+    candidates = gathered.ids
     demoted: list[str] = []
     for particle_id in candidates:
         await update_particle_status(

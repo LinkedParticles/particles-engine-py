@@ -43,7 +43,12 @@ from particles.core.status import Status, StatusReason, validate_transition
 from particles.ingest.conflict_plan import source_entry_id
 from particles.ingest.retirement_cap import HOLDS, WINNER_ENTRY_KEY, WRONG
 from particles.operations.agent_write import retract_belief
+from particles.operations.curation.demotion import (
+    RETIREMENT_EVENTS,
+    restored_as,
+)
 from particles.operations.curation.rulings import Ruling, append_ruling, build_pair_ruling
+from particles.operations.lineage import successor_of, successor_particle
 from particles.store.event_store import (
     EventRefKind,
     OperatorEventRow,
@@ -57,7 +62,6 @@ from particles.store.particle_store import (
     copy_particle_embedding,
     get_particle,
     get_particles_by_ids,
-    get_superseding_particle,
     insert_particle,
     update_particle_status,
 )
@@ -69,12 +73,6 @@ RULINGS = (WRONG, HOLDS)
 
 #: The label each ruling is kept under in the benchmark fixture file.
 _FIXTURE_LABEL: dict[str, Ruling] = {WRONG: "rejected", HOLDS: "coexist"}
-
-#: The events that name the claim a replacement demotion was retired by.
-_RETIREMENT_EVENTS = (
-    OperatorEventType.UPDATE_SUPERSESSION,
-    OperatorEventType.DOCUMENT_SUPERSESSION,
-)
 
 
 class RestoreRefused(ValueError):
@@ -102,37 +100,10 @@ class RestoreOutcome:
 async def replacement_of(session: AsyncSession, retired: Particle) -> Particle | None:
     """The claim that retired ``retired`` as its replacement, when one is on record.
 
-    The retirement's own event first (an update or document supersession names
-    its winner), else the claim whose ``supersedes`` names it (a re-anchor
-    restatement, an update written before its event existed).
+    The one lineage lookup: the claim whose ``supersedes`` names
+    it, else the claim its retirement's own event names.
     """
-    for event_type in _RETIREMENT_EVENTS:
-        for event in await list_events(
-            session,
-            ref_kind=EventRefKind.PARTICLE,
-            ref_id=retired.id,
-            event_type=event_type,
-            limit=20,
-        ):
-            payload = event.payload or {}
-            winner = payload.get("winner_id")
-            if payload.get("retired_id") == retired.id and isinstance(winner, str) and winner:
-                return await get_particle(session, winner)
-    return await get_superseding_particle(session, retired.id)
-
-
-async def _already_restored(session: AsyncSession, retired_id: str) -> str | None:
-    for event in await list_events(
-        session,
-        ref_kind=EventRefKind.PARTICLE,
-        ref_id=retired_id,
-        event_type=OperatorEventType.RETIREMENT_RESTORED,
-        limit=20,
-    ):
-        payload = event.payload or {}
-        if payload.get("retired_id") == retired_id:
-            return str(payload.get("successor_id") or "")
-    return None
+    return await successor_particle(session, retired.id)
 
 
 async def reanchored_by(session: AsyncSession, retired_id: str) -> list[str]:
@@ -160,16 +131,43 @@ async def reanchored_by(session: AsyncSession, retired_id: str) -> list[str]:
 
 
 async def check_restorable(session: AsyncSession, retired: Particle) -> None:
-    """Raise :class:`RestoreRefused` unless an automatic rung retired ``retired`` as replaced."""
-    successor = await _already_restored(session, retired.id)
+    """Raise :class:`RestoreRefused` unless ``retired`` is one a restore may return.
+
+    That is a claim an automatic rung retired as replaced, or one the owner
+    retired from an ``unexamined_reliance`` card.
+    """
+    successor = await restored_as(session, retired.id)
     if successor is not None:
         raise RestoreRefused(f"{retired.id[:8]} was already restored as {successor[:8]}")
+    if await retired_as_unexamined(session, retired):
+        return
     if retired.status is Status.ACTIVE or retired.status_reason not in REPLACEMENT_DEMOTIONS:
         reason = retired.status_reason.value if retired.status_reason else "none"
         raise RestoreRefused(
             f"{retired.id[:8]} is {retired.status.value} ({reason}); only a claim an "
-            "automatic rung retired as replaced can be restored"
+            "automatic rung retired as replaced, or one retired from an "
+            "unexamined_reliance card, can be restored"
         )
+
+
+async def retired_as_unexamined(session: AsyncSession, retired: Particle) -> bool:
+    """Whether ``retired`` is retracted by an unexamined-card retire.
+
+    That retirement rests only on the belief having gone unused, so it is
+    recoverable like a replacement demotion. It names no replacement.
+    """
+    if retired.status is not Status.RETRACTED or (
+        retired.status_reason is not StatusReason.EXPLICIT_RETRACTION
+    ):
+        return False
+    events = await list_events(
+        session,
+        ref_kind=EventRefKind.PARTICLE,
+        ref_id=retired.id,
+        event_type=OperatorEventType.UNEXAMINED_BELIEFS_RETIRED,
+        limit=1,
+    )
+    return bool(events)
 
 
 async def restore_retirement(
@@ -193,6 +191,16 @@ async def restore_retirement(
         raise RestoreRefused(f"{retired_id[:8]} not found")
     await check_restorable(session, retired)
     replacement = await replacement_of(session, retired)
+    if ruling == WRONG:
+        # Ruling a replacement wrong retracts it, so the records must agree on
+        # which claim that is (a disagreement is shown, not resolved).
+        lineage = await successor_of(session, retired.id)
+        if lineage is not None and len(lineage.successors) > 1:
+            named = ", ".join(s[:8] for s in lineage.successors)
+            raise RestoreRefused(
+                f"{retired.id[:8]} has more than one recorded replacement ({named}); "
+                "retract the wrong one by id, then restore with --replacement holds"
+            )
 
     successor = retired.model_copy(
         update={
@@ -285,7 +293,7 @@ async def retired_by_entry(
     rows = (
         await session.execute(
             select(OperatorEventRow.payload).where(
-                OperatorEventRow.event_type.in_([t.value for t in _RETIREMENT_EVENTS]),
+                OperatorEventRow.event_type.in_([t.value for t in RETIREMENT_EVENTS]),
                 OperatorEventRow.occurred_at >= since,
             )
         )

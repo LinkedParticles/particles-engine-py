@@ -1048,13 +1048,6 @@ def _answer_prompt(question: MemoryQuestion, context_block: str) -> str:
     )
 
 
-def _subject_rendering() -> str:
-    """The configured ``qa_particles`` subject rendering."""
-    from particles.config import get_config
-
-    return get_config().benchmark_memory.subject_rendering
-
-
 def _particles_context_lines(
     particles: list[Particle],
     pub_at_by_id: dict[str, datetime | None],
@@ -1108,35 +1101,6 @@ def _particles_context_lines(
         lines.append((p.id, line))
         used_chars += len(line) + 1
     return lines
-
-
-def _particles_context(
-    particles: list[Particle],
-    pub_at_by_id: dict[str, datetime | None],
-    budget_tokens: int | None = None,
-    subject_names: Mapping[str, str] | None = None,
-    rendering: str | None = None,
-) -> str:
-    """Condition ii's context: top-k particle claims + subjects + dates.
-
-    ``budget_tokens`` is the QA-at-budget clamp: particles are
-    appended in rank order until the next line would exceed the budget
-    (estimated at ~4 chars/token, the same heuristic as
-    :func:`estimate_run`). ``None`` (default) keeps the full top-k context.
-    The clamp applies to this condition only — the full-context baseline is
-    deliberately unclamped (it is the ceiling, not the product).
-
-    ``subject_names`` / ``rendering`` are passed through to
-    :func:`_particles_context_lines`.
-    """
-    if not particles:
-        return "(no memory claims were retrieved)"
-    return "\n".join(
-        line
-        for _, line in _particles_context_lines(
-            particles, pub_at_by_id, budget_tokens, subject_names, rendering
-        )
-    )
 
 
 def _full_context(question: MemoryQuestion) -> str:

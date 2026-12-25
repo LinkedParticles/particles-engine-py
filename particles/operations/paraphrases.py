@@ -75,15 +75,14 @@ from particles.ingest.subject_resolver import load_speaker_key
 from particles.ingest.update_supersession import SpeakerKey, SubjectIndex, particle_subject_ids
 from particles.llm.breaker import llm_circuit_open
 from particles.llm.usage import observe_sampling
+from particles.operations.lineage import successor_particle
 from particles.operations.probe_ledger import recall, remember
 from particles.operations.reconcile import _pair_update_order, stored_pair_contexts
 from particles.store.candidate_cache import load_active_candidates
-from particles.store.event_store import EventRefKind, OperatorEventType, list_events, record_event
+from particles.store.event_store import record_event
 from particles.store.particle_store import (
     count_update_retirements_after,
     get_embeddings_by_ids,
-    get_particle,
-    get_superseding_particle,
     get_update_retirements_after,
     update_particle_status,
 )
@@ -188,23 +187,10 @@ def choose(scored: list[tuple[float, Particle]], limit: int) -> list[tuple[float
 async def winner_of(session: AsyncSession, retired: Particle) -> Particle | None:
     """The claim that retired ``retired`` by update, or ``None`` when none is on record.
 
-    The ``UPDATE_SUPERSESSION`` event names it (1.178.4). A retirement written
-    before that event existed falls back to the claim whose ``supersedes`` names
-    ``retired``.
+    The one lineage lookup: the claim whose ``supersedes`` names
+    ``retired``, else the ``UPDATE_SUPERSESSION`` event's winner.
     """
-    events = await list_events(
-        session,
-        ref_kind=EventRefKind.PARTICLE,
-        ref_id=retired.id,
-        event_type=OperatorEventType.UPDATE_SUPERSESSION,
-        limit=20,
-    )
-    for event in events:  # newest first
-        payload = event.payload or {}
-        winner_id = payload.get("winner_id")
-        if payload.get("retired_id") == retired.id and isinstance(winner_id, str):
-            return await get_particle(session, winner_id)
-    return await get_superseding_particle(session, retired.id)
+    return await successor_particle(session, retired.id)
 
 
 def _winner_usable(winner: Particle) -> bool:

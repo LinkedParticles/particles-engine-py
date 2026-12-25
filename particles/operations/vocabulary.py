@@ -35,6 +35,7 @@ declined after measurement.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections import Counter
 from collections.abc import Collection, Sequence
@@ -65,6 +66,7 @@ from particles.core.vocabulary_jsonld import dumps, loads
 from particles.corpus.deposit import deposit_text
 from particles.embeddings import get_embedding_model
 from particles.ingest.pipeline import extract_snapshot
+from particles.operations.subject_classes import effective_classes_by_id
 from particles.store.event_store import (
     OperatorEvent,
     OperatorEventType,
@@ -72,10 +74,10 @@ from particles.store.event_store import (
     record_event,
 )
 from particles.store.particle_store import predicate_census
-from particles.store.subject_store import get_subject_classes
 from particles.store.vocabulary_store import (
     adopt_document,
     get_document,
+    own_revision,
     revision_refusal,
     unadopt_document,
 )
@@ -131,7 +133,8 @@ async def publish_version(
             f"vocabulary {doc.name!r} already has a different v{doc.version}; versions are "
             "monotonic and a published version is never replaced."
         )
-    refusal = await revision_refusal(session, doc)
+    with own_revision() if text is None else contextlib.nullcontext():
+        refusal = await revision_refusal(session, doc)
     if refusal is not None:
         raise VocabularyError(refusal)
     entry_id, snapshot_id = await deposit_text(
@@ -141,7 +144,9 @@ async def publish_version(
         source_type=SourceType.VOCABULARY_DOCUMENT,
         tags=[f"vocabulary:{doc.name}"],
     )
-    await extract_snapshot(session, entry_id, snapshot_id)
+    # A document this store's rulings wrote is its own; received text is not.
+    with own_revision() if text is None else contextlib.nullcontext():
+        await extract_snapshot(session, entry_id, snapshot_id)
     stored = await get_document(session, doc.name, doc.version)
     if stored is None:
         raise VocabularyError(
@@ -197,7 +202,8 @@ async def import_document(
     """Deposit another operator's document exactly as received, and materialise it.
 
     The name, namespace and every ruling travel unchanged; the corpus keeps the
-    received bytes as the import's provenance. Importing does not adopt.
+    received bytes as the import's provenance. Importing does not adopt, and an
+    adopted name takes no import: unadopt it, import, review, and adopt again.
     """
     try:
         doc = loads(text)
@@ -315,7 +321,7 @@ async def _census(
 ) -> tuple[list[CensusRow], int, int, int]:
     """The classed census, plus total claims, distinct predicates and classed claims."""
     pairs = await predicate_census(session)
-    classes = await get_subject_classes(session, {sid for sid, _ in pairs if sid})
+    classes = await effective_classes_by_id(session, {sid for sid, _ in pairs if sid})
     counts: Counter[tuple[str, str]] = Counter()
     for sid, predicate in pairs:
         cls = classes.get(sid) if sid else None

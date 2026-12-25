@@ -20,6 +20,11 @@ other ``embedding*`` column fails, so a second one needs its own ruling.
 derived view: it records whether one past session read the store through its
 project observer. It is a fact about that session, which the
 config at a later read cannot reproduce, and it stamps nothing on a belief.
+``served_results.observer_scope_applied`` is the same fact about one past
+read, and ``served_beliefs.effective_confidence`` is the value one past result
+showed its reader. Neither is a view of a belief: the row is a
+record of what was handed over, and nothing reads the value back as the
+belief's confidence.
 """
 
 from __future__ import annotations
@@ -44,6 +49,9 @@ SANCTIONED = {
     ("particles", "embedding_model_id"),
     # Not a derived view: what one past session was shown under.
     ("session_exposures", "observer_scope_applied"),
+    # Not derived views: what one past read ran under and what it showed.
+    ("served_results", "observer_scope_applied"),
+    ("served_beliefs", "effective_confidence"),
 }
 
 

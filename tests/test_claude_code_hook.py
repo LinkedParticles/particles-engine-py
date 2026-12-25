@@ -596,16 +596,12 @@ class TestSessionEnd:
 
         calls: list[str] = []
 
-        async def recorder(store: str, transcript: str, session_id: str, **_: Any) -> Any:
+        async def recorder(_session: Any, session_id: str, *_a: Any, **_k: Any) -> Any:
             calls.append(session_id)
+            raise AssertionError("the SessionEnd hook planned a use mine")
 
-            class _R:
-                literal = behavioural = literal_nominated = behavioural_calls = 0
-                candidates = 3
-
-            return _R()
-
-        monkeypatch.setattr(mining, "mine_session_from_transcript", recorder)
+        # Every mine, single-session or pooled, is planned here.
+        monkeypatch.setattr(mining, "plan_session_mine", recorder)
         project_dir = tmp_path / ".claude" / "projects" / "-my-project"
         project_dir.mkdir(parents=True, exist_ok=True)
         transcript = project_dir / "sess-u.jsonl"

@@ -55,6 +55,13 @@ daemon:
   enabled: true
   consolidation_tick_minutes: 60
 
+# Without run_at the cycle runs 20 hours after the last run finished, so its
+# start moves earlier each day. To run at a set time, and catch up soon after
+# waking when the host slept through it, name the time and its zone:
+# consolidation:
+#   run_at: "03:30"
+#   time_zone: America/Los_Angeles
+
 agent_memory:
   projection:
     # Consolidation pass 6 (agent-memory projection) is OFF in the image: its

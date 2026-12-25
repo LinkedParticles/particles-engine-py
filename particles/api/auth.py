@@ -98,8 +98,10 @@ from particles.api._keys import Role
 from particles.config import get_config
 from particles.corpus.harvest_marks import HARNESS_SOURCES, HARVEST_DEPOSITORS
 from particles.corpus.metering import bind_metered_principal
+from particles.egress import ip_literal
 from particles.secrets import get_particles_api_key
 from particles.store.event_store import bind_http_actor
+from particles.url_safety import host_is_loopback
 
 log = logging.getLogger(__name__)
 
@@ -116,17 +118,7 @@ def _is_loopback_host(host: str) -> bool:
     resolution, so a custom hostname that happens to point at loopback is
     treated as non-loopback (the safe direction for a security gate).
     """
-    h = host.strip().lower()
-    if h == "localhost":
-        return True
-    # Tolerate a bracketed IPv6 literal ("[::1]").
-    h = h.removeprefix("[").removesuffix("]")
-    # Drop an IPv6 zone id ("fe80::1%eth0") — irrelevant to loopback classification.
-    h = h.split("%", 1)[0]
-    try:
-        return ipaddress.ip_address(h).is_loopback
-    except ValueError:
-        return False
+    return host_is_loopback(host)
 
 
 def _ip_in_networks(host: str, networks: list[str]) -> bool:
@@ -302,11 +294,8 @@ def _served_on_loopback(server: object) -> bool | None:
     """
     if not isinstance(server, tuple | list) or not server:
         return None
-    try:
-        address = ipaddress.ip_address(str(server[0]).split("%", 1)[0])
-    except ValueError:
-        return None
-    return address.is_loopback
+    address = ip_literal(str(server[0]))
+    return None if address is None else address.is_loopback
 
 
 def _host_rule_is_loopback(server: object) -> bool:
@@ -1213,9 +1202,8 @@ def note_served_address(server: tuple[str, int | None] | None) -> None:
     if server is None:
         return
     host = str(server[0])
-    try:
-        address = ipaddress.ip_address(host.split("%", 1)[0])
-    except ValueError:
+    address = ip_literal(host)
+    if address is None:
         return
     config = get_config()
     if address.is_loopback or _wide_bind_logged_for is config:

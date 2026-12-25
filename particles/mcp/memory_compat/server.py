@@ -50,7 +50,7 @@ from particles.db import DEFAULT_STORE
 from particles.egress import ensure_backstop, require_covered_loop
 from particles.mcp.limits import admit
 from particles.mcp.memory_compat import ops
-from particles.url_safety import url_without_userinfo
+from particles.url_safety import shown_url
 
 log = logging.getLogger(__name__)
 
@@ -120,9 +120,9 @@ _NAME_NOTE = (
 )
 _ORDER_NOTE = " Entities are returned in name order, not creation order."
 _HELD_NOTE = (
-    " Backed by a Particles store: an item identical to one deleted earlier, or one "
-    "that conflicts with a stored belief, is held for review rather than added. It is "
-    "left out of the result, and an extra text block names it."
+    " Backed by a Particles store: an item identical to one deleted earlier stays "
+    "deleted, and one that conflicts with a stored belief is held for review; neither "
+    "is added. It is left out of the result, and an extra text block names it."
 )
 
 _WRITE_TOOLS = frozenset(
@@ -478,7 +478,7 @@ def _remote_engine_refusal() -> str | None:
         return None
     return (
         "The memory-server façade cannot serve while engine.base_url is set "
-        f"({url_without_userinfo(base_url)}): "
+        f"({shown_url(base_url)}): "
         "it reads and writes a local store in process and has no route to a remote engine, "
         "so its memory would land in the wrong store. Run `particles memory serve` on the "
         "engine's host against the engine's own store, or unset engine.base_url to use a "

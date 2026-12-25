@@ -29,6 +29,7 @@ would skip at these estimates.
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from typing import Literal
 
@@ -48,7 +49,6 @@ from particles.operations.consolidation import (
     _event_started_at,
     _extract_selection,
     _plan_utility,
-    _prioritised,
     _reanchor_estimate,
     _round_heads,
     _semantic_availability,
@@ -62,15 +62,26 @@ from particles.operations.consolidation import (
 )
 from particles.operations.contradiction_disclosure import covered_pair_set
 from particles.operations.curation.collect import collect_cards
+from particles.operations.curation.reach import census_reached_ids
 from particles.operations.extract_budget import (
     extraction_route_priced,
     pass_one_limit,
     price_candidates,
 )
 from particles.operations.extraction_reads import ReadSummary
+from particles.operations.graph_titles import plan_cycle_pass
+from particles.operations.graph_titles import unavailable_reason as group_titles_unavailable
 from particles.operations.held_release import run_release
 from particles.operations.lint import ContradictionProbeControl
 from particles.operations.paraphrases import run_paraphrases
+from particles.operations.pass_one_order import (
+    QUEUE_CLASSES,
+    OrderPolicy,
+    order_pass_one,
+    queue_class,
+    round_window,
+    transcript_hold,
+)
 from particles.operations.reanchor import prior_cursor, run_reanchor
 from particles.operations.reconcile import count_supersession_candidates, count_update_candidates
 from particles.operations.spend_estimate import (
@@ -79,6 +90,7 @@ from particles.operations.spend_estimate import (
     probe_estimate,
 )
 from particles.operations.utility_mining import estimate_judge_calls
+from particles.operations.validity import regenerate_validity
 from particles.store.particle_store import count_active_particles_without_embedding
 
 #: The line a metered run prints afterwards, named so the two can be compared.
@@ -175,20 +187,33 @@ async def _plan_budgeted_extract(
     spend; the plan projects them from the last run's recorded factors and says so.
     """
     cfg = get_config().consolidation
-    heads = _round_heads(_prioritised(pending), set())
-    window = heads[: max(20, 2 * cfg.max_pending_entries)]
+    policy = OrderPolicy.from_config()
+    heads = _round_heads(order_pass_one(pending, policy), set())
+    window = round_window(heads, max(20, 2 * cfg.max_pending_entries), policy)
     candidates = await price_candidates(session, window, {}, batched=cfg.extract_batching)
+    # round 1 under the same backlog floor the run applies.
+    hold = transcript_hold(
+        candidates,
+        limit_usd=limit,
+        remaining_usd=limit,
+        share=policy.backlog_share,
+        ceiling=cfg.max_pending_entries,
+        slots_left=cfg.max_pending_entries,
+        last_round=cfg.extract_batching and cfg.extract_max_rounds <= 1,
+    )
     first = admit_round(
         candidates,
         remaining_usd=limit,
         limit_usd=limit,
         rates={},
         slots=cfg.max_pending_entries if cfg.extract_batching else 1,
+        holds={"transcripts": hold} if hold is not None else None,
     )
     detail = (
         f"budgeted (consolidation.extract_budget_usd, limit US{format_usd(limit)}): "
         f"round 1 would read {_plural(len(first.admitted), 'snapshot')}"
         + (f" of class {first.klass}" if first.klass else "")
+        + (f" in the {first.queue_class} queue class" if first.queue_class else "")
         + f" at a worst case of US{format_usd(first.worst_case_usd)}; "
         f"{_plural(len(pending), 'pending snapshot')}, "
         f"ceiling consolidation.max_pending_entries = {cfg.max_pending_entries}"
@@ -289,6 +314,14 @@ async def plan_consolidation(  # noqa: PLR0915 — one linear walk of the pass l
         tagged = {item.snapshot_id for item in pending if item.tags & priority}
         first = sum(1 for _, snapshot_id in chosen if snapshot_id in tagged)
         priority_note = f", {first} from consolidation.priority_tags" if priority else ""
+        # the queue classes the chosen set comes from.
+        policy = OrderPolicy.from_config()
+        by_id = {item.snapshot_id: item for item in pending}
+        split = Counter(queue_class(by_id[sid], policy) for _, sid in chosen)
+        if len(split) > 1:
+            priority_note += ", by class: " + ", ".join(
+                f"{k} {split[k]}" for k in QUEUE_CLASSES if split[k]
+            )
         passes.append(
             _planned(
                 "extract",
@@ -313,6 +346,23 @@ async def plan_consolidation(  # noqa: PLR0915 — one linear walk of the pass l
                 f"{_plural(missing, 'belief')} stored without a vector "
                 f"(consolidation.embed.max_per_run = {embed_cap}); no LLM call; "
                 "skipped by the run if no embedding encoder loads",
+            )
+        )
+
+    # pass 1c — validity (zero-LLM, so not gated on semantic_ok).
+    # The plan reads the store as it is now; the run also dates what pass 1
+    # extracts.
+    if not get_config().validity_backfill.consolidate:
+        passes.append(_skipped("validity", "validity_backfill.consolidate is false"))
+    else:
+        planned_validity = await regenerate_validity(session, dry_run=True)
+        passes.append(
+            _planned(
+                "validity",
+                f"would date {planned_validity.set} of "
+                f"{_plural(planned_validity.scope, 'undated or stale claim')} from the "
+                "absolute dates in their prose, plus any claim this run extracts; "
+                "no LLM call",
             )
         )
 
@@ -470,6 +520,8 @@ async def plan_consolidation(  # noqa: PLR0915 — one linear walk of the pass l
             max_probes=0,
             scope_particle_ids=census_scope_ids,
             exclude_pairs=await covered_pair_set(session),
+            # the run admits reached pairs, so the plan counts them.
+            reached_particle_ids=await census_reached_ids(session),
         )
         await collect_cards(
             session,
@@ -493,12 +545,17 @@ async def plan_consolidation(  # noqa: PLR0915 — one linear walk of the pass l
                     if readings
                     else ""
                 ),
-                probe_estimate(probes) + context_call_estimate("verification", readings),
+                probe_estimate(probes)
+                + context_call_estimate("verification", readings, batched=True),
             )
         )
 
-    # passes 3b and 4 — zero-LLM
+    # passes 3b, 3c and 4 — zero-LLM
     passes.append(_planned("disclose", "opens, closes and regroups census records; no LLM call"))
+    if not config.consolidation.stitch.enabled:
+        passes.append(_skipped("stitch", "consolidation.stitch.enabled is false"))
+    else:
+        passes.append(_planned("stitch", "measures the subject graph store-wide; no LLM call"))
     passes.append(_planned("curation", "persists the card collection; no LLM call"))
 
     # pass 5 — utility mining: the plan IS the pass's gather
@@ -574,6 +631,27 @@ async def plan_consolidation(  # noqa: PLR0915 — one linear walk of the pass l
             "previous run; no LLM call",
         )
     )
+
+    # pass 6c — written group titles: one request per subject that
+    # has a shown group with no title, priced from the real briefs
+    titles_off = group_titles_unavailable()
+    if titles_off is not None:
+        passes.append(_skipped("group_titles", titles_off))
+    elif not semantic_ok:
+        passes.append(_skipped("group_titles", f"titles are LLM-priced ({degrade_reason})"))
+    else:
+        titles = await plan_cycle_pass(session)
+        detail = (
+            f"{titles.groups} group(s) without a title on {titles.subjects} subject(s) whose "
+            f"neighbourhood is shown as an overview (graph.max_titled_anchors = "
+            f"{config.graph.max_titled_anchors})"
+        )
+        if titles.inner_parts:
+            detail += (
+                f"; {titles.inner_groups} group(s) without a title inside their "
+                f"{titles.inner_parts} crowded group(s)"
+            )
+        passes.append(_planned("group_titles", detail, titles.estimate))
 
     _simulate_budget(plan)
     return plan

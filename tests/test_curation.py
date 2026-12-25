@@ -225,6 +225,38 @@ class TestCountActiveDependents:
         assert counts[independent.id] == 0
 
     @pytest.mark.asyncio
+    async def test_counts_only_active_particle_refs_once_each(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The column read counts what the model read counted, and builds no model."""
+        from particles.store.particle_store import ParticleRow
+
+        a = _active("base claim")
+        await insert_particle(db_session, a)
+        await insert_particle(db_session, _active("rests on a", dep_on=a.id))
+        # Names a twice: one dependent, counted once.
+        twice = _active("rests on a twice", dep_on=a.id)
+        twice.provenance.append(twice.provenance[-1].model_copy())
+        await insert_particle(db_session, twice)
+        # A retracted dependent is not ACTIVE, so it is not counted.
+        await insert_particle(
+            db_session, _active("retracted dependent", dep_on=a.id, status=Status.RETRACTED)
+        )
+        # A SOURCE ref that only mentions the word, and names a's id, is no edge.
+        wordy = _active("mentions the word")
+        wordy.provenance[0] = wordy.provenance[0].model_copy(
+            update={"corpus_entry_id": a.id, "location": 'the "PARTICLE" section'}
+        )
+        await insert_particle(db_session, wordy)
+        await db_session.flush()
+
+        def refuse(self: ParticleRow) -> None:
+            raise AssertionError("the dependents count built a particle model")
+
+        monkeypatch.setattr(ParticleRow, "to_model", refuse)
+        assert await count_active_dependents(db_session, {a.id}) == {a.id: 2}
+
+    @pytest.mark.asyncio
     async def test_empty_input(self, db_session: AsyncSession) -> None:
         assert await count_active_dependents(db_session, set()) == {}
 
@@ -904,6 +936,30 @@ class TestStakes:
 
         await score_cards(db_session, [conflict, dup])
         assert dup.leverage > conflict.leverage
+
+    @pytest.mark.asyncio
+    async def test_scoring_builds_no_particle_model(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Scoring reads ages as columns: loading every ACTIVE claim held 1.5 GB."""
+        from particles.store.particle_store import ParticleRow
+
+        old = await _belief(db_session, "old side", age_days=90)
+        new = await _belief(db_session, "new side", age_days=1)
+        await _belief(db_session, "on no card", age_days=5)
+        conflict = _card(CardKind.CONTESTED, old.id, new.id)
+        alone = _card(CardKind.CONTESTED, new.id)
+        await score_cards(db_session, [conflict, alone])
+        before = (conflict.leverage, alone.leverage)
+
+        def refuse(self: ParticleRow) -> None:
+            raise AssertionError("scoring built a particle model")
+
+        monkeypatch.setattr(ParticleRow, "to_model", refuse)
+        conflict.leverage = alone.leverage = 0.0
+        await score_cards(db_session, [conflict, alone])
+        assert (conflict.leverage, alone.leverage) == before
+        assert conflict.leverage > 0.0
 
     @pytest.mark.asyncio
     async def test_faint_use_does_not_beat_conflict(self, db_session: AsyncSession) -> None:
@@ -1799,117 +1855,48 @@ class TestContestedNarrowing:
         assert "inconsistency:rec-1" in card.diagnostic
 
 
-# ---------------------------------------------------------------------------
-# recoverable orphans fold into one gated_subjects card
-# ---------------------------------------------------------------------------
+class TestContradictionCardCarriesItsPartner:
+    """A contradiction card names both claims, so the queue briefs both."""
 
+    @staticmethod
+    def _finding(detail: str) -> Any:
+        from particles.core.schema import LintFinding
 
-class TestGatedSubjectsCard:
-    async def _orphans(self, session: AsyncSession) -> tuple[Particle, Particle, Particle]:
-        from particles.core.schema import Mutability
-        from particles.corpus.deposit import deposit_text_versioned
-
-        entry_id, _snap, _same = await deposit_text_versioned(
-            session,
-            text="a transcript",
-            uri_r="claude-code://session/gated",
-            source_type="CONVERSATION",
-            mutability=Mutability.APPEND_ONLY,
-            tags=["claude-code", "project:k1"],
+        return LintFinding(
+            particle_id="p-a",
+            finding_type="CONTRADICTION",
+            severity="ERROR",
+            detail=detail,
         )
 
-        def orphan(content: str) -> Particle:
-            return Particle(
-                content=content,
-                confidence=Confidence(
-                    value=0.7, calibration_source=CalibrationSource.EXTRACTOR_DIRECT
-                ),
-                uncertainty_nature=UncertaintyNature.EPISTEMIC,
-                provenance=[
-                    ProvenanceRef(
-                        type=ProvenanceRefType.SOURCE, corpus_entry_id=entry_id, snapshot_id=None
-                    )
-                ],
-                asserted_by="general-extractor",
-                subject_ids=[],
-            )
+    @pytest.mark.parametrize(
+        "detail",
+        [
+            "Recorded contradiction with particle p-b (two projects state different "
+            "values and each keeps its own); no probe run",
+            "Semantic contradiction with particle p-b: one says Friday, one says never",
+        ],
+    )
+    def test_both_claims_are_members_with_the_finding_first(self, detail: str) -> None:
+        from particles.operations.curation.collect import cards_from_findings
 
-        a = orphan("`codec.py` is the standard-tier core of the interchange format.")
-        b = orphan("`record_event` writes one operator event.")
-        plain = orphan("The value of memory is cross-session by definition.")
-        for p in (a, b, plain):
-            await insert_particle(session, p)
-        await session.flush()
-        return a, b, plain
+        (card,) = cards_from_findings([self._finding(detail)])
+        assert card.particle_ids == ["p-a", "p-b"]
 
-    @pytest.mark.asyncio
-    async def test_recoverable_orphans_become_one_card(self, db_session: AsyncSession) -> None:
-        a, b, plain = await self._orphans(db_session)
-        cards = await collect_cards(db_session, semantic=False)
-        [gated] = [c for c in cards if c.kind is CardKind.GATED_SUBJECTS]
-        assert gated.particle_ids == sorted([a.id, b.id])
-        assert gated.key == "gated_subjects"
-        assert gated.suggested_gestures == ["relink", "snooze"]
-        no_subject = [c.particle_ids for c in cards if c.kind is CardKind.NO_SUBJECT]
-        assert no_subject == [[plain.id]]
-        assert CurationCard.from_key("gated_subjects").kind is CardKind.GATED_SUBJECTS
+    def test_key_names_the_finding_claim_alone(self) -> None:
+        # A snooze recorded before the card carried its partner still holds,
+        # and the apply path's card targets the claim the gestures act on.
+        from particles.operations.curation.collect import cards_from_findings
 
-    @pytest.mark.asyncio
-    async def test_relink_gesture_links_every_member_in_place(
-        self, db_session: AsyncSession
-    ) -> None:
-        a, b, _plain = await self._orphans(db_session)
-        [card] = (
-            await build_curation_queue(db_session, semantic=False, kind=CardKind.GATED_SUBJECTS)
-        ).cards
-        # A batch card is briefed with a sample, never all of its beliefs.
-        assert len(card.particles) == 2
-        msg = await apply_gesture(db_session, card, "relink")
-        await db_session.commit()
-        assert msg.startswith("Relinked 2 belief(s) to 2 subject(s)")
-        for pid in (a.id, b.id):
-            same = await get_particle(db_session, pid)
-            assert same is not None and same.status is Status.ACTIVE and same.subject_ids
-        after = await build_curation_queue(db_session, semantic=False, kind=CardKind.GATED_SUBJECTS)
-        assert after.cards == []
+        (card,) = cards_from_findings([self._finding("Recorded contradiction with particle p-b")])
+        assert card.key == "contradiction:p-a"
+        assert CurationCard.from_key(card.key).particle_ids == ["p-a"]
 
-    @pytest.mark.asyncio
-    async def test_snapshot_card_resolves_by_batch_event_not_membership(
-        self, db_session: AsyncSession
-    ) -> None:
-        from particles.operations.curation import rebuild_curation_snapshot
-        from particles.store.event_store import EventRefKind, record_event
+    def test_a_detail_naming_no_partner_keeps_one_member(self) -> None:
+        from particles.operations.curation.collect import cards_from_findings
 
-        a, _b, _plain = await self._orphans(db_session)
-        await rebuild_curation_snapshot(db_session, semantic=False)
-        # An unrelated gesture touching one member does not hide the batch.
-        await record_event(
-            db_session,
-            actor="test",
-            event_type=OperatorEventType.PARTICLE_RETRACTED,
-            refs=[(EventRefKind.PARTICLE, a.id)],
-        )
-        await db_session.commit()
-        served = await build_curation_queue(db_session, kind=CardKind.GATED_SUBJECTS)
-        assert [c.key for c in served.cards] == ["gated_subjects"]
-
-        [card] = served.cards
-        await apply_gesture(db_session, card, "relink")
-        await db_session.commit()
-        served = await build_curation_queue(db_session, kind=CardKind.GATED_SUBJECTS)
-        assert served.cards == []
-
-    def test_audit_counts_the_beliefs_a_batch_card_covers(self) -> None:
-        from particles.operations.audit import build_buckets
-
-        card = CurationCard(
-            kind=CardKind.GATED_SUBJECTS,
-            particle_ids=["p1", "p2", "p3"],
-            diagnostic="",
-            suggested_gestures=gestures_for(CardKind.GATED_SUBJECTS),
-        )
-        [bucket] = build_buckets([card], exemplars_per_class=3)
-        assert bucket.kind is CardKind.GATED_SUBJECTS and bucket.count == 3
+        (card,) = cards_from_findings([self._finding("Contradicts another active belief.")])
+        assert card.particle_ids == ["p-a"]
 
 
 # ---------------------------------------------------------------------------
@@ -1938,7 +1925,7 @@ class TestSubjectlessSourceCard:
         session: AsyncSession, entry_id: str, n: int, *, start: int = 0
     ) -> list[Particle]:
         # Plain prose: no backtick span or token a relink could recover, so
-        # these stay out of the gated_subjects batch.
+        # none of these carries a suggested subject.
         base = datetime(2026, 10, 1, tzinfo=UTC)
         out: list[Particle] = []
         for i in range(start, start + n):
@@ -2307,3 +2294,254 @@ class TestObserverScopeOnCards:
         dumped = card.model_dump(mode="json")
         assert dumped["scope_note"] is None
         assert all(p["observer_scope"] is None for p in dumped["particles"])
+
+
+class TestCrossSubjectDuplicates:
+    @pytest.mark.asyncio
+    async def test_claims_filed_apart_share_one_counted_card(
+        self, db_session: AsyncSession
+    ) -> None:
+        """the finder pairs claims across Subjects, and the queue counts them."""
+        import numpy as np
+
+        from particles.core.schema import Subject
+
+        one = Subject(canonical_name="particles.db", asserted_by="test")
+        two = Subject(canonical_name="particles-engine-py", asserted_by="test")
+        await insert_subject(db_session, one)
+        await insert_subject(db_session, two)
+        a = _active("The particles database is located at /data/particles.db.")
+        b = _active("The store's database file is /data/particles.db.")
+        a = a.model_copy(update={"subject_ids": [one.id]})
+        b = b.model_copy(update={"subject_ids": [two.id]})
+        emb_a = np.array([0.6, 0.8] + [0.0] * 382, dtype=np.float32)
+        emb_b = np.array([0.61, 0.79] + [0.0] * 382, dtype=np.float32)
+        await insert_particle(db_session, a, embedding=emb_a.tolist())
+        await insert_particle(db_session, b, embedding=emb_b.tolist())
+        await db_session.flush()
+
+        result = await build_curation_queue(db_session, semantic=False)
+
+        dup = next(c for c in result.cards if c.kind is CardKind.DUPLICATE_GROUP)
+        assert set(dup.particle_ids) == {a.id, b.id}
+        assert set(dup.subject_ids) == {one.id, two.id}
+        assert result.cross_subject == {"pairs": 1, "groups": 1}
+
+        get_config().links_suggest.cross_subject = False
+        off = await build_curation_queue(db_session, semantic=False)
+        assert not any(c.kind is CardKind.DUPLICATE_GROUP for c in off.cards)
+        assert off.cross_subject == {"pairs": 0, "groups": 0}
+
+
+# --------------------------------------------------------------------------- #
+# Claims that report only their session's moment                    #
+# --------------------------------------------------------------------------- #
+
+
+class TestSessionBoundOrphans:
+    """An admitted session-bound reading keeps a subjectless claim off the subject cards."""
+
+    @staticmethod
+    async def _entry(session: AsyncSession, name: str, source_type: str = "CONVERSATION") -> str:
+        from particles.core.schema import Mutability
+        from particles.corpus.deposit import deposit_text_versioned
+
+        entry_id, _snap, _same = await deposit_text_versioned(
+            session,
+            text=f"transcript {name}",
+            uri_r=f"claude-code://session/{name}",
+            source_type=source_type,
+            mutability=Mutability.APPEND_ONLY,
+            tags=["claude-code"],
+        )
+        return entry_id
+
+    @staticmethod
+    async def _orphan(session: AsyncSession, text: str, minute: int, *entries: str) -> str:
+        from particles.core.schema import ExtractorRef
+
+        p = Particle(
+            content=text,
+            confidence=Confidence(value=0.7, calibration_source=CalibrationSource.EXTRACTOR_DIRECT),
+            uncertainty_nature=UncertaintyNature.EPISTEMIC,
+            provenance=[
+                ProvenanceRef(type=ProvenanceRefType.SOURCE, corpus_entry_id=e, snapshot_id=None)
+                for e in entries
+            ],
+            asserted_by="general-extractor",
+            asserted_at=datetime(2026, 12, 1, tzinfo=UTC) + timedelta(minutes=minute),
+            extractor_ref=ExtractorRef(name="general-extractor", version="0.30.0"),
+            subject_ids=[],
+        )
+        await insert_particle(session, p)
+        return p.id
+
+    async def _seed(self, session: AsyncSession) -> dict[str, str]:
+        from particles.core.rung_ladder import EpisodeVerdict
+        from particles.extraction.episode import regeneration_stamp
+        from particles.store.episode_store import set_episode_reading
+
+        e1 = await self._entry(session, "s1")
+        e2 = await self._entry(session, "s2")
+        note = await self._entry(session, "note", source_type="LOCAL_MARKDOWN")
+        ids = {
+            "a": await self._orphan(session, "the test run number one passed", 1, e1),
+            "b": await self._orphan(session, "the commit number two landed", 2, e1),
+            "c": await self._orphan(session, "the owner prefers short replies", 3, e1),
+            "credited": await self._orphan(session, "the build number four finished", 4, e1),
+            "suggested": await self._orphan(session, "the run number five passed", 5, e1),
+            "mixed": await self._orphan(session, "the note number six was read", 6, e1, note),
+            "lone": await self._orphan(session, "the push number seven went out", 7, e2),
+        }
+        for key, pid in ids.items():
+            verdict = EpisodeVerdict.STANDING if key == "c" else EpisodeVerdict.SESSION_BOUND
+            await set_episode_reading(session, pid, verdict=verdict, rule=regeneration_stamp())
+        await record_utility_events(session, "s-used", {ids["credited"]: "literal"})
+        ids["e1"], ids["e2"] = e1, e2
+        await session.commit()
+        return ids
+
+    @staticmethod
+    def _suggest(pid: str) -> Any:
+        from particles.operations.curation.cards import SuggestedSubject
+
+        return patch(
+            "particles.operations.curation.collect.orphan_suggestions",
+            AsyncMock(
+                return_value={
+                    pid: [SuggestedSubject(name="config.py", token_class="filename", project="k")]
+                }
+            ),
+        )
+
+    @staticmethod
+    def _admit(monkeypatch: pytest.MonkeyPatch, *stamps: str) -> None:
+        monkeypatch.setattr(get_config().curation.episode, "subject_admitted", list(stamps))
+
+    @staticmethod
+    def _members(cards: list[CurationCard]) -> dict[str, list[str]]:
+        subjectless = (CardKind.NO_SUBJECT, CardKind.SUBJECTLESS_SOURCE)
+        return {c.key: list(c.particle_ids) for c in cards if c.kind in subjectless}
+
+    @pytest.mark.asyncio
+    async def test_with_no_stamp_listed_every_orphan_is_a_member(
+        self, db_session: AsyncSession
+    ) -> None:
+        ids = await self._seed(db_session)
+        left: list[str] = []
+        with self._suggest(ids["suggested"]):
+            cards = await collect_cards(db_session, semantic=False, session_bound=left)
+        members = self._members(cards)
+        assert members[f"subjectless_source:{ids['e1']}"] == [
+            ids[k] for k in ("a", "b", "c", "credited", "suggested", "mixed")
+        ]
+        assert members[f"no_subject:{ids['lone']}"] == [ids["lone"]]
+        assert left == []
+
+    @pytest.mark.asyncio
+    async def test_an_admitted_stamp_leaves_out_the_unsuggested_session_bound(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from particles.extraction.episode import regeneration_stamp
+
+        ids = await self._seed(db_session)
+        self._admit(monkeypatch, regeneration_stamp())
+        left: list[str] = []
+        with self._suggest(ids["suggested"]):
+            cards = await collect_cards(db_session, semantic=False, session_bound=left)
+        members = self._members(cards)
+        # The standing claim, the credited one (whatever its reading says), the
+        # suggested one and the one with a non-session source stay; the lone
+        # claim's source gets no card at all.
+        assert members == {
+            f"subjectless_source:{ids['e1']}": [
+                ids[k] for k in ("c", "credited", "suggested", "mixed")
+            ]
+        }
+        assert left == sorted([ids["a"], ids["b"], ids["lone"]])
+        [source] = [c for c in cards if c.kind is CardKind.SUBJECTLESS_SOURCE]
+        assert set(source.suggested_subjects) == {ids["suggested"]}
+
+    @pytest.mark.asyncio
+    async def test_a_stamp_not_listed_leaves_out_nothing(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ids = await self._seed(db_session)
+        self._admit(monkeypatch, "prompt.episode@000000000000~anthropic:claude-sonnet-5-5")
+        left: list[str] = []
+        with self._suggest(ids["suggested"]):
+            await collect_cards(db_session, semantic=False, session_bound=left)
+        assert left == []
+
+    @pytest.mark.asyncio
+    async def test_the_collection_counts_and_lists_them_and_each_takes_its_gesture(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from particles.core.schema import Subject
+        from particles.extraction.episode import regeneration_stamp
+        from particles.operations.curation import get_curation_card
+        from particles.operations.curation.snapshot import collect_and_persist
+
+        ids = await self._seed(db_session)
+        self._admit(monkeypatch, regeneration_stamp())
+        with self._suggest(ids["suggested"]):
+            await collect_and_persist(db_session, semantic=False)
+            await db_session.commit()
+        queue = await build_curation_queue(db_session)
+        assert queue.session_bound == 3
+        assert "session_bound_ids" not in queue.model_dump()
+        listed = await build_curation_queue(db_session, session_bound=True)
+        assert [c.key for c in listed.cards] == [
+            f"no_subject:{ids[k]}" for k in ("lone", "b", "a")
+        ]  # newest first
+        assert listed.cards[0].particles and listed.cards[0].particles[0].content.startswith(
+            "the push"
+        )
+        assert "assign-subject" in listed.cards[0].suggested_gestures
+
+        subject = Subject(canonical_name="Release process", asserted_by="test")
+        await insert_subject(db_session, subject)
+        card = CurationCard.from_key(f"no_subject:{ids['a']}")
+        await apply_gesture(db_session, card, "assign-subject", subject=subject.id)
+        await db_session.commit()
+        linked = await get_particle(db_session, ids["a"])
+        assert linked is not None and linked.subject_ids == [subject.id]
+        after = await build_curation_queue(db_session, session_bound=True)
+        assert ids["a"] not in {c.particle_ids[0] for c in after.cards}
+        # The count is of claims still left out, read live as the listing is.
+        assert after.session_bound == 2 and after.open_count == 2
+        assert (await build_curation_queue(db_session)).session_bound == 2
+
+        # A left-out claim opens by its key, and a gesture on it hides it.
+        opened = await get_curation_card(db_session, f"no_subject:{ids['b']}")
+        assert opened is not None and opened.particle_ids == [ids["b"]]
+        assert opened.particles and opened.particles[0].particle_id == ids["b"]
+        assert await get_curation_card(db_session, f"no_subject:{ids['a']}") is None
+        await apply_gesture(db_session, CurationCard.from_key(f"no_subject:{ids['b']}"), "dismiss")
+        await db_session.commit()
+        hidden = await build_curation_queue(db_session, session_bound=True)
+        assert [c.key for c in hidden.cards] == [f"no_subject:{ids['lone']}"]
+        assert (await build_curation_queue(db_session)).session_bound == 1
+
+    def test_grouping_leaves_a_left_out_claim_on_no_card(self) -> None:
+        from particles.operations.curation.collect import group_orphans_by_source
+
+        def orphan(pid: str) -> CurationCard:
+            return CurationCard(
+                kind=CardKind.NO_SUBJECT,
+                particle_ids=[pid],
+                diagnostic="",
+                suggested_gestures=gestures_for(CardKind.NO_SUBJECT),
+            )
+
+        out = group_orphans_by_source(
+            [orphan(p) for p in ("a", "b", "c", "d")],
+            sources={"a": "E", "b": "E", "c": "F", "d": "F"},
+            asserted_at={},
+            uris={},
+            suppressed=set(),
+            dismissed=set(),
+            left_out={"b", "c", "d"},
+        )
+        # E keeps one orphan, so a lone card; F keeps none, so no card.
+        assert [(c.kind, c.particle_ids) for c in out] == [(CardKind.NO_SUBJECT, ["a"])]
