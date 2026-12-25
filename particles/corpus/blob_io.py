@@ -29,6 +29,12 @@ Every blob access therefore walks the tree by descriptor:
   for a blob; the hash is taken in blocks before the file is buffered, so a
   planted file of any size is refused without being read into memory.
 
+Blobs are the owner's alone: a new directory is ``0700`` and a new blob
+``0600``, whatever the umask. The shard directories an older version left
+readable are closed on the process's first access to the root, which closes
+every blob in them. An existing root keeps its mode, since an operator may have
+named a directory that holds more than blobs (RC4).
+
 A refusal raises :class:`BlobRefused`, a ``FileNotFoundError``, so every
 caller's missing-blob branch handles it unchanged: a blob that cannot be read
 safely is not there.
@@ -40,9 +46,12 @@ import contextlib
 import errno
 import hashlib
 import os
+import re
 import secrets
 import stat as stat_module
 from pathlib import Path
+
+from particles.db import make_private_directory
 
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -84,6 +93,42 @@ def _open_dir(name: str | Path, dir_fd: int | None = None) -> int:
         raise
 
 
+_SHARD_RE = re.compile(r"[0-9a-f]{2}")
+#: Roots whose shards this process has already closed, by ``(device, inode)``.
+_closed_roots: set[tuple[int, int]] = set()
+
+
+def _open_root(root: Path) -> int:
+    """A descriptor on the blob root, its shards closed to other accounts once per process."""
+    root_fd = _open_dir(root)
+    st = os.fstat(root_fd)
+    key = (st.st_dev, st.st_ino)
+    if key not in _closed_roots:
+        with contextlib.suppress(OSError):
+            for name in os.listdir(root_fd):
+                if _SHARD_RE.fullmatch(name):
+                    _close_shard(name, root_fd)
+            _closed_roots.add(key)
+    return root_fd
+
+
+def _close_shard(name: str, root_fd: int) -> None:
+    """Drop the group and other permissions of one shard directory this account owns."""
+    try:
+        fd = _open_dir(name, root_fd)
+    except OSError:
+        return
+    try:
+        st = os.fstat(fd)
+        mode = stat_module.S_IMODE(st.st_mode)
+        if mode & 0o077 and st.st_uid == os.geteuid():
+            os.fchmod(fd, mode & ~0o077)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def write_blob(root: Path, content_hash: str, content: bytes) -> Path:
     """Create ``<root>/<hh>/<hash>`` holding ``content`` unless the blob is already there.
 
@@ -103,18 +148,18 @@ def write_blob(root: Path, content_hash: str, content: bytes) -> Path:
     check_blob_root(root)
     shard = content_hash[:2]
     path = root / shard / content_hash
-    root.mkdir(parents=True, exist_ok=True)
-    root_fd = _open_dir(root)
+    make_private_directory(root)
+    root_fd = _open_root(root)
     try:
         with contextlib.suppress(FileExistsError):
-            os.mkdir(shard, 0o777, dir_fd=root_fd)
+            os.mkdir(shard, 0o700, dir_fd=root_fd)
         shard_fd = _open_dir(shard, root_fd)
         try:
             if _exists(shard_fd, content_hash) and _holds_blob(shard_fd, content_hash, path):
                 return path
             temp = f".{content_hash}.{secrets.token_hex(8)}.tmp"
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC
-            fd = os.open(temp, flags, 0o666, dir_fd=shard_fd)
+            fd = os.open(temp, flags, 0o600, dir_fd=shard_fd)
             try:
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(content)
@@ -213,7 +258,7 @@ def read_blob(root: Path, content_hash: str) -> bytes:
     """
     check_blob_root(root)
     path = root / content_hash[:2] / content_hash
-    root_fd = _open_dir(root)
+    root_fd = _open_root(root)
     try:
         shard_fd = _open_dir(content_hash[:2], root_fd)
         try:

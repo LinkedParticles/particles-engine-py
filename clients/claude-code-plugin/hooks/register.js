@@ -4,11 +4,14 @@
 var ApiError = class extends Error {
   kind;
   status;
-  constructor(kind, message, status = null) {
+  /** The engine's answer body, for a refusal that carries more than a detail. */
+  body;
+  constructor(kind, message, status = null, body = void 0) {
     super(message);
     this.name = "ApiError";
     this.kind = kind;
     this.status = status;
+    this.body = body;
   }
 };
 function detailOf(body, fallback) {
@@ -32,7 +35,7 @@ function errorForStatus(status, body, facts) {
   if (status === 401) {
     return new ApiError(
       "unauthorized",
-      facts.hasToken ? "The engine rejected the bearer token. Check the token in settings." : "This engine requires a bearer token and none is set \u2014 it may have been restarted with a PARTICLES_API_KEY. Add it in settings.",
+      facts.hasToken ? "The engine rejected the bearer token. Check the token in settings." : "This engine requires a bearer token and none is set. Create a key for this device with 'particles engine keys create' on the engine's host, and add it in settings.",
       401
     );
   }
@@ -51,7 +54,7 @@ function errorForStatus(status, body, facts) {
     );
   }
   if (status === 404) return new ApiError("not-found", detailOf(body, "Not found."), 404);
-  return new ApiError("http", detailOf(body, `Engine returned HTTP ${status}.`), status);
+  return new ApiError("http", detailOf(body, `Engine returned HTTP ${status}.`), status, body);
 }
 function networkError(facts, cause) {
   return new ApiError(
@@ -93,6 +96,7 @@ var CurationClient = class {
     if (opts.limit !== void 0) params.set("limit", String(opts.limit));
     if (opts.kind) params.set("kind", opts.kind);
     if (opts.semantic !== void 0) params.set("semantic", String(opts.semantic));
+    if (opts.dormant) params.set("dormant", "true");
     const qs = params.toString();
     return this.request("GET", `/curation${qs ? `?${qs}` : ""}`);
   }
@@ -150,11 +154,52 @@ var CurationClient = class {
       req
     );
   }
+  /** restore a claim retired as replaced: POST /particles/{id}/restore. */
+  restoreRetirement(particleId, replacement) {
+    const req = { replacement };
+    return this.request(
+      "POST",
+      `/particles/${encodeURIComponent(particleId)}/restore`,
+      req
+    );
+  }
   /** assign-subject: POST /particles/{id}/subjects. */
   assignSubject(particleId, req) {
     return this.request(
       "POST",
       `/particles/${encodeURIComponent(particleId)}/subjects`,
+      req
+    );
+  }
+  /**
+   * accept-subject: POST /particles/{id}/subjects/accept. `shown`
+   * is every suggestion the belief's brief carried; the engine answers 409,
+   * with the current suggestion, when it would link anything else.
+   */
+  acceptSubject(particleId, shown) {
+    const req = {
+      shown: shown.map((s) => ({ name: s.name, token_class: s.token_class, namespace_key: s.namespace_key ?? "" }))
+    };
+    return this.request(
+      "POST",
+      `/particles/${encodeURIComponent(particleId)}/subjects/accept`,
+      req
+    );
+  }
+  /** change-subject: POST /particles/{id}/subjects/change. */
+  changeSubject(particleId, req) {
+    return this.request(
+      "POST",
+      `/particles/${encodeURIComponent(particleId)}/subjects/change`,
+      req
+    );
+  }
+  /** undo-subject: POST /particles/{id}/subjects/undo. */
+  undoSubjectChange(particleId, eventId) {
+    const req = { event_id: eventId };
+    return this.request(
+      "POST",
+      `/particles/${encodeURIComponent(particleId)}/subjects/undo`,
       req
     );
   }
@@ -164,10 +209,11 @@ var CurationClient = class {
     return this.request("GET", `/subjects/search?${qs}`);
   }
   /** The subjects a belief is most likely about, best first: GET /particles/{id}/subject-suggestions, a read. */
-  subjectSuggestions(particleId) {
+  subjectSuggestions(particleId, limit) {
+    const qs = limit === void 0 ? "" : `?limit=${limit}`;
     return this.request(
       "GET",
-      `/particles/${encodeURIComponent(particleId)}/subject-suggestions`
+      `/particles/${encodeURIComponent(particleId)}/subject-suggestions${qs}`
     );
   }
   /** affirm: POST /curation/affirm (BELIEF_AFFIRMED). */
@@ -191,6 +237,18 @@ var CurationClient = class {
   duplicateGroup(req) {
     return this.request("POST", "/curation/duplicate-group", req);
   }
+  /** merge, link or rule separate on a stitch card: POST /curation/stranded-region. */
+  strandedRegion(req) {
+    return this.request("POST", "/curation/stranded-region", req);
+  }
+  /** affirm, retire or preview a retire of an unexamined card's members: POST /curation/unexamined. */
+  unexamined(req) {
+    return this.request("POST", "/curation/unexamined", req);
+  }
+  /** accept or reject a proposed generalization: POST /curation/abstraction. */
+  ruleOnAbstraction(req) {
+    return this.request("POST", "/curation/abstraction", req);
+  }
   /** retract a whole source: POST /corpus/{entry_id}/retract, dry run first. */
   retractCorpusEntry(entryId, reason, dryRun = false) {
     const req = { reason, dry_run: dryRun };
@@ -199,11 +257,6 @@ var CurationClient = class {
       `/corpus/${encodeURIComponent(entryId)}/retract`,
       req
     );
-  }
-  /** relink: POST /subjects/relink-gated, dry run first. */
-  relinkGated(dryRun) {
-    const req = { dry_run: dryRun };
-    return this.request("POST", "/subjects/relink-gated", req);
   }
   /** reindex: POST /reindex over the FAILED snapshots. */
   reindex() {
@@ -221,7 +274,7 @@ var CurationClient = class {
 };
 
 // ../curation-core/src/gestures.ts
-function gestureAvailability(gesture, _kind) {
+function gestureAvailability(gesture, kind) {
   switch (gesture) {
     case "comment":
     case "resolve":
@@ -238,9 +291,30 @@ function gestureAvailability(gesture, _kind) {
     case "assign-subject":
       return { kind: "v1" };
     // POST /particles/{id}/subjects
-    case "relink":
+    case "change-subject":
       return { kind: "v1" };
-    // POST /subjects/relink-gated
+    // POST /particles/{id}/subjects/change
+    case "undo-subject":
+      return { kind: "v1" };
+    // POST /particles/{id}/subjects/undo
+    case "accept-subject":
+      return { kind: "v1" };
+    // POST /particles/{id}/subjects/accept
+    case "restore":
+      return { kind: "v1" };
+    // POST /particles/{id}/restore
+    case "retire":
+      if (kind === "unexamined_reliance") return { kind: "v1" };
+      return UNKNOWN_GESTURE;
+    case "merge-subjects":
+    case "link-subject":
+    case "separate":
+      if (kind === "stranded_region") return { kind: "v1" };
+      return UNKNOWN_GESTURE;
+    case "accept":
+    case "reject":
+      if (kind === "proposed_abstraction") return { kind: "v1" };
+      return UNKNOWN_GESTURE;
     case "dismiss":
       return { kind: "v1" };
     case "affirm":
@@ -252,17 +326,18 @@ function gestureAvailability(gesture, _kind) {
     case "vouch":
       return {
         kind: "deferred",
-        note: "Vouch awaits the endorsement primitive (not active)",
-        pdr: "ADR-0140"
-      };
-    default:
-      return {
-        kind: "deferred",
-        note: "Not supported by this client version",
+        note: "Recording your own agreement with a belief is not available yet",
         pdr: ""
       };
+    default:
+      return UNKNOWN_GESTURE;
   }
 }
+var UNKNOWN_GESTURE = {
+  kind: "deferred",
+  note: "Not supported by this client version",
+  pdr: ""
+};
 function primaryGesture(kind, offered) {
   const preference = {
     stale: ["affirm", "supersede", "retract"],
@@ -275,12 +350,19 @@ function primaryGesture(kind, offered) {
     contradiction: ["supersede", "retract"],
     retraction_cascade: ["supersede", "retract"],
     broken_provenance: ["supersede", "retract"],
+    // "Link suggested" writes at once, so it is never the swipe:
+    // a swipe still opens the Assign form, where the operator confirms.
     no_subject: ["assign-subject", "supersede", "retract"],
-    gated_subjects: ["relink"],
     // one card per source; each belief keeps its own gestures.
     subjectless_source: ["dismiss"],
     duplicate_pair: ["merge"],
     duplicate_group: ["merge"],
+    // affirm opens a form over the members shown; nothing is sent unchecked.
+    unexamined_reliance: ["affirm"],
+    // A merge or link writes, so it is never the swipe.
+    stranded_region: ["snooze"],
+    // Accept asserts a new belief, so it is never the swipe.
+    proposed_abstraction: ["snooze"],
     uncited_url: ["deposit", "dismiss"],
     failed_snapshots: ["reindex"]
   };
@@ -299,6 +381,13 @@ function gestureLabel(gesture, kind = "") {
   if (kind === "contested" && gesture === "affirm") return "Stands anyway";
   if (kind === "demotion" && gesture === "affirm") return "Replacement is right";
   if (kind === "demotion" && gesture === "dismiss") return "Both hold";
+  if (kind === "demotion" && gesture === "restore") return "Replacement is wrong";
+  if (kind === "retracted_restatement" && gesture === "dismiss") return "Different claim";
+  if ((kind === "duplicate_group" || kind === "duplicate_pair") && gesture === "dismiss") return "Not duplicates";
+  if (kind === "unexamined_reliance" && gesture === "affirm") return "Read, right\u2026";
+  if (kind === "unexamined_reliance" && gesture === "retire") return "Retract several\u2026";
+  if (kind === "unexamined_reliance" && gesture === "supersede") return "Edit one\u2026";
+  if (kind === "unexamined_reliance" && gesture === "retract") return "Retract one\u2026";
   const labels = {
     affirm: "Still true",
     snooze: "Snooze",
@@ -312,7 +401,15 @@ function gestureLabel(gesture, kind = "") {
     retract: "Retract",
     reindex: "Reindex",
     "assign-subject": "Assign subject",
-    relink: "Link subjects",
+    "change-subject": "Change subject",
+    "undo-subject": "Undo",
+    "accept-subject": "Link suggested",
+    restore: "Restore",
+    "merge-subjects": "Merge subjects\u2026",
+    "link-subject": "Link subject\u2026",
+    separate: "Separate",
+    accept: "Accept",
+    reject: "Reject",
     vouch: "Vouch"
   };
   return labels[gesture] ?? gesture;
@@ -323,14 +420,27 @@ function gestureHint(gesture, kind = "") {
     "inconsistency:snooze": "Decide later. Hides the card for a while; the conflict stays open.",
     "contested:comment": "Settle the conflict: keep one side, keep both, discard both, or defer.",
     "contested:affirm": "This belief stands despite the disagreement. Hides the card for good; a conflict it is in keeps its own card.",
-    "duplicate_pair:dismiss": "They are different claims. Hides the card for good.",
+    "duplicate_pair:dismiss": "They are different claims. A lasting ruling: hides the card for good.",
     "duplicate_group:merge": "The checked members are one claim. Links them; every belief stays active. An answer shows whichever ranks highest, so check only members that state the whole claim.",
-    "duplicate_group:split": "The checked members are not the same claim as the rest. The two sides are never grouped together again.",
-    "duplicate_group:dismiss": "None of these are the same claim. Hides them for good; a later belief that joins one of them is asked about again.",
+    "duplicate_group:split": "Separates the checked beliefs from the unchecked ones; the two sides are never grouped together again. Leave at least one unchecked.",
+    "duplicate_group:dismiss": "None of these are the same claim. A lasting ruling: they are never grouped with each other again, and a later belief that joins one of them is asked about with it.",
+    "contradiction:supersede": "Replace this claim with a corrected one. The contradicting claim is unchanged.",
+    "contradiction:retract": "This claim is wrong. Retracts it; the contradicting claim stays.",
     "uncited_url:dismiss": "Not worth depositing. Stops suggesting this URL.",
     "subjectless_source:dismiss": "These beliefs can stand without a subject. Hides the card for good.",
     "demotion:affirm": "The replacement was right. Hides the card for good.",
-    "demotion:dismiss": "Both claims hold. Hides the card for good. The retired claim stays retired: assert it again if it is still needed."
+    "demotion:dismiss": "Both claims hold. Hides the card for good. The retired claim stays retired: restoring it as well is `particles particle restore --replacement holds`.",
+    "demotion:restore": "The retirement was wrong. The retired claim becomes active again as a new belief, and the replacement is retracted.",
+    "retracted_restatement:retract": "It is the claim you retracted. Retracts this belief too, naming the claim it restates.",
+    "unexamined_reliance:affirm": "You read the checked beliefs and they are right. Records that for each, for good; a later belief from this source is asked about again.",
+    "unexamined_reliance:retire": "You read the checked beliefs and none is worth keeping. Shows what it would retract and why, then retracts them with your reason. A restore returns one.",
+    "unexamined_reliance:supersede": "Replace one of these beliefs with a corrected one.",
+    "unexamined_reliance:retract": "One of these beliefs is wrong. Retracts it.",
+    "stranded_region:merge-subjects": "The two subjects are one entity. Merges the stranded subject into the other; its beliefs and names move with it. Undoable.",
+    "stranded_region:link-subject": "The belief is about the subject it names. Links it, keeping its other subjects. Undoable.",
+    "stranded_region:separate": "These subjects are about something the rest of the store does not hold. A lasting ruling; a new subject in the region brings the card back.",
+    "stranded_region:snooze": "Decide later. Hides the card for a while.",
+    "retracted_restatement:dismiss": "It is a different claim, or it should stand. Hides the card for good; a later copy gets a card of its own."
   };
   const generic = {
     affirm: "The belief is still correct. Records that and hides the card for good.",
@@ -344,7 +454,12 @@ function gestureHint(gesture, kind = "") {
     retract: "The belief is wrong. Retracts it.",
     reindex: "Re-extract the failed snapshots.",
     "assign-subject": "Attach the belief to a subject.",
-    relink: "Link every belief on this card to the files, records or commands it names, scoped by project."
+    "change-subject": "Replace the subject you assigned. Only that link changes.",
+    "undo-subject": "Take back your last subject change on this belief.",
+    "accept-subject": "Attach the suggested subject. Nothing else changes.",
+    restore: "Make the retired claim active again as a new belief.",
+    accept: "The generalization is faithful. Asserts it as a derived belief linked to these specifics.",
+    reject: "The generalization is wrong or unhelpful. Discards it; it is not proposed again."
   };
   return byKind[`${kind}:${gesture}`] ?? generic[gesture] ?? "";
 }
@@ -376,7 +491,7 @@ var REASON_NOTES = {
   TRUST_DEMOTED: "its source lost trust",
   LOWER_TRUST_SOURCE: "a more trusted source said otherwise",
   SUPERSEDED_BY_REINDEX: "replaced when its source was extracted again",
-  SUPERSEDED_BY_UPDATE: "a newer claim from the same source replaced it",
+  SUPERSEDED_BY_UPDATE: "a claim from a later-dated source replaced it",
   SUPERSEDED_BY_REANCHOR: "replaced by a restatement dated to the state it described",
   DOCUMENT_SUPERSEDED: "its source document was superseded",
   VALIDITY_EXPIRED: "its validity period ended",
@@ -396,12 +511,94 @@ function isQuarantined(status, reason) {
 }
 
 // ../curation-core/src/view.ts
+var NEARBY_LIMIT = 3;
+function nearbyReason(named, neighbours) {
+  const similar = `${neighbours} similar claim${neighbours === 1 ? "" : "s"}`;
+  if (named) return neighbours > 0 ? `Named in the claim, on ${similar}` : "Named in the claim";
+  return `On ${similar}`;
+}
+function nearbySubjects(found, suggested = []) {
+  const shown = new Set(suggested.map((s) => s.subject_id).filter(Boolean));
+  const out = [];
+  for (const item of found) {
+    const id = item.subject.id;
+    if (typeof id !== "string" || id === "" || shown.has(id)) continue;
+    const name = item.subject.canonical_name;
+    out.push({ subjectId: id, name, label: `${nearbyReason(item.named, item.neighbours)}: \`${name}\`` });
+    if (out.length === NEARBY_LIMIT) break;
+  }
+  return out;
+}
+function suggestedIds(card) {
+  const byCard = card.suggested_subjects ?? {};
+  const byBrief = new Set(
+    (card.particles ?? []).filter((b) => (b.suggested_subjects ?? []).length > 0).map((b) => b.particle_id)
+  );
+  return (card.particle_ids ?? []).filter((id) => (byCard[id] ?? []).length > 0 || byBrief.has(id));
+}
+function otherIds(card) {
+  const suggested = new Set(suggestedIds(card));
+  return (card.particle_ids ?? []).filter((id) => !suggested.has(id));
+}
+function foldsOthers(card) {
+  return card.kind === "subjectless_source" && suggestedIds(card).length > 0;
+}
+function needsFullCard(card) {
+  return (card.particles ?? []).length < (card.particle_ids ?? []).length;
+}
+function othersText(count) {
+  return `${count.toLocaleString()} ${count === 1 ? "other" : "others"} with no subject`;
+}
+var OTHERS_DISMISS_HINT = "The beliefs with no suggested subject can stand without one. Hides those for good; the ones with a suggestion stay on the card.";
+function nearbyWanted(view, nearby = {}) {
+  return view.refs.flatMap((r) => r.type === "brief" && r.row && !(r.brief.particleId in nearby) ? [r.brief.particleId] : []);
+}
 var MEMBER_GESTURES = ["assign-subject", "supersede", "retract"];
-var ASSIGNED_GESTURES = ["supersede"];
+var ASSIGNED_GESTURES = ["change-subject", "undo-subject"];
+var ASSIGNED_GESTURES_OLD_ENGINE = ["supersede"];
+var ASSIGNED_GESTURES_SEVERAL = ["undo-subject"];
+var SUGGESTED_MEMBER_GESTURES = ["accept-subject", ...MEMBER_GESTURES];
+function assignedGestures(mark) {
+  if (mark.subjectId && mark.eventId) return ASSIGNED_GESTURES;
+  return mark.eventId ? ASSIGNED_GESTURES_SEVERAL : ASSIGNED_GESTURES_OLD_ENGINE;
+}
+function suggestedText(s) {
+  const label = s.class_label || s.token_class;
+  return `Suggested subject: \`${s.name}\` (${label}, in ${s.project}${s.subject_id ? "" : "; new"})`;
+}
 var NEXT_CARD = "next-card";
 var NEXT_CARD_LABEL = "Next card";
 function assignedText(subject) {
   return `Subject assigned: ${subject}`;
+}
+function changedText(subject) {
+  return `Subject changed: ${subject}`;
+}
+function markText(mark) {
+  return mark.changed ? changedText(mark.subject) : assignedText(mark.subject);
+}
+var RETIREMENT_DETAILS_SUMMARY = "How was it retired?";
+function particleLinkLabel(particleId) {
+  return `particle ${particleId.slice(0, 8)} \u2192`;
+}
+function textParts(text, ids) {
+  const known = ids.filter(Boolean);
+  const out = [];
+  let rest = text;
+  while (rest) {
+    let at = -1;
+    let hit = "";
+    for (const id of known) {
+      const i = rest.indexOf(id);
+      if (i !== -1 && (at === -1 || i < at)) [at, hit] = [i, id];
+    }
+    if (at === -1) break;
+    if (at > 0) out.push({ text: rest.slice(0, at) });
+    out.push({ text: hit, particleId: hit });
+    rest = rest.slice(at + hit.length);
+  }
+  if (rest) out.push({ text: rest });
+  return out;
 }
 var PAGE_PREVIOUS_LABEL = "Previous";
 var PAGE_NEXT_LABEL = "Next";
@@ -431,13 +628,27 @@ function cardView(card, opts) {
 }
 function diagnosticOf(card) {
   if (drawsConflict(card) && typeof card.conflict_note === "string") return card.conflict_note;
+  if (drawsDemotion(card)) return "";
   return card.diagnostic ?? "";
+}
+function drawsDemotion(card) {
+  return card.kind === "demotion" && !drawsConflict(card) && (card.particles ?? []).length === 2;
 }
 function drawsConflict(card) {
   return Boolean(card.conflict && (card.conflict.a || card.conflict.b));
 }
+function restatesVerbatim(card) {
+  return card.kind === "retracted_restatement" && card.restates_verbatim === true;
+}
+var VERBATIM_DISMISS_LABEL = "Holds here";
+var VERBATIM_DISMISS_HINT = "The retraction does not apply to this copy: the claim holds where it is stated. Hides the card for good; a later copy gets a card of its own.";
+function labelOf(gesture, card) {
+  if (gesture === "dismiss" && restatesVerbatim(card)) return VERBATIM_DISMISS_LABEL;
+  return gestureLabel(gesture, card.kind ?? "");
+}
 function hintOf(gesture, card) {
   const kind = card.kind ?? "";
+  if (gesture === "dismiss" && restatesVerbatim(card)) return VERBATIM_DISMISS_HINT;
   const retired = card.retired_value;
   const own = retired ? retiredValueHint(gesture, retiredRuling(retired.retirement)) : void 0;
   return own ?? gestureHint(gesture, kind);
@@ -446,7 +657,7 @@ function action(gesture, kind, primary, card) {
   const avail = gestureAvailability(gesture, kind);
   const out = {
     gesture,
-    label: gestureLabel(gesture, kind),
+    label: card ? labelOf(gesture, card) : gestureLabel(gesture, kind),
     hint: card ? hintOf(gesture, card) : gestureHint(gesture, kind),
     primary: gesture === primary,
     danger: isDangerGesture(gesture),
@@ -459,22 +670,53 @@ function allAssigned(card, opts) {
   if (card.kind !== "subjectless_source" || !opts.assigned) return false;
   const briefs = card.particles ?? [];
   const ids = card.particle_ids ?? [];
+  if (foldsOthers(card) && !opts.others) {
+    const briefed = new Set(briefs.map((b) => b.particle_id));
+    return suggestedIds(card).every((id) => briefed.has(id) && id in opts.assigned);
+  }
   return briefs.length > 0 && ids.length === briefs.length && briefs.every((b) => b.particle_id in opts.assigned);
+}
+function groupClaimCount(card) {
+  const setOf = /* @__PURE__ */ new Map();
+  for (const set of card.linked_sets ?? []) for (const pid of set) setOf.set(pid, set);
+  const seen = /* @__PURE__ */ new Set();
+  let n = 0;
+  for (const pid of card.particle_ids ?? []) {
+    if (seen.has(pid)) continue;
+    for (const member of setOf.get(pid) ?? [pid]) seen.add(member);
+    n += 1;
+  }
+  return n;
+}
+function offeredOf(card, opts) {
+  let offered = card.suggested_gestures ?? [];
+  if (card.kind === "duplicate_group" && groupClaimCount(card) <= 2) {
+    offered = offered.filter((g) => g !== "split");
+  }
+  if (!foldsOthers(card)) return offered;
+  const rest = offered.filter((g) => g !== "dismiss");
+  return opts.others && otherIds(card).length > 0 ? ["dismiss", ...rest] : rest;
 }
 function nextCardAction() {
   return { gesture: NEXT_CARD, label: NEXT_CARD_LABEL, hint: "", primary: true, danger: false, enabled: true };
 }
 function actionsOf(card, opts) {
   if (opts.readOnly) return [];
-  const offered = card.suggested_gestures ?? [];
+  const offered = offeredOf(card, opts);
   const kind = card.kind ?? "";
-  const primary = primaryGesture(kind, offered);
-  return offered.map((g) => action(g, kind, primary, card));
+  const primary = foldsOthers(card) ? null : primaryGesture(kind, offered);
+  return offered.map((g) => {
+    const out = action(g, kind, primary, card);
+    return g === "dismiss" && foldsOthers(card) ? { ...out, hint: OTHERS_DISMISS_HINT } : out;
+  });
 }
 function helpOf(card, opts) {
   if (opts.readOnly) return [];
   const kind = card.kind ?? "";
-  return (card.suggested_gestures ?? []).filter((g) => gestureAvailability(g, kind).kind === "v1").map((g) => ({ label: gestureLabel(g, kind), hint: hintOf(g, card) })).filter((row) => row.hint);
+  return offeredOf(card, opts).filter((g) => gestureAvailability(g, kind).kind === "v1").map((g) => ({
+    label: labelOf(g, card),
+    hint: g === "dismiss" && foldsOthers(card) ? OTHERS_DISMISS_HINT : hintOf(g, card)
+  })).filter((row) => row.hint);
 }
 function linkText(text) {
   return { text, linkable: /^https?:\/\//.test(text) };
@@ -492,12 +734,28 @@ function refsOf(card, opts) {
     const group = card.kind === "duplicate_group";
     const linked = /* @__PURE__ */ new Map();
     for (const set of card.linked_sets ?? []) for (const pid of set) linked.set(pid, set);
-    const sides = card.kind === "demotion" && briefs.length === 2 ? ["Retired", "Replacement"] : null;
+    const sides = drawsDemotion(card) ? ["Retired", "Replacement"] : card.kind === "retracted_restatement" && briefs.length === 2 ? ["Restatement", "Retracted claim"] : (
+      // The card's gestures act on its first claim.
+      card.kind === "contradiction" && briefs.length === 2 ? ["This claim", "Contradicting claim"] : null
+    );
+    const fold = source && foldsOthers(card);
+    const suggested = new Set(fold ? suggestedIds(card) : []);
+    const others = fold ? otherIds(card).length : 0;
+    const rows = fold ? [
+      ...briefs.filter((b) => suggested.has(b.particle_id)),
+      ...opts.others ? briefs.filter((b) => !suggested.has(b.particle_id)) : []
+    ] : briefs;
+    const foldLine = others > 0 ? { type: "others", label: othersText(others), open: !!opts.others } : null;
+    let foldDrawn = false;
     const page = source && opts.page && opts.page.size > 0 ? opts.page : null;
-    const size = page?.size ?? briefs.length;
-    const start2 = page ? Math.max(0, Math.min(page.start, Math.floor((briefs.length - 1) / size) * size)) : 0;
-    const shown = page ? briefs.slice(start2, start2 + size) : briefs;
+    const size = page?.size ?? rows.length;
+    const start2 = page ? Math.max(0, Math.min(page.start, Math.floor((rows.length - 1) / Math.max(size, 1)) * size)) : 0;
+    const shown = page ? rows.slice(start2, start2 + size) : rows;
     for (const [i, b] of shown.entries()) {
+      if (foldLine && !foldDrawn && !suggested.has(b.particle_id)) {
+        out.push(foldLine);
+        foldDrawn = true;
+      }
       if (sides) out.push({ type: "side", label: sides[i], flagged: false });
       if (group) {
         const set = linked.get(b.particle_id);
@@ -505,26 +763,41 @@ function refsOf(card, opts) {
         if (label) out.push({ type: "side", label, flagged: false });
       }
       const block = { type: "brief", brief: briefView(b), flagged: false };
-      const subject = source ? opts.assigned?.[b.particle_id] : void 0;
-      if (subject !== void 0) block.assigned = assignedText(subject);
+      const mark = source ? opts.assigned?.[b.particle_id] : void 0;
+      if (mark !== void 0) {
+        block.assigned = markText(mark);
+        delete block.brief.suggested;
+      }
       if (source && !opts.readOnly) {
-        const gestures = subject !== void 0 ? ASSIGNED_GESTURES : MEMBER_GESTURES;
+        const gestures = mark !== void 0 ? assignedGestures(mark) : (b.suggested_subjects ?? []).length > 0 ? SUGGESTED_MEMBER_GESTURES : MEMBER_GESTURES;
         block.actions = gestures.map((g) => action(g, "no_subject", null));
+      }
+      const takesSubjects = !opts.readOnly && mark === void 0 && (source || card.kind === "no_subject") && (b.subject_labels ?? []).length === 0;
+      if (takesSubjects) {
+        block.row = true;
+        const found = opts.nearby?.[b.particle_id];
+        const subjects = found ? nearbySubjects(found, b.suggested_subjects ?? []) : [];
+        if (subjects.length) block.subjects = subjects;
       }
       out.push(block);
     }
-    if (page && briefs.length > size) {
+    if (page && rows.length > size) {
       out.push({
         type: "pager",
-        text: pageText(start2 + 1, start2 + shown.length, briefs.length),
+        text: pageText(start2 + 1, start2 + shown.length, rows.length),
         start: start2,
         size,
         previous: start2 > 0,
-        next: start2 + size < briefs.length
+        next: start2 + size < rows.length
       });
     }
+    if (fold) {
+      const more2 = suggested.size - briefs.filter((b) => suggested.has(b.particle_id)).length;
+      if (more2 > 0) out.push({ type: "show-all", label: `Show all ${suggested.size} suggestions (${more2} more)` });
+      if (foldLine && !foldDrawn) out.push(foldLine);
+    }
     const more = ids.length - briefs.length;
-    if ((source || group) && more > 0) {
+    if ((source && !fold || group) && more > 0) {
       out.push({ type: "show-all", label: `Show all ${ids.length} (${more} more)` });
     }
   } else if (ids.length > 0) {
@@ -534,8 +807,19 @@ function refsOf(card, opts) {
     const cut = classes.map((c) => c.map((p) => p.slice(0, 8)).join(", ")).join(" | ");
     out.push({ type: "note", text: `Ruled earlier as different claims: ${cut}` });
   }
+  const record = card.demotion?.notes ?? [];
+  if (card.demotion && record.length > 0) {
+    const named = [card.demotion.retired_id, card.demotion.replacement_id];
+    out.push({
+      type: "details",
+      summary: RETIREMENT_DETAILS_SUMMARY,
+      lines: record.map((text) => textParts(text, named))
+    });
+  }
   if (card.verdict) out.push({ type: "verdict", text: verdictText(card.verdict) });
   if (card.scope_note) out.push({ type: "note", text: card.scope_note });
+  if (card.stake_note) out.push({ type: "note", text: `${card.stake_note} Stitch card: ${card.stake_card ?? ""}` });
+  if (card.source_note) out.push({ type: "note", text: card.source_note });
   if (card.corpus_url) {
     if (out.length) out.push({ type: "break" });
     out.push({ type: "url", url: linkText(card.corpus_url) });
@@ -543,7 +827,11 @@ function refsOf(card, opts) {
   return out;
 }
 function briefView(b) {
-  const out = { particleId: b.particle_id, claim: b.content ?? "" };
+  const out = {
+    particleId: b.particle_id,
+    linkLabel: particleLinkLabel(b.particle_id),
+    claim: b.content ?? ""
+  };
   const bits = [];
   const subjects = b.subject_labels ?? [];
   if (subjects.length) bits.push(subjects.join(", "));
@@ -551,10 +839,16 @@ function briefView(b) {
   if (b.status) bits.push(statusText(b.status, b.status_reason));
   if (b.asserted_at) bits.push(`asserted ${String(b.asserted_at).slice(0, 10)}`);
   if (b.observer_scope) bits.push(`in view: ${scopeText(b.observer_scope)}`);
+  if (typeof b.exposure_sessions === "number") {
+    const last = b.last_exposed_at ? `, last ${String(b.last_exposed_at).slice(0, 10)}` : "";
+    bits.push(`shown to ${b.exposure_sessions} sessions${last}`);
+  }
   if (bits.length) out.meta = bits.join(" \xB7 ");
   const note2 = reasonNote(b.status_reason);
   if (note2) out.reason = `${note2[0].toUpperCase()}${note2.slice(1)}.`;
   if (b.source_uri) out.source = linkText(b.source_uri);
+  const suggested = subjects.length ? [] : b.suggested_subjects ?? [];
+  if (suggested.length) out.suggested = suggested.map(suggestedText);
   return out;
 }
 function scopeText(s) {
@@ -596,25 +890,109 @@ var KIND_FILTER = [
   "retraction_cascade",
   "broken_provenance",
   "no_subject",
-  "gated_subjects",
   "subjectless_source",
   "duplicate_group",
+  // beliefs sessions keep being shown that nobody has examined.
+  "unexamined_reliance",
+  // subjects joined to the rest by one claim or none, with a link to offer.
+  "stranded_region",
   "uncited_url",
-  "failed_snapshots"
+  "failed_snapshots",
+  // Listed only on request: the queue leaves this kind out (see onRequestText).
+  "demotion"
 ];
+var KIND_FILTER_LABELS = {
+  demotion: "retired as replaced"
+};
 function kindFilterLabel(kind) {
-  return kind === "" ? "All kinds" : kind.replace(/_/g, " ");
+  return kind === "" ? "All kinds" : KIND_FILTER_LABELS[kind] ?? kind.replace(/_/g, " ");
 }
-function queueHeader(batch, open) {
-  const cards = (k) => `${k.toLocaleString()} ${k === 1 ? "card" : "cards"}`;
-  return open > batch ? `Top ${batch.toLocaleString()} of ${cards(open)} open, by leverage` : `${cards(batch)} open`;
+function reachView(resp, listingDormant) {
+  const reach = resp.reach;
+  if (!reach?.applied) return null;
+  return {
+    open: resp.open_count ?? 0,
+    dormant: reach.dormant ?? 0,
+    windowDays: reach.window_days ?? 0,
+    listingDormant
+  };
+}
+function backlogOf(resp, batch, listingDormant) {
+  const reach = resp.reach;
+  if (!reach?.applied) return openCountOf(resp.open_count, batch);
+  return Math.max((listingDormant ? reach.dormant : reach.awake) ?? 0, batch);
+}
+var cardsOf = (k) => `${k.toLocaleString()} ${k === 1 ? "card" : "cards"}`;
+function queueHeader(batch, open, reach) {
+  if (reach) {
+    const word = reach.listingDormant ? "dormant" : "awake";
+    const all = `(${reach.open.toLocaleString()} open)`;
+    return open > batch ? `Top ${batch.toLocaleString()} of ${open.toLocaleString()} ${word} ${open === 1 ? "card" : "cards"} ${all}, by leverage` : `${batch.toLocaleString()} ${word} ${batch === 1 ? "card" : "cards"} ${all}`;
+  }
+  return open > batch ? `Top ${batch.toLocaleString()} of ${cardsOf(open)} open, by leverage` : `${cardsOf(batch)} open`;
 }
 function openCountOf(openCount, batch) {
   return Math.max(openCount ?? 0, batch);
 }
-function emptyText(open) {
+function emptyText(open, reach) {
+  if (reach) {
+    const word = reach.listingDormant ? "dormant" : "awake";
+    if (open > 0) {
+      return `Batch done. ${open.toLocaleString()} more ${word}, ranked below this batch. Refresh for the next batch.`;
+    }
+    if (reach.listingDormant) return "No dormant cards. Every open card is awake.";
+    return reach.dormant > 0 ? `No awake cards left. ${cardsOf(reach.dormant)} ${reach.dormant === 1 ? "remains" : "remain"} dormant.` : "Queue clear. Nothing to curate right now.";
+  }
   return open > 0 ? `Batch done. ${open} more open, ranked below this batch. Refresh for the next batch.` : "Queue clear. Nothing to curate right now.";
 }
+function reachText(reach) {
+  if (!reach || reach.dormant === 0) return null;
+  const days = `${reach.windowDays.toLocaleString()} ${reach.windowDays === 1 ? "day" : "days"}`;
+  const why = `no session was shown, served or used their beliefs in the last ${days}`;
+  return reach.listingDormant ? `Dormant cards: ${why}. Each stays open and takes the same actions.` : `${cardsOf(reach.dormant)} dormant: ${why}.`;
+}
+var SUBJECTLESS_KINDS = ["no_subject", "subjectless_source"];
+function onRequestText(resp) {
+  const counted = Object.entries(resp.on_request ?? {}).filter(([kind, n]) => n > 0 && !SUBJECTLESS_KINDS.includes(kind)).sort(([a], [b]) => a.localeCompare(b));
+  if (counted.length === 0) return null;
+  const parts = counted.map(
+    ([kind, n]) => `${n.toLocaleString()} \u201C${kindFilterLabel(kind)}\u201D ${n === 1 ? "card" : "cards"}`
+  );
+  const total = counted.reduce((a, [, n]) => a + n, 0);
+  const listed = counted.every(([kind]) => KIND_FILTER.includes(kind));
+  return `${parts.join(", ")} ${total === 1 ? "is" : "are"} listed only on request: the engine has already acted, and a ruling records whether it was right.` + (listed ? " Choose the kind in the filter to list them." : "");
+}
+function subjectlessOnRequestText(resp) {
+  const counts = resp.on_request ?? {};
+  const total = SUBJECTLESS_KINDS.reduce((a, kind) => a + Math.max(counts[kind] ?? 0, 0), 0);
+  if (total === 0) return null;
+  return `${total.toLocaleString()} ${total === 1 ? "card" : "cards"} of claims with no subject and no suggestion ${total === 1 ? "is" : "are"} listed only on request. Choose the kind in the filter to list them.`;
+}
+function sessionBoundText(resp) {
+  const n = Math.max(resp.session_bound ?? 0, 0);
+  if (n === 0) return null;
+  return n === 1 ? "1 claim that reports only its session's moment is not asked for a subject." : `${n.toLocaleString()} claims that report only their session's moment are not asked for a subject.`;
+}
+function onRequestLines(resp) {
+  return [onRequestText(resp), subjectlessOnRequestText(resp), sessionBoundText(resp)].filter(
+    (line) => line !== null
+  );
+}
+function reachNotAppliedText(resp) {
+  const reach = resp.reach;
+  if (!reach || reach.applied) return null;
+  if (reach.reason === "no_evidence") {
+    return "Reach rule not applied: the store recorded no session exposure and no use in its window, so every open card is offered.";
+  }
+  if (reach.reason === "collection_predates_reach") {
+    return "Reach rule not applied: the stored collection was built before the rule. Rebuild the queue to apply it.";
+  }
+  return null;
+}
+function dormantUnavailable(resp, listingDormant) {
+  return listingDormant && !resp.reach?.applied;
+}
+var DORMANT_LABEL = "Dormant cards";
 var SEMANTIC_SKIPPED_TEXT = "Semantic finders unavailable (LLM error \u2014 check the engine's API key / credit balance). Showing structural cards only.";
 function readOnlyText(reason) {
   return `${reason} Reviewing without write gestures.`;
@@ -624,14 +1002,58 @@ var REFRESH_LABEL = "Refresh";
 var HELP_SUMMARY = "What do these do?";
 
 // ../curation-core/src/actions.ts
+var REQUIRED_FIELD = "Needed before you continue.";
+var REQUIRED_CHOICE = "Check at least one.";
+function requiredText(field) {
+  return field.type === "choice" || field.type === "choices" ? REQUIRED_CHOICE : REQUIRED_FIELD;
+}
+function missingRequired(form, values) {
+  return (form.fields ?? []).filter((f) => f.required && !(values[f.name] ?? "").trim()).map((f) => f.name);
+}
+var RELOAD_CARD = "Reload the card to see the belief's subjects.";
+var SUBJECTS_MOVED_NOTICE = `This belief's subjects changed since this card was loaded. ${RELOAD_CARD}`;
+var SUGGESTION_MOVED_NOTICE = "The suggested subject changed since this card was loaded. Nothing was linked; the card now shows the current suggestion.";
+var SUGGESTION_GONE_NOTICE = "This belief no longer has a suggested subject. Nothing was linked.";
+function acceptedNotice(particleId, mark) {
+  const undo = mark.eventId ? ` Undo: particles particle undo-subject ${particleId.slice(0, 8)} ${mark.eventId}` : "";
+  return `Linked to ${mark.subject}.${undo}`;
+}
+var RESTORE_TITLE = "Restore the retired claim";
+var RESTORE_MESSAGE = "The retired claim becomes active again as a new belief, and the replacement is retracted (ACTIVE \u2192 RETRACTED). The retirement stays on record.";
+var REJECT_TITLE = "Reject the generalization";
+var REJECT_MESSAGE = "The generalization is discarded and is not proposed again. The specifics under it stay as they are.";
+var ABSTRACTION_ROUTE_MISSING_NOTICE = "This engine cannot accept or reject a generalization yet. Update the engine, or snooze the card.";
 var KEPT = { resolved: false };
 var DONE = { resolved: true };
 async function confirm(ctx, title, message, confirmLabel) {
   return await ctx.ask({ title, message, confirmLabel }) !== null;
 }
+async function ruleOnAbstraction(client2, req) {
+  try {
+    await client2.ruleOnAbstraction(req);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return { resolved: false, notice: ABSTRACTION_ROUTE_MISSING_NOTICE };
+    throw e;
+  }
+  return DONE;
+}
 async function perform(gesture, card, ctx) {
   const client2 = ctx.client;
   const ids = card.particle_ids ?? [];
+  if (card.kind === "unexamined_reliance") {
+    if (gesture === "affirm" || gesture === "retire") return ruleOnUnexamined(gesture, card, ctx);
+    if ((gesture === "supersede" || gesture === "retract") && ids.length > 1) {
+      const one = await pickUnexaminedMember(gesture, card, ctx);
+      if (!one) return KEPT;
+      const result = await perform(gesture, { ...card, particle_ids: [one] }, ctx);
+      return result.resolved ? { ...result, ...await afterMembers(card, [one], ctx) } : result;
+    }
+  }
+  if (card.kind === "stranded_region") {
+    if (gesture === "merge-subjects" || gesture === "link-subject" || gesture === "separate") {
+      return ruleOnRegion(gesture, card, ctx);
+    }
+  }
   switch (gesture) {
     case "resolve":
     case "comment":
@@ -687,6 +1109,14 @@ async function perform(gesture, card, ctx) {
     }
     case "assign-subject": {
       if (ids.length === 0) return KEPT;
+      if (ctx.pick) {
+        const written2 = await client2.assignSubject(ids[0], { subject_id: ctx.pick.subjectId });
+        return {
+          resolved: true,
+          assigned: ctx.pick.name,
+          mark: markOf(ctx.pick.name, written2?.subject_id ?? ctx.pick.subjectId, written2?.event_id)
+        };
+      }
       const claim = (card.particles ?? []).find((p) => p.particle_id === ids[0])?.content;
       const out = await ctx.ask({
         title: "Assign subject",
@@ -699,26 +1129,79 @@ async function perform(gesture, card, ctx) {
       });
       if (!out || !out.subject) return KEPT;
       const value = out.subject.trim();
-      const isId = /^[0-9a-fA-F-]{36}$/.test(value);
-      await client2.assignSubject(ids[0], isId ? { subject_id: value } : { subject_name: value });
-      return { resolved: true, assigned: (out[SUBJECT_LABEL("subject")] ?? "").trim() || value };
+      const isId = isSubjectId(value);
+      const written = await client2.assignSubject(ids[0], isId ? { subject_id: value } : { subject_name: value });
+      const name = (out[SUBJECT_LABEL("subject")] ?? "").trim() || value;
+      return { resolved: true, assigned: name, mark: markOf(name, written?.subject_id, written?.event_id) };
+    }
+    case "accept-subject": {
+      if (ids.length === 0) return KEPT;
+      const shown = (card.particles ?? []).find((p) => p.particle_id === ids[0])?.suggested_subjects ?? [];
+      if (shown.length === 0) return KEPT;
+      let written;
+      try {
+        written = await client2.acceptSubject(ids[0], shown);
+      } catch (e) {
+        const current = suggestionOf(e);
+        if (current === null) throw e;
+        return {
+          resolved: false,
+          notice: current.length ? SUGGESTION_MOVED_NOTICE : SUGGESTION_GONE_NOTICE,
+          suggested: current
+        };
+      }
+      const linked = written.subject_ids ?? [];
+      const name = shown.map((s) => s.name).join(", ");
+      return {
+        resolved: true,
+        assigned: name,
+        mark: markOf(name, linked.length === 1 ? linked[0] : void 0, written.event_id)
+      };
+    }
+    case "change-subject": {
+      const mark = ctx.mark;
+      if (ids.length === 0 || !mark?.subjectId) return KEPT;
+      const claim = (card.particles ?? []).find((p) => p.particle_id === ids[0])?.content;
+      const out = await ctx.ask({
+        title: "Change subject",
+        message: `Replace ${mark.subject} on this claim. Its confidence and provenance stay as they are; only this subject link changes.`,
+        ...claim ? { about: claim } : {},
+        fields: [
+          { name: "subject", label: "Pick a suggestion, search subjects, or type a new name", type: "subject", particleId: ids[0] }
+        ],
+        confirmLabel: "Change"
+      });
+      if (!out || !out.subject) return KEPT;
+      const value = out.subject.trim();
+      const isId = isSubjectId(value);
+      if (isId && value === mark.subjectId) return KEPT;
+      const target = isId ? { to_subject_id: value } : { to_subject_name: value };
+      const written = await subjectWrite(
+        () => client2.changeSubject(ids[0], { from_subject_id: mark.subjectId, ...target })
+      );
+      if (typeof written === "string") return { resolved: false, notice: written };
+      const name = written.added_subject_name ?? ((out[SUBJECT_LABEL("subject")] ?? "").trim() || value);
+      const next = markOf(name, written.added_subject_id ?? void 0, written.event_id);
+      return { resolved: true, mark: { ...next, changed: true, previous: mark } };
+    }
+    case "undo-subject": {
+      const mark = ctx.mark;
+      if (ids.length === 0 || !mark?.eventId) return KEPT;
+      const written = await subjectWrite(() => client2.undoSubjectChange(ids[0], mark.eventId));
+      if (typeof written === "string") return { resolved: false, notice: written };
+      return { resolved: true, mark: mark.previous ?? null };
     }
     case "retract":
       return retract(card, ctx);
-    case "reindex": {
-      await client2.reindex();
+    case "restore": {
+      if (card.kind !== "demotion" || ids.length !== 2) return KEPT;
+      const ok = await confirm(ctx, RESTORE_TITLE, RESTORE_MESSAGE, "Restore");
+      if (!ok) return KEPT;
+      await client2.restoreRetirement(ids[0], "wrong");
       return DONE;
     }
-    case "relink": {
-      const plan = await client2.relinkGated(true);
-      const ok = await confirm(
-        ctx,
-        "Link subjects",
-        `Link ${plan.recoverable} belief(s) to the project-scoped subjects they name? Nothing else about them changes.`,
-        "Link"
-      );
-      if (!ok) return KEPT;
-      await client2.relinkGated(false);
+    case "reindex": {
+      await client2.reindex();
       return DONE;
     }
     case "affirm": {
@@ -729,6 +1212,21 @@ async function perform(gesture, card, ctx) {
       await client2.snoozeCard(card.key, ids);
       return DONE;
     }
+    case "accept":
+      if (card.kind !== "proposed_abstraction") return KEPT;
+      return ruleOnAbstraction(client2, { card_key: card.key, gesture: "accept" });
+    case "reject": {
+      if (card.kind !== "proposed_abstraction") return KEPT;
+      const out = await ctx.ask({
+        title: REJECT_TITLE,
+        message: REJECT_MESSAGE,
+        fields: [{ name: "reason", label: "Reason (optional)", type: "text" }],
+        confirmLabel: "Reject"
+      });
+      if (!out) return KEPT;
+      const reason = (out.reason || "").trim();
+      return ruleOnAbstraction(client2, { card_key: card.key, gesture: "reject", ...reason ? { reason } : {} });
+    }
     case "next-card":
       return DONE;
     case "dismiss": {
@@ -737,6 +1235,13 @@ async function perform(gesture, card, ctx) {
         return DONE;
       }
       if (card.kind === "duplicate_group") return ruleOnGroup("dismiss", card, ctx);
+      if (card.kind === "stranded_region") return ruleOnRegion("separate", card, ctx);
+      if (foldsOthers(card)) {
+        const others = otherIds(card);
+        if (others.length === 0) return KEPT;
+        await client2.snoozeCard(card.key, others);
+        return { resolved: false, dismissed: others };
+      }
       await client2.snoozeCard(card.key, ids);
       return DONE;
     }
@@ -753,12 +1258,40 @@ var GROUP_FORMS = {
   },
   split: {
     title: "Split off",
-    message: "Check the members that are not the same claim as the rest. The two sides are never grouped together again.",
-    label: "Not the same claim as the rest",
+    message: "Check the beliefs to separate from the others, and leave at least one unchecked. The checked and unchecked beliefs are never grouped together again.",
+    label: "Separate these",
     confirm: "Split off"
   }
 };
 var GROUP_ALL_LIMIT = 10;
+var GROUP_MERGE_NEEDS_TWO = "Check two or more to merge. Beliefs already linked count as one.";
+var GROUP_SPLIT_NEEDS_REST = "Leave at least one unchecked: a split separates the checked beliefs from the rest. If none of them are the same claim, use Not duplicates.";
+function linkedSetText(size) {
+  return `${size} beliefs already linked`;
+}
+function groupOptions(card) {
+  const briefs = new Map((card.particles ?? []).map((b) => [b.particle_id, b]));
+  const setOf = /* @__PURE__ */ new Map();
+  for (const set of card.linked_sets ?? []) for (const pid of set) setOf.set(pid, set);
+  const seen = /* @__PURE__ */ new Set();
+  const options = [];
+  for (const pid of card.particle_ids ?? []) {
+    if (seen.has(pid)) continue;
+    const set = setOf.get(pid) ?? [pid];
+    for (const member of set) seen.add(member);
+    const shown = set.find((m) => briefs.has(m));
+    if (shown === void 0) continue;
+    const tags = [shown.slice(0, 8)];
+    if (card.survivor_id && set.includes(card.survivor_id)) tags.push("survivor");
+    if (set.length > 1) tags.push(linkedSetText(set.length));
+    options.push({
+      value: shown,
+      label: truncate(briefs.get(shown)?.content ?? "", 140),
+      detail: tags.join(" \xB7 ")
+    });
+  }
+  return options;
+}
 async function ruleOnGroup(gesture, card, ctx) {
   const key = card.key ?? "";
   if (gesture === "dismiss") {
@@ -767,7 +1300,7 @@ async function ruleOnGroup(gesture, card, ctx) {
       ctx,
       "Not duplicates",
       `None of these ${n} beliefs are the same claim? They are never grouped with each other again.`,
-      "Dismiss"
+      "Not duplicates"
     );
     if (!ok) return KEPT;
     await ctx.client.duplicateGroup({ card_key: key, gesture, members: [] });
@@ -777,22 +1310,9 @@ async function ruleOnGroup(gesture, card, ctx) {
   if ((card.particles ?? []).length < (card.particle_ids ?? []).length) {
     full = await ctx.client.curationCard(key);
   }
-  const briefs = full.particles ?? [];
-  const linked = /* @__PURE__ */ new Map();
-  for (const set of full.linked_sets ?? []) for (const pid of set) linked.set(pid, set);
-  const options = briefs.map((b) => {
-    const tags = [];
-    if (b.particle_id === full.survivor_id) tags.push("survivor");
-    const set = linked.get(b.particle_id);
-    if (set) tags.push(`linked with ${set.filter((p) => p !== b.particle_id).map((p) => p.slice(0, 8)).join(", ")}`);
-    return {
-      value: b.particle_id,
-      label: truncate(b.content ?? "", 140),
-      detail: [b.particle_id.slice(0, 8), ...tags].join(" \xB7 ")
-    };
-  });
+  const options = groupOptions(full);
   const form = GROUP_FORMS[gesture];
-  const all = gesture === "merge" && options.length <= GROUP_ALL_LIMIT;
+  const all = gesture === "merge" && (full.particle_ids ?? []).length <= GROUP_ALL_LIMIT;
   const out = await ctx.ask({
     title: form.title,
     message: form.message,
@@ -809,12 +1329,173 @@ async function ruleOnGroup(gesture, card, ctx) {
   });
   const members = (out?.members ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   if (!out || members.length === 0) return KEPT;
+  if (gesture === "merge" && members.length < 2) return { resolved: false, notice: GROUP_MERGE_NEEDS_TWO };
+  if (gesture === "split" && members.length >= groupClaimCount(full)) {
+    return { resolved: false, notice: GROUP_SPLIT_NEEDS_REST };
+  }
   await ctx.client.duplicateGroup({ card_key: key, gesture, members });
   return { resolved: true };
 }
+var REGION_FORMS = {
+  "merge-subjects": {
+    title: "Merge subjects",
+    message: "Pick the pair that is one entity. The stranded subject is merged into the other: its beliefs and names move to it. The merge can be undone.",
+    label: "Same entity",
+    confirm: "Merge",
+    kind: "identity"
+  },
+  "link-subject": {
+    title: "Link subject",
+    message: "Pick the belief that is about the subject it names. The subject is added to the belief's subjects; the others stay. The link can be undone.",
+    label: "Link",
+    confirm: "Link",
+    kind: "mention"
+  }
+};
+var REGION_NO_CANDIDATE = "This card offers nothing of that kind to act on.";
+function regionOptions(card, kind) {
+  const out = [];
+  for (const c of card.region?.candidates ?? []) {
+    if (c.kind !== kind) continue;
+    const label = kind === "identity" ? `${c.source_name ?? c.source ?? ""} \u2192 ${c.target_name}` : `${truncate(regionBeliefText(card, c.belief ?? ""), 120)} \u2192 ${c.target_name}`;
+    out.push({ value: c.id, label, ...c.matched ? { detail: `names it as \u201C${c.matched}\u201D` } : {} });
+  }
+  return out;
+}
+function regionBeliefText(card, id) {
+  const brief = (card.particles ?? []).find((b) => b.particle_id === id);
+  return brief?.content ?? id.slice(0, 8);
+}
+async function ruleOnRegion(gesture, card, ctx) {
+  const key = card.key ?? "";
+  if (gesture === "separate") {
+    const n = (card.region?.subjects ?? []).length;
+    const ok = await confirm(
+      ctx,
+      "Separate",
+      `These ${n} subjects are about something the rest of the store does not hold? The card returns only when a new subject joins them.`,
+      "Separate"
+    );
+    if (!ok) return KEPT;
+    await ctx.client.strandedRegion({ card_key: key, gesture });
+    return DONE;
+  }
+  const form = REGION_FORMS[gesture];
+  const options = regionOptions(card, form.kind);
+  if (options.length === 0) return { resolved: false, notice: REGION_NO_CANDIDATE };
+  const out = await ctx.ask({
+    title: form.title,
+    message: form.message,
+    fields: [{ name: "candidate", label: form.label, type: "choice", options, value: options[0].value, required: true }],
+    confirmLabel: form.confirm
+  });
+  const candidate = (out?.candidate ?? "").trim();
+  if (!out || !candidate) return KEPT;
+  await ctx.client.strandedRegion({ card_key: key, gesture, candidate });
+  return DONE;
+}
+var UNEXAMINED_RETIRE_PAGE = 25;
+function unexaminedOptions(card) {
+  return (card.particles ?? []).map((b) => {
+    const tags = [b.particle_id.slice(0, 8)];
+    if (typeof b.exposure_sessions === "number") tags.push(`shown to ${b.exposure_sessions} sessions`);
+    return { value: b.particle_id, label: truncate(b.content ?? "", 140), detail: tags.join(" \xB7 ") };
+  });
+}
+function retirePreviewText(lines) {
+  const rows = lines.map((l) => `\u2022 ${truncate(l.content, 120)}
+  ${l.grounds}`);
+  return `Retract ${lines.length} belief(s)? Each becomes RETRACTED and stays in the store; a restore returns one.
+
+${rows.join("\n")}`;
+}
+var UNEXAMINED_FORMS = {
+  affirm: {
+    title: "Read and right",
+    message: "Check the beliefs you have read and found right. Only those are recorded; the rest stay on the card.",
+    label: "Read, and right",
+    confirm: "Affirm"
+  },
+  retire: {
+    title: "Retract unexamined beliefs",
+    message: "Check the beliefs you have read and found not worth keeping. Their only grounds are that sessions were shown them and none acted on them, which a true background fact also meets.",
+    label: "Not worth keeping",
+    confirm: "Preview"
+  }
+};
+async function ruleOnUnexamined(gesture, card, ctx) {
+  const key = card.key ?? "";
+  const form = UNEXAMINED_FORMS[gesture];
+  const options = unexaminedOptions(card).slice(0, gesture === "retire" ? UNEXAMINED_RETIRE_PAGE : void 0);
+  if (options.length === 0) return KEPT;
+  const out = await ctx.ask({
+    title: form.title,
+    message: form.message,
+    fields: [
+      { name: "members", label: form.label, type: "choices", options, required: true },
+      ...gesture === "retire" ? [{ name: "reason", label: "Reason", type: "text", value: RETIRE_DEFAULT_REASON, required: true }] : []
+    ],
+    confirmLabel: form.confirm
+  });
+  const members = (out?.members ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!out || members.length === 0) return KEPT;
+  if (gesture === "affirm") {
+    await ctx.client.unexamined({ card_key: key, gesture, members });
+    return afterMembers(card, members, ctx);
+  }
+  const reason = (out.reason ?? "").trim();
+  if (!reason) return { resolved: false, notice: RETIRE_NEEDS_REASON };
+  const preview = await ctx.client.unexamined({ card_key: key, gesture: "preview", members });
+  const ok = await confirm(ctx, "Retract these beliefs", retirePreviewText(preview.preview ?? []), "Retract");
+  if (!ok) return KEPT;
+  await ctx.client.unexamined({ card_key: key, gesture, members, reason });
+  return afterMembers(card, members, ctx);
+}
+async function afterMembers(card, ruled, ctx) {
+  const gone = new Set(ruled);
+  if ((card.particle_ids ?? []).every((id) => gone.has(id))) return DONE;
+  const shown = Math.max((card.particles ?? []).length, 1);
+  let fresh2;
+  try {
+    fresh2 = await ctx.client.curationCard(card.key ?? "");
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return DONE;
+    fresh2 = {
+      ...card,
+      particle_ids: (card.particle_ids ?? []).filter((id) => !gone.has(id)),
+      particles: (card.particles ?? []).filter((p) => !gone.has(p.particle_id))
+    };
+  }
+  if ((fresh2.particle_ids ?? []).length === 0) return DONE;
+  return { resolved: false, card: { ...fresh2, particles: (fresh2.particles ?? []).slice(0, shown) } };
+}
+var RETIRE_DEFAULT_REASON = "not worth keeping";
+var RETIRE_NEEDS_REASON = "Give a reason to retract them. It is recorded with the retraction.";
+async function pickUnexaminedMember(gesture, card, ctx) {
+  const options = unexaminedOptions(card);
+  if (options.length === 0) return null;
+  const out = await ctx.ask({
+    title: gesture === "supersede" ? "Edit one belief" : "Retract one belief",
+    message: "Pick the belief to rule on. The others stay on the card.",
+    fields: [{ name: "member", label: "Belief", type: "choice", options }],
+    confirmLabel: "Next"
+  });
+  return out?.member || null;
+}
 async function retract(card, ctx) {
   const ids = card.particle_ids ?? [];
-  if (ids.length === 1) {
+  if (card.kind === "retracted_restatement" && ids.length === 2) {
+    const out = await ctx.ask({
+      title: "Retract belief",
+      message: "Retract this belief as a copy of the claim you retracted (ACTIVE \u2192 RETRACTED).",
+      fields: [{ name: "reason", label: "Reason", type: "text", value: `restates ${ids[1]}` }],
+      confirmLabel: "Retract"
+    });
+    if (!out) return KEPT;
+    await ctx.client.operatorRetract(ids[0], out.reason || `restates ${ids[1]}`);
+    return DONE;
+  }
+  if (ids.length === 1 || card.kind === "contradiction" && ids.length > 0) {
     const out = await ctx.ask({
       title: "Retract belief",
       message: "Retract this single belief (ACTIVE \u2192 RETRACTED).",
@@ -980,6 +1661,14 @@ function subjectListing(text, suggestions, matches) {
   }
   return matches === void 0 ? null : { options: matches };
 }
+async function fetchNearby(client2, particleId) {
+  try {
+    const found = await client2.subjectSuggestions(particleId, NEARBY_LIMIT);
+    return Array.isArray(found) ? found : [];
+  } catch {
+    return [];
+  }
+}
 function memberCard(card, brief) {
   return {
     ...card,
@@ -990,15 +1679,68 @@ function memberCard(card, brief) {
     corpus_entry_id: null
   };
 }
+function markOf(subject, subjectId, eventId) {
+  const mark = { subject };
+  if (subjectId) mark.subjectId = subjectId;
+  if (eventId) mark.eventId = eventId;
+  return mark;
+}
+async function subjectWrite(call) {
+  try {
+    return await call();
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409) return SUBJECTS_MOVED_NOTICE;
+    if (e instanceof ApiError && e.status === 400) return `${e.message} ${RELOAD_CARD}`;
+    throw e;
+  }
+}
+function suggestionOf(e) {
+  if (!(e instanceof ApiError) || e.status !== 409) return null;
+  const body = e.body;
+  const current = body && typeof body === "object" ? body.suggested_subjects : void 0;
+  return Array.isArray(current) ? current : [];
+}
+function withSuggestion(card, particleId, suggested) {
+  const gestures = card.suggested_gestures ?? [];
+  return {
+    ...card,
+    particles: (card.particles ?? []).map(
+      (p) => p.particle_id === particleId ? { ...p, suggested_subjects: suggested } : p
+    ),
+    suggested_gestures: suggested.length === 0 && card.kind === "no_subject" ? gestures.filter((g) => g !== "accept-subject") : gestures
+  };
+}
+function withoutOthers(card, dismissed) {
+  const gone = new Set(dismissed);
+  return {
+    ...card,
+    particle_ids: (card.particle_ids ?? []).filter((id) => !gone.has(id)),
+    particles: (card.particles ?? []).filter((p) => !gone.has(p.particle_id)),
+    suggested_gestures: (card.suggested_gestures ?? []).filter((g) => g !== "dismiss"),
+    // The engine words it the same way on the next read.
+    diagnostic: card.diagnostic.replace(/; [\d,]+ others? with no subject, from /, ", from ")
+  };
+}
+function isSubjectId(value) {
+  return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(value);
+}
 function afterMemberAction(card, particleId, result, assigned) {
-  if (!result.resolved) return { card, assigned: { ...assigned }, empty: false };
-  if (result.assigned !== void 0) {
-    return { card, assigned: { ...assigned, [particleId]: result.assigned }, empty: false };
+  if (!result.resolved && result.suggested !== void 0 && result.suggested.length > 0) {
+    return { card: withSuggestion(card, particleId, result.suggested), assigned: { ...assigned }, empty: false };
+  }
+  if (!result.resolved && result.suggested === void 0) return { card, assigned: { ...assigned }, empty: false };
+  if (result.resolved && (result.mark !== void 0 || result.assigned !== void 0)) {
+    const kept2 = { ...assigned };
+    const mark = result.mark !== void 0 ? result.mark : { subject: result.assigned ?? "" };
+    if (mark === null) delete kept2[particleId];
+    else kept2[particleId] = mark;
+    return { card, assigned: kept2, empty: false };
   }
   const rest = withoutMember(card, particleId);
   const kept = { ...assigned };
   delete kept[particleId];
-  return { card: rest, assigned: kept, empty: (rest.particle_ids ?? []).length === 0 };
+  const undrawn = (rest.particles ?? []).length === 0 && (card.particles ?? []).length > 0;
+  return { card: rest, assigned: kept, empty: (rest.particle_ids ?? []).length === 0 || undrawn };
 }
 function withoutMember(card, particleId) {
   return {
@@ -1121,6 +1863,8 @@ var ROUTES = [
   "/particles/{particle_id}/supersede",
   "/particles/{particle_id}/retract",
   "/particles/{particle_id}/subjects",
+  "/particles/{particle_id}/subjects/change",
+  "/particles/{particle_id}/subjects/undo",
   "/subjects/search",
   "/particles/{particle_id}/subject-suggestions"
 ];
@@ -1130,7 +1874,14 @@ var fresh = () => ({
   phase: "idle",
   message: "",
   cards: [],
+  /** The backlog the batch was cut from: the awake cards under the reach rule. */
   openCount: 0,
+  /** How the reach rule divided the open cards; null when it was not applied. */
+  reach: null,
+  reachNotice: null,
+  onRequestLine: null,
+  /** List the dormant cards in place of the awake ones. */
+  dormant: false,
   semanticSkipped: false,
   /** The last queue answer's snapshot time; a card lookup needs one (§4). */
   builtAt: null,
@@ -1142,10 +1893,16 @@ var fresh = () => ({
   form: null,
   busy: false,
   helpOpen: /* @__PURE__ */ new Set(),
+  /** The cards whose folded record (a demotion's retirement trace) is open. */
+  detailsOpen: /* @__PURE__ */ new Set(),
   /** Per card key: the beliefs assigned a subject here, kept on the card, marked. */
   assigned: /* @__PURE__ */ new Map(),
   /** Per card key: the first belief of the page drawn (§ paging, below). */
   pages: /* @__PURE__ */ new Map(),
+  /** The source cards whose beliefs with no suggestion are open. */
+  others: /* @__PURE__ */ new Set(),
+  /** Per belief: the nearby subjects its row offers, once fetched. */
+  nearby: {},
   session: [],
   seen: /* @__PURE__ */ new Set(),
   windowStart: 0,
@@ -1234,12 +1991,21 @@ async function load($) {
   S.phase = "loading";
   redraw($);
   try {
-    const resp = await client($, CFG.conn).curation({
+    const ask2 = () => client($, CFG.conn).curation({
       ...S.kind ? { kind: S.kind } : {},
-      ...S.semantic ? { semantic: true } : {}
+      ...S.semantic ? { semantic: true } : {},
+      ...S.dormant ? { dormant: true } : {}
     });
+    let resp = await ask2();
+    if (dormantUnavailable(resp, S.dormant)) {
+      S.dormant = false;
+      resp = await ask2();
+    }
     S.cards = resp.cards ?? [];
-    S.openCount = openCountOf(resp.open_count, S.cards.length);
+    S.openCount = backlogOf(resp, S.cards.length, S.dormant);
+    S.reach = reachView(resp, S.dormant);
+    S.reachNotice = reachNotAppliedText(resp);
+    S.onRequestLine = onRequestLines(resp).join(" ") || null;
     S.semanticSkipped = resp.semantic_skipped ?? false;
     S.builtAt = resp.built_at ?? null;
     S.phase = "ready";
@@ -1310,19 +2076,53 @@ function answerOf(p) {
   }
   return out;
 }
-async function act($, gesture, card, member, sessionItem) {
+async function act($, gesture, card, member, sessionItem, pick) {
   if (!isConnection(CFG.conn) || S.busy) return;
   S.busy = true;
   redraw($);
   const brief = member ? (card.particles ?? []).find((p) => p.particle_id === member.particleId) : void 0;
   const target = brief ? memberCard(card, brief) : card;
+  const mark = brief ? S.assigned.get(card.key)?.[brief.particle_id] : void 0;
   try {
     const result = await perform(gesture, target, {
       client: client($, CFG.conn),
       reviewerId: CFG.reviewerId,
-      ask: ask($, brief ? `member:${brief.particle_id}` : card.key)
+      ask: ask($, brief ? `member:${brief.particle_id}` : card.key),
+      ...mark ? { mark } : {},
+      ...pick ? { pick } : {}
     });
     if (result.notice) note("info", result.notice);
+    if (result.dismissed && !sessionItem) {
+      const rest = withoutOthers(card, result.dismissed);
+      card.particle_ids = rest.particle_ids;
+      card.particles = rest.particles;
+      card.suggested_gestures = rest.suggested_gestures;
+      card.diagnostic = rest.diagnostic;
+      S.others.delete(card.key);
+      S.pages.set(card.key, 0);
+    }
+    if (result.card && !sessionItem) {
+      Object.assign(card, result.card);
+      S.pages.set(card.key, 0);
+    }
+    if (!result.resolved && result.suggested !== void 0 && !sessionItem) {
+      if (brief) {
+        const after = afterMemberAction(card, brief.particle_id, result, S.assigned.get(card.key) ?? {});
+        card.particle_ids = after.card.particle_ids;
+        card.particles = after.card.particles;
+        S.assigned.set(card.key, after.assigned);
+        if (after.empty) advance(true);
+      } else if (result.suggested.length === 0) {
+        advance(false);
+      } else {
+        const next = withSuggestion(card, (card.particle_ids ?? [])[0] ?? "", result.suggested);
+        card.particles = next.particles;
+        card.suggested_gestures = next.suggested_gestures;
+      }
+    }
+    if (result.resolved && (gesture === "accept-subject" || pick) && !brief && !sessionItem && result.mark) {
+      note("info", acceptedNotice((card.particle_ids ?? [])[0] ?? "", result.mark));
+    }
     if (result.resolved) {
       if (sessionItem) {
         S.session = S.session.filter((s) => s !== sessionItem);
@@ -1355,6 +2155,7 @@ function advance(resolved) {
   if (left) {
     S.assigned.delete(left.key);
     S.pages.delete(left.key);
+    S.others.delete(left.key);
   }
   if (resolved) S.openCount = Math.max(S.openCount - 1, S.cards.length);
 }
@@ -1369,6 +2170,46 @@ async function showAll($, card) {
     note("error", errorMessage(e));
   }
   redraw($);
+}
+async function toggleOthers($, card) {
+  if (!isConnection(CFG.conn) || S.busy) return;
+  if (S.others.has(card.key)) {
+    S.others.delete(card.key);
+    S.pages.set(card.key, 0);
+    redraw($);
+    return;
+  }
+  S.busy = true;
+  try {
+    if (needsFullCard(card)) {
+      const full = await client($, CFG.conn).curationCard(card.key);
+      card.particle_ids = full.particle_ids;
+      card.particles = full.particles;
+      card.suggested_subjects = full.suggested_subjects;
+      card.suggested_gestures = full.suggested_gestures;
+    }
+    S.others.add(card.key);
+  } catch (e) {
+    note("error", errorMessage(e));
+  } finally {
+    S.busy = false;
+  }
+  redraw($);
+}
+var nearbyAsked = /* @__PURE__ */ new Set();
+function loadNearby($, ids) {
+  if (!isConnection(CFG.conn)) return;
+  const wanted = ids.filter((id) => !nearbyAsked.has(id));
+  if (wanted.length === 0) return;
+  for (const id of wanted) nearbyAsked.add(id);
+  const c = client($, CFG.conn);
+  void Promise.all(wanted.map(async (id) => [id, await fetchNearby(c, id)])).then((found) => {
+    for (const [id, items] of found) {
+      S.nearby[id] = items;
+      nearbyAsked.delete(id);
+    }
+    redraw($);
+  });
 }
 var PAGE_SIZE = 20;
 function turnPage($, card, start2) {
@@ -1457,6 +2298,7 @@ export const register = (on, rawOptions) => {
     const { Input, Select, Markdown } = els;
     if (S.phase === "idle") void start($);
     const link = (route, label) => isConnection(conn) ? /* @__PURE__ */ h(Link, { href: `${linkBase(conn)}/app#/${route}`, label }) : /* @__PURE__ */ h(Text, null, label);
+    const particleLink = (particleId, label, key) => isConnection(conn) ? /* @__PURE__ */ h(Link, { key, href: `${linkBase(conn)}/app#/browse?particle_id=${encodeURIComponent(particleId)}`, label }) : null;
     const drawForm = (p) => {
       const fields = p.form.fields ?? [];
       const single = fields.length === 1 && fields[0].type !== "choice" && fields[0].type !== "choices";
@@ -1489,7 +2331,14 @@ export const register = (on, rawOptions) => {
           }
         ), o.detail ? /* @__PURE__ */ h(Text, { size: "caption", dimColor: true }, o.detail) : null)));
       };
+      const missingNote = (f) => p.missing?.includes(f.name) ? /* @__PURE__ */ h(Text, { key: `missing:${f.name}`, size: "caption", color: "error" }, requiredText(f)) : null;
       const submit = () => {
+        const missing = missingRequired(p.form, p.values);
+        if (missing.length) {
+          p.missing = missing;
+          redraw($);
+          return;
+        }
         S.form = null;
         p.resolve(answerOf(p));
         redraw($);
@@ -1503,7 +2352,7 @@ export const register = (on, rawOptions) => {
         (f) => f.type === "choices" ? (
           // A checkbox list: any number checked, submitted
           // as the checked values joined by commas.
-          /* @__PURE__ */ h(Box, { key: `field:${f.name}`, flexDirection: "column", gap: "xs" }, /* @__PURE__ */ h(Text, { size: "caption", dimColor: true }, f.label), (f.options ?? []).map((o) => {
+          /* @__PURE__ */ h(Box, { key: `field:${f.name}`, flexDirection: "column", gap: "xs" }, /* @__PURE__ */ h(Text, { size: "caption", dimColor: true }, f.label), missingNote(f), (f.options ?? []).map((o) => {
             const checked = (p.values[f.name] ?? "").split(",").includes(o.value);
             return /* @__PURE__ */ h(Box, { key: `opt:${f.name}:${o.value}`, flexDirection: "column" }, /* @__PURE__ */ h(
               Button,
@@ -1516,6 +2365,7 @@ export const register = (on, rawOptions) => {
                   if (checked) now.delete(o.value);
                   else now.add(o.value);
                   p.values[f.name] = (f.options ?? []).map((x) => x.value).filter((v) => now.has(v)).join(",");
+                  if (p.values[f.name]) p.missing = p.missing?.filter((n) => n !== f.name);
                   redraw($);
                 }
               }
@@ -1535,7 +2385,7 @@ export const register = (on, rawOptions) => {
         ), o.detail ? /* @__PURE__ */ h(Text, { size: "caption", dimColor: true }, o.detail) : null))) : (
           // The hint goes above the field: an Input's own label shares its
           // row and squeezes a long one's field (test pane).
-          /* @__PURE__ */ h(Box, { key: `field:${f.name}`, flexDirection: "column", gap: "xs" }, /* @__PURE__ */ h(Text, { size: "caption", dimColor: true }, f.label), /* @__PURE__ */ h(
+          /* @__PURE__ */ h(Box, { key: `field:${f.name}`, flexDirection: "column", gap: "xs" }, /* @__PURE__ */ h(Text, { size: "caption", dimColor: true }, f.label), missingNote(f), /* @__PURE__ */ h(
             Input,
             {
               key: `input:${f.name}`,
@@ -1543,6 +2393,10 @@ export const register = (on, rawOptions) => {
               rows: f.type === "textarea" ? 4 : 1,
               onInput: (v) => {
                 p.values[f.name] = v;
+                if (p.missing?.includes(f.name) && v.trim()) {
+                  p.missing = p.missing.filter((n) => n !== f.name);
+                  redraw($);
+                }
                 if (f.type === "subject") {
                   if (p.picked[f.name] && p.picked[f.name]?.label !== v) p.picked[f.name] = null;
                   if (v.trim().length < SUBJECT_SEARCH_MIN) redraw($);
@@ -1574,7 +2428,7 @@ export const register = (on, rawOptions) => {
       );
       return /* @__PURE__ */ h(Box, { flexDirection: "row", flexWrap: "wrap", gap: "sm" }, buttons);
     };
-    const drawBrief = (b, flagged, card, actions, assigned) => /* @__PURE__ */ h(
+    const drawBrief = (b, flagged, card, actions, assigned, subjects) => /* @__PURE__ */ h(
       Box,
       {
         key: `brief:${card.key}:${b.particleId}`,
@@ -1588,8 +2442,20 @@ export const register = (on, rawOptions) => {
       b.meta ? /* @__PURE__ */ h(Text, { size: "caption", dimColor: true }, b.meta) : null,
       b.reason ? /* @__PURE__ */ h(Text, { size: "caption", dimColor: true }, b.reason) : null,
       b.source ? b.source.linkable ? /* @__PURE__ */ h(Link, { href: b.source.text, label: `source: ${b.source.text}` }) : /* @__PURE__ */ h(Text, { size: "caption", dimColor: true }, `source: ${b.source.text}`) : null,
+      (b.suggested ?? []).map((line) => /* @__PURE__ */ h(Text, { key: `suggested:${b.particleId}:${line}`, size: "caption" }, line)),
+      particleLink(b.particleId, b.linkLabel, `open:${card.key}:${b.particleId}`),
       assigned ? /* @__PURE__ */ h(Text, { key: `assigned:${b.particleId}`, color: "success", weight: "semibold" }, `\u2713 ${assigned}`) : null,
-      S.form && S.form.owner === `member:${b.particleId}` ? drawForm(S.form) : actions && !S.form ? /* @__PURE__ */ h(Box, { flexDirection: "row", flexWrap: "wrap", gap: "sm" }, actions.map((a) => /* @__PURE__ */ h(
+      S.form && S.form.owner === `member:${b.particleId}` ? drawForm(S.form) : (actions || subjects?.length) && !S.form ? /* @__PURE__ */ h(Box, { flexDirection: "row", flexWrap: "wrap", gap: "sm" }, (subjects ?? []).map((n) => /* @__PURE__ */ h(
+        Button,
+        {
+          key: `nearby:${b.particleId}:${n.subjectId}`,
+          label: n.label,
+          onPress: () => void act($, "assign-subject", card, card.kind === "subjectless_source" ? b : void 0, void 0, {
+            subjectId: n.subjectId,
+            name: n.name
+          })
+        }
+      )), (actions ?? []).map((a) => /* @__PURE__ */ h(
         Button,
         {
           key: `member:${b.particleId}:${a.gesture}`,
@@ -1603,7 +2469,17 @@ export const register = (on, rawOptions) => {
         case "side":
           return /* @__PURE__ */ h(Text, { key: `ref:${i}`, size: "caption", weight: "semibold" }, r.label);
         case "brief":
-          return drawBrief(r.brief, r.flagged, card, r.actions, r.assigned);
+          return drawBrief(r.brief, r.flagged, card, r.actions, r.assigned, r.subjects);
+        case "others":
+          return S.form ? null : /* @__PURE__ */ h(
+            Button,
+            {
+              key: `others:${card.key}`,
+              label: `${r.open ? "\u25BE" : "\u25B8"} ${r.label}`,
+              plain: true,
+              onPress: () => void toggleOthers($, card)
+            }
+          );
         // Like every other control, these wait while a form is open: a form is
         // drawn inside its belief's box, so moving that belief off the page
         // would hide the form with nothing left to press.
@@ -1627,6 +2503,23 @@ export const register = (on, rawOptions) => {
           ) : null);
         case "url":
           return r.url.linkable ? /* @__PURE__ */ h(Link, { key: `ref:${i}`, href: r.url.text, label: r.url.text }) : /* @__PURE__ */ h(Text, { key: `ref:${i}` }, r.url.text);
+        case "details": {
+          const open = S.detailsOpen.has(card.key);
+          const ids = [...new Set(r.lines.flatMap((line) => line.flatMap((p) => p.particleId ? [p.particleId] : [])))];
+          return /* @__PURE__ */ h(Box, { key: `details:${card.key}`, flexDirection: "column", gap: "xs" }, /* @__PURE__ */ h(
+            Button,
+            {
+              key: `details:${card.key}:toggle`,
+              label: `${open ? "\u25BE" : "\u25B8"} ${r.summary}`,
+              plain: true,
+              onPress: () => {
+                if (open) S.detailsOpen.delete(card.key);
+                else S.detailsOpen.add(card.key);
+                redraw($);
+              }
+            }
+          ), open ? r.lines.map((line, n) => /* @__PURE__ */ h(Text, { key: `details:${card.key}:${n}`, size: "caption", dimColor: true }, line.map((p) => p.text).join(""))) : null, open ? ids.map((id) => particleLink(id, particleLinkLabel(id), `details:${card.key}:open:${id}`)) : null);
+        }
         case "break":
           return null;
         default:
@@ -1637,8 +2530,11 @@ export const register = (on, rawOptions) => {
       const view = cardView(card, {
         readOnly: S.readOnly,
         assigned: S.assigned.get(card.key),
-        page: { start: S.pages.get(card.key) ?? 0, size: PAGE_SIZE }
+        page: { start: S.pages.get(card.key) ?? 0, size: PAGE_SIZE },
+        others: S.others.has(card.key),
+        nearby: S.nearby
       });
+      loadNearby($, nearbyWanted(view, S.nearby));
       const helpOpen = S.helpOpen.has(card.key);
       return /* @__PURE__ */ h(
         Box,
@@ -1687,7 +2583,20 @@ export const register = (on, rawOptions) => {
       );
     } else {
       body.push(
-        /* @__PURE__ */ h(Text, { key: "count", size: "caption", dimColor: true }, queueHeader(S.cards.length, S.openCount)),
+        /* @__PURE__ */ h(Text, { key: "count", size: "caption", dimColor: true }, queueHeader(S.cards.length, S.openCount, S.reach))
+      );
+      const reachLine = reachText(S.reach);
+      if (reachLine) {
+        body.push(
+          /* @__PURE__ */ h(Text, { key: "reach", size: "caption", dimColor: true }, reachLine)
+        );
+      }
+      if (S.onRequestLine) {
+        body.push(
+          /* @__PURE__ */ h(Text, { key: "on-request", size: "caption", dimColor: true }, S.onRequestLine)
+        );
+      }
+      body.push(
         /* @__PURE__ */ h(Box, { key: "filters", flexDirection: "row", flexWrap: "wrap", gap: "sm", alignItems: "center" }, /* @__PURE__ */ h(
           Select,
           {
@@ -1710,8 +2619,20 @@ export const register = (on, rawOptions) => {
               void load($);
             }
           }
-        ))
+        ), S.reach ? /* @__PURE__ */ h(
+          Button,
+          {
+            key: "dormant",
+            label: `${S.dormant ? "\u2611" : "\u2610"} ${DORMANT_LABEL}`,
+            plain: true,
+            onPress: () => {
+              S.dormant = !S.dormant;
+              void load($);
+            }
+          }
+        ) : null)
       );
+      if (S.reachNotice) body.push(/* @__PURE__ */ h(Text, { key: "reach-notice", dimColor: true }, S.reachNotice));
       if (S.readOnly) body.push(/* @__PURE__ */ h(Text, { key: "readonly", color: "warning" }, readOnlyText(S.readOnlyReason)));
       if (S.semanticSkipped) body.push(/* @__PURE__ */ h(Text, { key: "semantic-skipped", dimColor: true }, SEMANTIC_SKIPPED_TEXT));
       for (const [i, n] of S.notices.entries()) {
@@ -1736,7 +2657,7 @@ export const register = (on, rawOptions) => {
         body.push(drawCard(S.cards[0]));
       } else {
         body.push(
-          /* @__PURE__ */ h(Text, { key: "empty", dimColor: true }, `\u2713 ${emptyText(S.openCount)}`)
+          /* @__PURE__ */ h(Text, { key: "empty", dimColor: true }, `\u2713 ${emptyText(S.openCount, S.reach)}`)
         );
       }
       body.push(/* @__PURE__ */ h(Box, { key: "webui" }, link("curate", "Open the full queue in the web UI \u2197")));

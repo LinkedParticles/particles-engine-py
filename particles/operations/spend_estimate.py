@@ -143,16 +143,28 @@ def probe_estimate(calls: int) -> PassEstimate:
     )
 
 
-def context_call_estimate(purpose: str, calls: int) -> PassEstimate:
-    """Context-rich calls (passages, groups of claims) at the second-reading figures."""
+def context_call_estimate(purpose: str, calls: int, *, batched: bool = False) -> PassEstimate:
+    """Context-rich calls (passages, groups of claims) at the second-reading figures.
+
+    ``batched`` says the calls are submitted latency-tolerant, as the census's
+    second readings are inside a consolidation run: they are then
+    priced at ``llm.batch_discount`` when :func:`rides_batches` agrees.
+    """
     audit = get_config().audit
-    return price_calls(
+    estimate = price_calls(
         purpose,
         calls,
         input_tokens=audit.estimate_verify_input_tokens,
         output_tokens=audit.estimate_verify_output_tokens,
         basis="audit.estimate_verify_input_tokens / estimate_verify_output_tokens",
     )
+    if batched and estimate.usd is not None and rides_batches(purpose, calls):
+        return PassEstimate(
+            calls=estimate.calls,
+            usd=estimate.usd * _batch_factor(True),
+            basis=estimate.basis + "; llm.batch_discount",
+        )
+    return estimate
 
 
 def extraction_estimate(source_chars: Sequence[int]) -> PassEstimate:
@@ -167,22 +179,52 @@ def extraction_estimate(source_chars: Sequence[int]) -> PassEstimate:
     )
 
 
+def _extraction_side_calls_usd(estimate: AuditEstimate, *, pipeline: bool = True) -> float | None:
+    """The calls extraction's pipeline makes beside the extractor, at list price.
+
+    The §6.6 reconcile probes on ``llm.semantic_lint`` and the subject-resolution
+    calls on ``llm.subject_resolution``, both as the audit estimate
+    counts them; ``None`` when a model either would spend on is unpriced.
+    ``pipeline=False`` is a run outside the pipeline, which makes neither.
+    """
+    if not pipeline:
+        return 0.0
+    audit = get_config().audit
+    probes = _price(
+        estimate.probe_price,
+        estimate.reconcile_probes * audit.estimate_probe_input_tokens,
+        estimate.reconcile_probes * audit.estimate_probe_output_tokens,
+    )
+    resolution = _price(
+        estimate.resolution_price,
+        estimate.resolution_input_tokens,
+        estimate.resolution_output_tokens,
+    )
+    if (estimate.reconcile_probes and probes is None) or (
+        estimate.resolution_calls and resolution is None
+    ):
+        return None
+    return (probes or 0.0) + (resolution or 0.0)
+
+
 def planned_extraction_estimate(
     calls: Sequence[ExtractionCall], *, entries: int, batched: bool
 ) -> PassEstimate:
-    """Extraction calls a caller planned, with the §6.6 probes extraction makes.
+    """Extraction calls a caller planned, with the §6.6 probes and subject resolution.
 
     Reuses the audit's estimate (``audit.estimate_extraction_calls``): its
     output model (a per-call base plus a rate per source character, scaled for
     the call's source type, with the retries a call near
-    ``extraction.max_tokens`` makes) and its expected reconcile probes per
-    call. Input is counted at the extraction model's characters per token
+    ``extraction.max_tokens`` makes), its expected reconcile probes per call,
+    and its subject-resolution calls per extraction output token. Input is
+    counted at the extraction model's characters per token
     (:func:`chars_per_token`), plus the cached instruction prefix
     (``extraction.estimate_cached_prefix_tokens``) at the model's cache-read
     price. ``batched`` says the calls are submitted as one latency-tolerant
     set (the cycle's pooled pass 1); the batch discount then applies when
-    :func:`rides_batches` agrees. The probes are not batched. The audit's own
-    census probes are left out; the consolidation census is its own pass.
+    :func:`rides_batches` agrees. The probes and resolution calls are not
+    batched. The audit's own census probes are left out; the consolidation
+    census is its own pass.
     """
     selection = get_config().llm.for_purpose("extraction")
     estimate = estimate_extraction_calls(
@@ -200,17 +242,8 @@ def planned_extraction_estimate(
     prefix = _cached_prefix_usd(estimate, selection, calls_made)
     if extraction is not None and prefix is not None:
         extraction = (extraction + prefix) * _batch_factor(batch)
-    audit = get_config().audit
-    probes = _price(
-        estimate.probe_price,
-        estimate.reconcile_probes * audit.estimate_probe_input_tokens,
-        estimate.reconcile_probes * audit.estimate_probe_output_tokens,
-    )
-    usd = (
-        None
-        if extraction is None or (estimate.reconcile_probes and probes is None)
-        else extraction + (probes or 0.0)
-    )
+    side = _extraction_side_calls_usd(estimate)
+    usd = None if extraction is None or side is None else extraction + side
     return PassEstimate(
         calls=estimate.estimated_llm_calls + round(estimate.expected_retries),
         usd=usd,
@@ -225,6 +258,11 @@ def planned_extraction_estimate(
             "extraction.estimate_cached_prefix_tokens, "
             "audit.estimate_extraction_retry_rate, "
             "audit.estimate_reconcile_probes_per_extraction_call"
+            + (
+                ", audit.estimate_resolution_calls_per_1k_output_tokens"
+                if estimate.resolution_calls
+                else ""
+            )
             + (", llm.batch_discount" if batch else "")
         ),
     )
@@ -237,8 +275,9 @@ class SnapshotPrice:
     ``estimate_usd`` is :func:`planned_extraction_estimate`'s high end;
     ``worst_case_usd`` bills every planned call at ``extraction.max_tokens``
     of output (and the retries the high end expects at their full budget),
-    input projected, the method. Both include the §6.6 probes
-    extraction makes, and both are ``None`` when a model is unpriced.
+    input projected, the method. Both include the §6.6 probes and
+    the subject-resolution calls extraction makes, and both are ``None`` when a
+    model is unpriced.
     """
 
     estimate_usd: float | None
@@ -260,19 +299,14 @@ def snapshot_price(calls: Sequence[ExtractionCall], *, batched: bool) -> Snapsho
     )
     calls_made = estimate.estimated_llm_calls + round(estimate.expected_retries)
     prefix = _cached_prefix_usd(estimate, selection, calls_made)
-    audit = get_config().audit
-    probes = _price(
-        estimate.probe_price,
-        estimate.reconcile_probes * audit.estimate_probe_input_tokens,
-        estimate.reconcile_probes * audit.estimate_probe_output_tokens,
-    )
-    if prefix is None or (estimate.reconcile_probes and probes is None):
+    side = _extraction_side_calls_usd(estimate)
+    if prefix is None or side is None:
         return SnapshotPrice(None, None)
     factor = _batch_factor(batched)
     with_retries = estimate.input_tokens + estimate.retry_input_tokens
     high = _price(estimate.extraction_price, with_retries, estimate.output_tokens_high)
     ceiling = _price(estimate.extraction_price, with_retries, estimate.output_tokens_ceiling)
-    extra = probes or 0.0
+    extra = side
     return SnapshotPrice(
         estimate_usd=None if high is None else (high + prefix) * factor + extra,
         worst_case_usd=None if ceiling is None else (ceiling + prefix) * factor + extra,
@@ -284,9 +318,10 @@ class ExtractionRange:
     """An unbatched extraction run's band at list price, as a person reads it.
 
     ``high_usd`` is :func:`planned_extraction_estimate`'s figure for the same
-    calls; ``low_usd`` spends no retries and no probes, and ``ceiling_usd``
-    bills every call at its full output budget. All three are ``None`` when
-    the extraction or probe model is unpriced.
+    calls; ``low_usd`` spends no retries, no probes and no subject-resolution
+    calls, and ``ceiling_usd`` bills every call at its full output budget. All
+    three are ``None`` when the extraction, probe or resolution model is
+    unpriced.
     """
 
     calls: int
@@ -309,9 +344,10 @@ def extraction_range(
 ) -> ExtractionRange:
     """The band of :func:`planned_extraction_estimate`, unbatched, with its wall time.
 
-    ``reconcile_probes=False`` leaves out the §6.6 probes, for a caller that
-    runs the extractor outside the pipeline and so never reconciles (the
-    extractor benchmark).
+    ``reconcile_probes=False`` leaves out the §6.6 probes and the
+    subject-resolution calls, for a caller that runs the extractor outside the
+    pipeline and so never reconciles or resolves subjects (the extractor
+    benchmark).
     """
     selection = get_config().llm.for_purpose("extraction")
     estimate = estimate_extraction_calls(
@@ -319,27 +355,23 @@ def extraction_range(
     )
     calls_made = estimate.estimated_llm_calls + round(estimate.expected_retries)
     audit = get_config().audit
-    probe_count = estimate.reconcile_probes if reconcile_probes else 0
+    side_calls = estimate.reconcile_probes + estimate.resolution_calls if reconcile_probes else 0
     wall = (
         estimate.output_tokens_expected / audit.estimate_extraction_output_tokens_per_second
-        + probe_count * audit.estimate_seconds_per_probe
+        + side_calls * audit.estimate_seconds_per_probe
     )
     if calls_made == 0:
         return ExtractionRange(0, selection.model, 0.0, 0.0, 0.0, 0.0)
     prefix = _cached_prefix_usd(estimate, selection, calls_made)
-    probes = _price(
-        estimate.probe_price,
-        probe_count * audit.estimate_probe_input_tokens,
-        probe_count * audit.estimate_probe_output_tokens,
-    )
+    side = _extraction_side_calls_usd(estimate, pipeline=reconcile_probes)
     with_retries = estimate.input_tokens + estimate.retry_input_tokens
     low = _price(estimate.extraction_price, estimate.input_tokens, estimate.output_tokens_low)
     high = _price(estimate.extraction_price, with_retries, estimate.output_tokens_high)
     ceiling = _price(estimate.extraction_price, with_retries, estimate.output_tokens_ceiling)
-    if prefix is None or (probe_count and probes is None):
+    if prefix is None or side is None:
         low = high = ceiling = None
     else:
-        extra = prefix + (probes or 0.0)
+        extra = prefix + side
         low = None if low is None else low + prefix
         high = None if high is None else high + extra
         ceiling = None if ceiling is None else ceiling + extra

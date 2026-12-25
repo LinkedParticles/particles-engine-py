@@ -1,6 +1,40 @@
 {
   "components": {
     "schemas": {
+      "AbstractionGestureRequest": {
+        "description": "A ruling on a ``proposed_abstraction`` curation card.\n\n``reason`` is recorded on a ``reject`` and ignored on an ``accept``.",
+        "properties": {
+          "card_key": {
+            "title": "Card Key",
+            "type": "string"
+          },
+          "gesture": {
+            "enum": [
+              "accept",
+              "reject"
+            ],
+            "title": "Gesture",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "card_key",
+          "gesture"
+        ],
+        "title": "AbstractionGestureRequest",
+        "type": "object"
+      },
       "AgentDepositRequest": {
         "description": "Deposit conversational material as the agent (MCP ``deposit_text``). The\ndepositor, author, source type and scope tags are set server-side.",
         "properties": {
@@ -128,7 +162,7 @@
         "type": "object"
       },
       "AgentWriteResult": {
-        "description": "The \u00a76.6 verdict of a belief write: a first-class result, not an error.\n\n``asserted_particle_id`` is always the *agent's* belief id (the constructed\ncandidate), never the INCONSISTENCY meta-particle's id; on a conflict that\nbelief is the quarantined ``CONFLICT_PENDING`` particle and\n``inconsistency_id`` names the separate INCONSISTENCY record. It is ``None``\nonly on a lower-trust drop (unreachable on a consensus write store).",
+        "description": "The \u00a76.6 verdict of a belief write: a first-class result, not an error.\n\n``asserted_particle_id`` is the id the belief is stored under: the\nconstructed candidate's, or the existing claim's when the write restated\none and stored no new belief. It is never the INCONSISTENCY\nmeta-particle's id; on a conflict that belief is the quarantined\n``CONFLICT_PENDING`` particle and ``inconsistency_id`` names the separate\nINCONSISTENCY record. It is ``None``\nonly on a lower-trust drop (unreachable on a consensus write store).",
         "properties": {
           "asserted_particle_id": {
             "anyOf": [
@@ -140,6 +174,17 @@
               }
             ],
             "title": "Asserted Particle Id"
+          },
+          "event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
           },
           "inconsistency_id": {
             "anyOf": [
@@ -162,6 +207,17 @@
               }
             ],
             "title": "Status"
+          },
+          "subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Id"
           },
           "successor_scope": {
             "anyOf": [
@@ -341,7 +397,7 @@
         "type": "object"
       },
       "AssertionModality": {
-        "description": "What *kind* of assertion a particle makes: the default for its adjudicability.\n\nOrthogonal to ``uncertainty_nature`` (which presupposes a fact of the\nmatter) and to scope (which lives in ``properties``). The write\npath arbitrates (the \u00a76.6 conflict ladder, L-SEM-01, L-IDX-01) only pairs\nof ``FALSIFIABLE`` particles (see :func:`is_truth_apt`); the other\nmodalities co-exist and are never contradiction-checked or\ntrust-arbitrated. The value is a regenerable default, not a property of\nthe claim: it is stamped with the classifier that set it, an operator may\ncorrect it, and a lens may read it differently at read time only.\nDefault ``FALSIFIABLE`` keeps every existing particle\nunchanged. Closed enum: adding a modality is an additive minor change.",
+        "description": "What *kind* of assertion a particle makes: the default for its adjudicability.\n\nOrthogonal to ``uncertainty_nature`` (which presupposes a fact of the\nmatter) and to scope (which lives in ``properties``). The write\npath arbitrates (the \u00a76.6 conflict ladder, L-SEM-01, L-IDX-01) only pairs\nof ``FALSIFIABLE`` particles (see :func:`is_truth_apt`); the other\nmodalities co-exist and are never contradiction-checked or\ntrust-arbitrated. The value is a regenerable default, not a property of\nthe claim: it is stamped with the classifier that set it, an operator may\ncorrect it, and a lens may read it differently at read time only.\nDefault ``FALSIFIABLE`` keeps every existing particle\nunchanged. Open enum: an unknown modality reads as not\nadjudicable, the side every non-``FALSIFIABLE`` member is already on.",
         "enum": [
           "FALSIFIABLE",
           "EVALUATIVE",
@@ -430,6 +486,7 @@
           },
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           },
@@ -500,6 +557,7 @@
         "type": "object"
       },
       "CalibrationSource": {
+        "description": "How ``confidence.value`` was calibrated: an open enum.\n\nAn unknown source reads as ``EXTRACTOR_DIRECT`` wherever calibration earns\ncredit, and as the protected side wherever it guards a claim.",
         "enum": [
           "EXTRACTOR_DIRECT",
           "AGENT_ASSERTED",
@@ -512,7 +570,7 @@
         "type": "string"
       },
       "CandidateCluster": {
-        "description": "All candidate pairs proposed within a single Subject.",
+        "description": "The candidate pairs reported under one Subject.\n\nA pair is reported once, under the first Subject its two sides share.\n``subject_id`` is ``None`` for the cluster of pairs whose sides share no\nSubject.",
         "properties": {
           "candidates": {
             "items": {
@@ -522,8 +580,15 @@
             "type": "array"
           },
           "subject_id": {
-            "title": "Subject Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Id"
           },
           "subject_name": {
             "anyOf": [
@@ -690,7 +755,11 @@
           "stale_basis",
           "inconsistency",
           "demotion",
-          "rank_lift"
+          "rank_lift",
+          "update_starved",
+          "retracted_restatement",
+          "unexamined_reliance",
+          "stranded_region"
         ],
         "title": "CardKind",
         "type": "string"
@@ -771,11 +840,16 @@
         "type": "object"
       },
       "CoEvidentialCandidate": {
-        "description": "One candidate co-evidential pair within a Subject.\n\nSurfaced when two ACTIVE particles in the same Subject have cosine\nsimilarity at or above ``links_suggest.candidate_threshold`` and are not\nalready linked CO_EVIDENTIAL (transitively). The ``verdict`` is populated\nonly in ``LLM_JUDGE`` / ``APPLY`` mode; it is ``None`` in ``REPORT`` mode.\n``applied`` is set ``True`` when ``APPLY`` mode created the link.",
+        "description": "One candidate co-evidential pair.\n\nSurfaced when two ACTIVE particles have cosine similarity at or above\n``links_suggest.candidate_threshold`` and are not already linked\nCO_EVIDENTIAL (transitively), whatever Subjects they are linked to.\n``cross_subject`` is ``True`` when the two sides share no\nSubject. The ``verdict`` is populated only in ``LLM_JUDGE`` / ``APPLY``\nmode; it is ``None`` in ``REPORT`` mode. ``applied`` is set ``True`` when\n``APPLY`` mode created the link.",
         "properties": {
           "applied": {
             "default": false,
             "title": "Applied",
+            "type": "boolean"
+          },
+          "cross_subject": {
+            "default": false,
+            "title": "Cross Subject",
             "type": "boolean"
           },
           "particle_a": {
@@ -1283,6 +1357,214 @@
         "title": "ContestednessReading",
         "type": "object"
       },
+      "ContextManifest": {
+        "additionalProperties": false,
+        "description": "What one session was told by the files it loaded and its environment.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ContextManifestItem"
+            },
+            "maxItems": 500,
+            "title": "Items",
+            "type": "array"
+          },
+          "recorded_at": {
+            "format": "date-time",
+            "title": "Recorded At",
+            "type": "string"
+          },
+          "session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "recorded_at"
+        ],
+        "title": "ContextManifest",
+        "type": "object"
+      },
+      "ContextManifestItem": {
+        "additionalProperties": false,
+        "description": "One passage a session was told, as the Surface adapter read it.\n\nA ``document`` item names a file by path and the SHA-256 of its content as\nthe deposit would shape it, never its text. The ``environment`` item names\nthe session's paths.",
+        "properties": {
+          "is_worktree": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Worktree"
+          },
+          "label": {
+            "default": "",
+            "description": "The harness's own kind for the item, recorded and never branched on.",
+            "maxLength": 64,
+            "title": "Label",
+            "type": "string"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "paths": {
+            "description": "The environment item's paths: working directory, repository root, others.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "title": "Paths",
+            "type": "array"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256"
+          },
+          "teller_class": {
+            "enum": [
+              "document",
+              "environment"
+            ],
+            "title": "Teller Class",
+            "type": "string"
+          }
+        },
+        "required": [
+          "teller_class"
+        ],
+        "title": "ContextManifestItem",
+        "type": "object"
+      },
+      "ContextManifestResponse": {
+        "description": "The id of the appended context-manifest row.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "ContextManifestResponse",
+        "type": "object"
+      },
+      "ContradictionCheck": {
+        "description": "What the semantic contradiction check of one lint run did.\n\nSet on :class:`LintReport` only when the semantic pass ran. A client prints\nit as the run's ``contradiction check:`` line.",
+        "properties": {
+          "confirmed": {
+            "default": 0,
+            "title": "Confirmed",
+            "type": "integer"
+          },
+          "flagged": {
+            "default": 0,
+            "title": "Flagged",
+            "type": "integer"
+          },
+          "planned_readings": {
+            "default": 0,
+            "title": "Planned Readings",
+            "type": "integer"
+          },
+          "probed": {
+            "default": 0,
+            "title": "Probed",
+            "type": "integer"
+          },
+          "readings_estimate_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Readings Estimate Usd"
+          },
+          "rejected": {
+            "default": 0,
+            "title": "Rejected",
+            "type": "integer"
+          },
+          "rejected_earlier": {
+            "default": 0,
+            "title": "Rejected Earlier",
+            "type": "integer"
+          },
+          "rung_flagged": {
+            "default": 0,
+            "title": "Rung Flagged",
+            "type": "integer"
+          },
+          "unread": {
+            "default": 0,
+            "title": "Unread",
+            "type": "integer"
+          },
+          "unread_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unread Reason"
+          },
+          "unread_reasons": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Unread Reasons",
+            "type": "object"
+          },
+          "verify": {
+            "default": true,
+            "title": "Verify",
+            "type": "boolean"
+          },
+          "verify_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verify Model"
+          }
+        },
+        "title": "ContradictionCheck",
+        "type": "object"
+      },
       "ContributorRef": {
         "description": "One contributor's attributed act on a particle / entry / subject.\n\nExtension D/E: stored and round-tripped, but **Core modules MUST\nNOT branch on it**. ``id`` shares the AUTHOR-scoped ``SourceRef`` namespace\n(``platform:identifier``, \u00a76.5; e.g. ``github:torvalds``) so a per-viewer\n``SourceTrustStatement`` lookup joins on it with no extra\nidentity machinery. It is immutable attribution substrate; it carries no\nconfidence / trust / endorsement (those are query-time lenses).\n\nAttributes:\n    id: ``platform:identifier`` identity string, canonically normalized (\u00a76.5).\n    role: Open vocabulary. :data:`CONTRIBUTOR_ROLES` is the canonical\n        registry of recommended values; a new role is added\n        there before any code emits it.\n    at: UTC timestamp of when this contributor performed the act.",
         "properties": {
@@ -1595,6 +1877,17 @@
       "CurationCard": {
         "description": "One bite-sized curation task, normalized from a finder's output.",
         "properties": {
+          "built_on": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Built On"
+          },
           "candidate_event_id": {
             "anyOf": [
               {
@@ -1663,9 +1956,26 @@
             ],
             "title": "Corpus Url"
           },
+          "demotion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DemotionBrief"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "diagnostic": {
             "title": "Diagnostic",
             "type": "string"
+          },
+          "exposures": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MemberExposure"
+            },
+            "title": "Exposures",
+            "type": "object"
           },
           "inconsistency_id": {
             "anyOf": [
@@ -1774,6 +2084,27 @@
             ],
             "title": "Rank Lift Alert"
           },
+          "region": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StrandedRegionBrief"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "region_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Region Key"
+          },
           "resolve_actions": {
             "anyOf": [
               {
@@ -1787,6 +2118,17 @@
               }
             ],
             "title": "Resolve Actions"
+          },
+          "restates_verbatim": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restates Verbatim"
           },
           "retired_value": {
             "anyOf": [
@@ -1809,6 +2151,39 @@
             ],
             "title": "Scope Note"
           },
+          "source_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Note"
+          },
+          "stake_card": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stake Card"
+          },
+          "stake_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stake Note"
+          },
           "subject_ids": {
             "items": {
               "type": "string"
@@ -1823,6 +2198,16 @@
             "title": "Suggested Gestures",
             "type": "array"
           },
+          "suggested_subjects": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/SuggestedSubject"
+              },
+              "type": "array"
+            },
+            "title": "Suggested Subjects",
+            "type": "object"
+          },
           "survivor_id": {
             "anyOf": [
               {
@@ -1835,10 +2220,21 @@
             "title": "Survivor Id"
           },
           "title": {
-            "description": "The kind's human title, e.g. \"Contested belief\" (from ``KIND_TITLES``).\n\nA retired-value record's card names the retirement it asks about\ninstead.",
+            "description": "The kind's human title, e.g. \"Open conflict\" (from ``KIND_TITLES``).\n\nA retired-value record's card names the retirement it asks about\ninstead.",
             "readOnly": true,
             "title": "Title",
             "type": "string"
+          },
+          "update_starved_since": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Update Starved Since"
           },
           "verdict": {
             "anyOf": [
@@ -1941,6 +2337,11 @@
             "title": "Dismissed",
             "type": "integer"
           },
+          "dormant": {
+            "default": 0,
+            "title": "Dormant",
+            "type": "integer"
+          },
           "events_read": {
             "default": 0,
             "title": "Events Read",
@@ -1978,6 +2379,11 @@
               }
             ],
             "title": "Precision"
+          },
+          "reach_applied": {
+            "default": false,
+            "title": "Reach Applied",
+            "type": "boolean"
           },
           "since": {
             "format": "date-time",
@@ -2025,7 +2431,7 @@
         "type": "object"
       },
       "CurationPrecisionKind": {
-        "description": "How one card kind fared with the operator over a window.\n\n``acted``, ``dismissed`` and ``snoozed`` count cards by the strongest\ngesture or ruling recorded on them in the window; ``open`` and ``expired``\ncount cards the retained collections hold that got no gesture at all.\n``precision`` is ``acted / (acted + dismissed)``: of the cards the operator\nruled on, the share that were real. ``acted_means`` and\n``dismissed_means`` say what those two outcomes mean for this kind, since a\ndismissed duplicate pair (the finder was wrong) and a dismissed expiry\n(not worth a ruling) are different findings.",
+        "description": "How one card kind fared with the operator over a window.\n\n``acted``, ``dismissed`` and ``snoozed`` count cards by the strongest\ngesture or ruling recorded on them in the window; ``open``, ``dormant`` and\n``expired`` count cards the retained collections hold that got no gesture\nat all.\n``precision`` is ``acted / (acted + dismissed)``: of the cards the operator\nruled on, the share that were real. ``acted_means`` and\n``dismissed_means`` say what those two outcomes mean for this kind, since a\ndismissed duplicate pair (the finder was wrong) and a dismissed expiry\n(not worth a ruling) are different findings.",
         "properties": {
           "acted": {
             "title": "Acted",
@@ -2042,6 +2448,11 @@
           "dismissed_means": {
             "title": "Dismissed Means",
             "type": "string"
+          },
+          "dormant": {
+            "default": 0,
+            "title": "Dormant",
+            "type": "integer"
           },
           "expired": {
             "title": "Expired",
@@ -2090,6 +2501,61 @@
         "title": "CurationPrecisionKind",
         "type": "object"
       },
+      "CurationQueueCounts": {
+        "description": "The open curation cards by kind, as the queue divides them.\n\nRead from the newest stored collection with the same live filters the\nqueue applies, so it matches what ``particles curate`` and the web UI\ncount. ``awake`` are the cards the queue offers, ``dormant`` the open cards\nno session has reached, and ``on_request`` the cards listed only when their\nkind is asked for. When the reach rule is not applied every open card is\nawake. Keyed by card kind; a kind with no card is absent.",
+        "properties": {
+          "awake": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Awake",
+            "type": "object"
+          },
+          "built_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Built At"
+          },
+          "dormant": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Dormant",
+            "type": "object"
+          },
+          "on_request": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "On Request",
+            "type": "object"
+          },
+          "reach_applied": {
+            "default": false,
+            "title": "Reach Applied",
+            "type": "boolean"
+          },
+          "reach_window_days": {
+            "default": 90,
+            "title": "Reach Window Days",
+            "type": "integer"
+          },
+          "session_bound": {
+            "default": 0,
+            "title": "Session Bound",
+            "type": "integer"
+          }
+        },
+        "title": "CurationQueueCounts",
+        "type": "object"
+      },
       "CurationQueueResponse": {
         "description": "The leverage-ranked, finite, snooze-filtered curation queue.\n\n``cards`` is the ranked batch (highest leverage first), each a normalized\nprojection of an existing read diagnostic. ``count`` is ``len(cards)`` for\nconvenience; ``open_count`` is the backlog the batch was cut from. The HTTP\nmirror of `particles curate`.\n\nThe cards come from a persisted collection, so the response\nalso carries the \u00a75 staleness stamp: ``built_at`` / ``age_seconds`` /\n``stale`` say how old the *detection* is (suppression, belief status and\npost-build resolutions are always live), and ``per_kind_scope`` discloses\nwhich kinds a delta-scoped nightly build did not re-census store-wide. A\nclient renders \"as of 03:30\" rather than implying freshness it lacks.",
         "properties": {
@@ -2132,6 +2598,13 @@
             "title": "Count",
             "type": "integer"
           },
+          "cross_subject": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Cross Subject",
+            "type": "object"
+          },
           "episode_shadow": {
             "anyOf": [
               {
@@ -2152,6 +2625,13 @@
             "title": "Kind As Of",
             "type": "object"
           },
+          "on_request": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "On Request",
+            "type": "object"
+          },
           "open_count": {
             "default": 0,
             "title": "Open Count",
@@ -2164,6 +2644,9 @@
             "title": "Per Kind Scope",
             "type": "object"
           },
+          "reach": {
+            "$ref": "#/components/schemas/QueueReach"
+          },
           "scope": {
             "default": "store",
             "title": "Scope",
@@ -2173,6 +2656,11 @@
             "default": false,
             "title": "Semantic Skipped",
             "type": "boolean"
+          },
+          "session_bound": {
+            "default": 0,
+            "title": "Session Bound",
+            "type": "integer"
           },
           "snapshot_id": {
             "anyOf": [
@@ -2407,6 +2895,120 @@
           "interval_seconds"
         ],
         "title": "DaemonTaskStatus",
+        "type": "object"
+      },
+      "DemotionBrief": {
+        "description": "The retirement a ``demotion`` card asks about, from its own record.\n\nWhich claims the card names, the event that retired the first in favour\nof the second, the rung that decided it, and the source dates that rung\ncompared. Attached live to the served slice and never stored. Display\nonly: nothing here changes what a gesture does.",
+        "properties": {
+          "born_retired": {
+            "default": false,
+            "title": "Born Retired",
+            "type": "boolean"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
+          },
+          "notes": {
+            "description": "The record as lines a client shows under the two claims, in order.",
+            "items": {
+              "type": "string"
+            },
+            "readOnly": true,
+            "title": "Notes",
+            "type": "array"
+          },
+          "replacement_id": {
+            "title": "Replacement Id",
+            "type": "string"
+          },
+          "replacement_source_date": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Replacement Source Date"
+          },
+          "retired_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retired At"
+          },
+          "retired_id": {
+            "title": "Retired Id",
+            "type": "string"
+          },
+          "retired_source_date": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retired Source Date"
+          },
+          "route": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Route"
+          },
+          "same_source": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Same Source"
+          }
+        },
+        "required": [
+          "retired_id",
+          "replacement_id",
+          "notes"
+        ],
+        "title": "DemotionBrief",
         "type": "object"
       },
       "DepositResponse": {
@@ -2929,7 +3531,7 @@
         "type": "object"
       },
       "DuplicateEdge": {
-        "description": "One candidate pair inside a ``duplicate_group`` card.\n\nThe finder's pair, with the Subject it was found under and, in\n``LLM_JUDGE`` mode, the judge's advisory verdict. A client draws the\ngroup's structure from these: a member reached only through a chain is\none no edge joins to the survivor.",
+        "description": "One candidate pair inside a ``duplicate_group`` card.\n\nThe finder's pair, with the first Subject its two sides share (``None``\nwhen they share none, ``cross_subject``) and, in ``LLM_JUDGE``\nmode, the judge's advisory verdict. A client draws the group's structure\nfrom these: a member reached only through a chain is one no edge joins to\nthe survivor.",
         "properties": {
           "a": {
             "title": "A",
@@ -2938,6 +3540,11 @@
           "b": {
             "title": "B",
             "type": "string"
+          },
+          "cross_subject": {
+            "default": false,
+            "title": "Cross Subject",
+            "type": "boolean"
           },
           "similarity": {
             "title": "Similarity",
@@ -3190,6 +3797,16 @@
             "title": "Excluded Undatable",
             "type": "integer"
           },
+          "grouped_subjects": {
+            "default": 0,
+            "title": "Grouped Subjects",
+            "type": "integer"
+          },
+          "link_particles_omitted": {
+            "default": 0,
+            "title": "Link Particles Omitted",
+            "type": "integer"
+          },
           "rendered_particles": {
             "title": "Rendered Particles",
             "type": "integer"
@@ -3245,16 +3862,54 @@
             "title": "Edges",
             "type": "array"
           },
+          "enclosing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GraphGroup"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "group_links": {
+            "items": {
+              "$ref": "#/components/schemas/GraphGroupLink"
+            },
+            "title": "Group Links",
+            "type": "array"
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/GraphGroup"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
           "history": {
             "default": false,
             "title": "History",
             "type": "boolean"
+          },
+          "links": {
+            "items": {
+              "$ref": "#/components/schemas/GraphLink"
+            },
+            "title": "Links",
+            "type": "array"
           },
           "nodes": {
             "items": {
               "$ref": "#/components/schemas/GraphNode"
             },
             "title": "Nodes",
+            "type": "array"
+          },
+          "notices": {
+            "items": {
+              "$ref": "#/components/schemas/GraphNotice"
+            },
+            "title": "Notices",
             "type": "array"
           },
           "particles": {
@@ -3284,6 +3939,15 @@
             },
             "title": "Supersessions",
             "type": "array"
+          },
+          "view": {
+            "default": "subjects",
+            "enum": [
+              "subjects",
+              "groups"
+            ],
+            "title": "View",
+            "type": "string"
           }
         },
         "required": [
@@ -3320,6 +3984,262 @@
         "title": "GraphEdge",
         "type": "object"
       },
+      "GraphGroup": {
+        "description": "One part of a subject's neighbourhood, counted and not drawn.\n\nAn overview divides the whole one-hop neighbourhood into parts: the largest\ngroups of subjects that share particles, the smaller groups together, and\nthe subjects in no group. Every neighbour is in exactly one. A part is an\narrangement of the picture, found at render time and never stored: it feeds\nno rank, no confidence and no cut, and its caption is not a claim the store\nmakes.",
+        "properties": {
+          "caption": {
+            "title": "Caption",
+            "type": "string"
+          },
+          "classes": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Classes",
+            "type": "object"
+          },
+          "cross_group_links": {
+            "default": 0,
+            "title": "Cross Group Links",
+            "type": "integer"
+          },
+          "group_count": {
+            "default": 0,
+            "title": "Group Count",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "group",
+              "smaller_groups",
+              "ungrouped"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "max_effective_confidence": {
+            "default": 0.0,
+            "title": "Max Effective Confidence",
+            "type": "number"
+          },
+          "member_count": {
+            "title": "Member Count",
+            "type": "integer"
+          },
+          "member_links": {
+            "default": 0,
+            "title": "Member Links",
+            "type": "integer"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/GraphGroupMember"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number"
+          },
+          "part": {
+            "title": "Part",
+            "type": "string"
+          },
+          "particle_count": {
+            "default": 0,
+            "title": "Particle Count",
+            "type": "integer"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GraphGroupTitle"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unclassed": {
+            "default": 0,
+            "title": "Unclassed",
+            "type": "integer"
+          },
+          "wikidata_scored": {
+            "default": 0,
+            "title": "Wikidata Scored",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "part",
+          "member_count",
+          "caption"
+        ],
+        "title": "GraphGroup",
+        "type": "object"
+      },
+      "GraphGroupLink": {
+        "description": "How many particles join two parts of an overview.\n\nA count with no particle behind it: opening either part renders the links\ninside that part, not the ones that cross.",
+        "properties": {
+          "particle_count": {
+            "title": "Particle Count",
+            "type": "integer"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "target",
+          "particle_count"
+        ],
+        "title": "GraphGroupLink",
+        "type": "object"
+      },
+      "GraphGroupMember": {
+        "description": "One named subject of a part of a neighbourhood overview.",
+        "properties": {
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "link_weight": {
+            "default": 0,
+            "title": "Link Weight",
+            "type": "integer"
+          },
+          "subject_class": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Class"
+          },
+          "subject_id": {
+            "title": "Subject Id",
+            "type": "string"
+          },
+          "unread": {
+            "default": false,
+            "title": "Unread",
+            "type": "boolean"
+          },
+          "wikidata_class": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wikidata Class"
+          }
+        },
+        "required": [
+          "subject_id",
+          "label"
+        ],
+        "title": "GraphGroupMember",
+        "type": "object"
+      },
+      "GraphGroupTitle": {
+        "description": "A written title of one group of an overview.\n\nText a model composed from the store's claims about the group's members.\nIt is a caption the engine wrote and never a belief: it has no particle\nid, no confidence and no source of its own, and it names the model and\nthe claims it was written from. A title is returned only to a reader who\ncan see every one of those claims.",
+        "properties": {
+          "basis_particle_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Basis Particle Ids",
+            "type": "array"
+          },
+          "claims": {
+            "title": "Claims",
+            "type": "integer"
+          },
+          "members": {
+            "title": "Members",
+            "type": "integer"
+          },
+          "source": {
+            "const": "model",
+            "default": "model",
+            "title": "Source",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "written_at": {
+            "format": "date-time",
+            "title": "Written At",
+            "type": "string"
+          },
+          "written_by": {
+            "title": "Written By",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "written_by",
+          "written_at",
+          "claims",
+          "members"
+        ],
+        "title": "GraphGroupTitle",
+        "type": "object"
+      },
+      "GraphLink": {
+        "description": "How many particles join one pair of rendered subjects.\n\nOne entry per rendered pair joined by at least one particle in the lens, in\na subject-scope render. A client takes a line's width from\n``particle_count``, never from how many particles arrived, since a pair of\nneighbours renders at most ``graph.max_particles_per_link`` beyond the\nscope's own.",
+        "properties": {
+          "particle_count": {
+            "title": "Particle Count",
+            "type": "integer"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          },
+          "truncated": {
+            "default": 0,
+            "title": "Truncated",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source",
+          "target",
+          "particle_count"
+        ],
+        "title": "GraphLink",
+        "type": "object"
+      },
       "GraphNode": {
         "description": "One Subject node in a graph render.\n\nSubjects are entities, not beliefs: the per-particle epistemics live on\n:class:`GraphParticleInfo`; a node carries only display aggregates that\nare labeled as such in the render.",
         "properties": {
@@ -3334,6 +4254,17 @@
             "default": 0,
             "title": "Cargo Truncated",
             "type": "integer"
+          },
+          "cluster": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cluster"
           },
           "contested": {
             "default": false,
@@ -3383,6 +4314,17 @@
             "default": 0.0,
             "title": "Utility Score",
             "type": "number"
+          },
+          "wikidata_class": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wikidata Class"
           }
         },
         "required": [
@@ -3390,6 +4332,61 @@
           "label"
         ],
         "title": "GraphNode",
+        "type": "object"
+      },
+      "GraphNotice": {
+        "description": "One disclosure line of a render, with what it is.\n\n``GraphData.disclosures`` holds every sentence; ``notices`` holds the same\nsentences classified, so a page can state scope in its header, give the\nlimits one line and state a list's cap in the list.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "scope",
+              "limit",
+              "note"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "knob": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Knob"
+          },
+          "short": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Short"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "where": {
+            "default": "view",
+            "enum": [
+              "view",
+              "panel"
+            ],
+            "title": "Where",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "title": "GraphNotice",
         "type": "object"
       },
       "GraphParticleInfo": {
@@ -3588,6 +4585,188 @@
           "version"
         ],
         "title": "HealthResponse",
+        "type": "object"
+      },
+      "HistoryChange": {
+        "description": "One row of the feed.",
+        "properties": {
+          "event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "particle_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Particle Id"
+          },
+          "principal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Principal"
+          },
+          "recorded_at": {
+            "format": "date-time",
+            "title": "Recorded At",
+            "type": "string"
+          },
+          "seq": {
+            "title": "Seq",
+            "type": "integer"
+          },
+          "subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Id"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "seq",
+          "recorded_at",
+          "kind"
+        ],
+        "title": "HistoryChange",
+        "type": "object"
+      },
+      "HistoryEventRecord": {
+        "description": "What a reader of the log may know of one operator event.",
+        "properties": {
+          "event_type": {
+            "title": "Event Type",
+            "type": "string"
+          },
+          "lineage": {
+            "additionalProperties": true,
+            "title": "Lineage",
+            "type": "object"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "title": "Occurred At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_type",
+          "occurred_at"
+        ],
+        "title": "HistoryEventRecord",
+        "type": "object"
+      },
+      "HistoryPage": {
+        "description": "A page of the history feed.",
+        "properties": {
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/HistoryChange"
+            },
+            "title": "Changes",
+            "type": "array"
+          },
+          "next": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last seq on this page, to pass as after; null when the page is the last.",
+            "title": "Next"
+          }
+        },
+        "required": [
+          "changes",
+          "next"
+        ],
+        "title": "HistoryPage",
+        "type": "object"
+      },
+      "HistoryRecords": {
+        "description": "The records found, keyed by id. A missing id is a record the store no longer holds.",
+        "properties": {
+          "entries": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Entries",
+            "type": "object"
+          },
+          "events": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/HistoryEventRecord"
+            },
+            "title": "Events",
+            "type": "object"
+          },
+          "next": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next"
+          },
+          "particles": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Particles",
+            "type": "object"
+          }
+        },
+        "title": "HistoryRecords",
         "type": "object"
       },
       "HitSource": {
@@ -3857,9 +5036,46 @@
             ],
             "title": "Recommended Action"
           },
+          "retracted_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retracted Id"
+          },
+          "second_reading": {
+            "anyOf": [
+              {
+                "enum": [
+                  "rejected",
+                  "unread"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Second Reading"
+          },
           "severity": {
             "title": "Severity",
             "type": "string"
+          },
+          "similarity": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Similarity"
           },
           "subject_id": {
             "anyOf": [
@@ -3883,6 +5099,16 @@
       },
       "LintReport": {
         "properties": {
+          "contradiction_check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContradictionCheck"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "findings": {
             "items": {
               "$ref": "#/components/schemas/LintFinding"
@@ -3896,6 +5122,16 @@
             },
             "title": "Fixed Counts",
             "type": "object"
+          },
+          "retracted_restatement_check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RetractedRestatementCheck"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "run_at": {
             "format": "date-time",
@@ -3946,9 +5182,125 @@
             "default": true,
             "title": "Semantic",
             "type": "boolean"
+          },
+          "verify": {
+            "default": true,
+            "title": "Verify",
+            "type": "boolean"
           }
         },
         "title": "LintRequest",
+        "type": "object"
+      },
+      "LoadedStatus": {
+        "description": "The store's status of one loaded trailer id that is not ``ACTIVE``.",
+        "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
+          },
+          "id": {
+            "description": "The id as asked: a display prefix or a full id, without `p-`.",
+            "title": "Id",
+            "type": "string"
+          },
+          "particle_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The full id it names; null when the store holds no such id.",
+            "title": "Particle Id"
+          },
+          "replacement_content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Replacement Content"
+          },
+          "replacement_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The claim recorded as replacing it, when there is one.",
+            "title": "Replacement Id"
+          },
+          "retired_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it left ACTIVE (the write-once retirement stamp).",
+            "title": "Retired At"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The particle's status; null when the store holds no such id.",
+            "title": "Status"
+          },
+          "status_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Reason"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "LoadedStatus",
+        "type": "object"
+      },
+      "LoadedStatusRequest": {
+        "description": "The trailer ids of a loaded ``MEMORY.md`` region; POST because the list can be long.",
+        "properties": {
+          "particle_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Particle Ids",
+            "type": "array"
+          }
+        },
+        "title": "LoadedStatusRequest",
         "type": "object"
       },
       "MechanicalBlock": {
@@ -3964,6 +5316,26 @@
           "block"
         ],
         "title": "MechanicalBlock",
+        "type": "object"
+      },
+      "MemberExposure": {
+        "description": "One member's exposure on an ``unexamined_reliance`` card.\n\nRead at the build, like ``leverage``; never stored on the belief.",
+        "properties": {
+          "last_at": {
+            "format": "date-time",
+            "title": "Last At",
+            "type": "string"
+          },
+          "sessions": {
+            "title": "Sessions",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sessions",
+          "last_at"
+        ],
+        "title": "MemberExposure",
         "type": "object"
       },
       "MemoryProjectionRequest": {
@@ -4422,6 +5794,7 @@
           "SUBJECT_LINK_CONFIRMED",
           "SUBJECT_LINK_REMOVED",
           "SUBJECTS_RELINKED",
+          "PARTICLE_SUBJECT_CHANGED",
           "SUBJECT_SHARED",
           "SUBJECT_ACCEPTED",
           "SUBJECT_PROVISIONAL_BACKFILLED",
@@ -4437,6 +5810,7 @@
           "DEPOSIT_SUGGESTION_DISMISSED",
           "BELIEF_AFFIRMED",
           "CURATION_CARD_SNOOZED",
+          "UNEXAMINED_BELIEFS_RETIRED",
           "CONSOLIDATION_RUN",
           "EXTRACT_RUN",
           "INCONSISTENCY_CLOSED",
@@ -4450,6 +5824,7 @@
           "ABSTRACTION_RESOLVED",
           "ABSTRACTION_RETIRED",
           "CLAIMS_RETIRED",
+          "CLAIMS_CARRIED",
           "DUPLICATES_MERGED",
           "DUPLICATES_UNMERGED",
           "BELIEF_MARKED_USEFUL",
@@ -4470,6 +5845,7 @@
           "PARTICLE_DATED",
           "SESSION_DATES_REPAIRED",
           "EMBEDDING_BACKFILLED",
+          "SERVED_QUESTIONS_PURGED",
           "AGENT_EXTRACTION_ASKED",
           "AGENT_EXTRACTION_CONTINUED",
           "AGENT_EXTRACTION_SUBMITTED"
@@ -4923,6 +6299,40 @@
             "title": "Effective Confidence",
             "type": "number"
           },
+          "exposure_sessions": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exposure Sessions"
+          },
+          "grounds": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Grounds"
+          },
+          "last_exposed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Exposed At"
+          },
           "observer_scope": {
             "anyOf": [
               {
@@ -4968,6 +6378,13 @@
               "type": "string"
             },
             "title": "Subject Labels",
+            "type": "array"
+          },
+          "suggested_subjects": {
+            "items": {
+              "$ref": "#/components/schemas/SuggestedSubject"
+            },
+            "title": "Suggested Subjects",
             "type": "array"
           }
         },
@@ -5427,6 +6844,16 @@
               }
             ]
           },
+          "curation_queue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CurationQueueCounts"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "extractor_direct_fraction": {
             "title": "Extractor Direct Fraction",
             "type": "number"
@@ -5449,6 +6876,13 @@
                 "type": "null"
               }
             ]
+          },
+          "particles_by_status": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Particles By Status",
+            "type": "object"
           },
           "snapshots_complete": {
             "title": "Snapshots Complete",
@@ -6022,6 +7456,11 @@
             ],
             "title": "Truncation Warning"
           },
+          "unrecognised_type_excluded": {
+            "default": 0,
+            "title": "Unrecognised Type Excluded",
+            "type": "integer"
+          },
           "vocabulary_report": {
             "anyOf": [
               {
@@ -6078,6 +7517,63 @@
           "effective_confidences"
         ],
         "title": "QueryResponse",
+        "type": "object"
+      },
+      "QueueReach": {
+        "description": "How the reach rule divided the open cards of one queue read.\n\n``awake`` plus ``dormant`` is the queue's ``open_count``. When ``applied``\nis false every open card is offered, so ``awake`` is the open count and\n``dormant`` is zero, and ``reason`` says why the rule did not run.",
+        "properties": {
+          "applied": {
+            "default": false,
+            "title": "Applied",
+            "type": "boolean"
+          },
+          "awake": {
+            "default": 0,
+            "title": "Awake",
+            "type": "integer"
+          },
+          "awake_by_kind": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Awake By Kind",
+            "type": "object"
+          },
+          "dormant": {
+            "default": 0,
+            "title": "Dormant",
+            "type": "integer"
+          },
+          "dormant_by_kind": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Dormant By Kind",
+            "type": "object"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "disabled",
+                  "no_evidence",
+                  "collection_predates_reach"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "window_days": {
+            "default": 90,
+            "title": "Window Days",
+            "type": "integer"
+          }
+        },
+        "title": "QueueReach",
         "type": "object"
       },
       "ReconcileRequest": {
@@ -6143,6 +7639,25 @@
           "demoted"
         ],
         "title": "ReconcileResponse",
+        "type": "object"
+      },
+      "RegionSubject": {
+        "description": "One subject of a stranded region: its id and its name.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "subject_id": {
+            "title": "Subject Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject_id",
+          "name"
+        ],
+        "title": "RegionSubject",
         "type": "object"
       },
       "ReindexPlan": {
@@ -6687,6 +8202,153 @@
         "title": "RetirementNoticeResponse",
         "type": "object"
       },
+      "RetirementRestoreRequest": {
+        "description": "Restore a claim an automatic rung retired as replaced.\n\n``replacement`` is the operator's ruling on the replacing claim and has no\ndefault: ``wrong`` retracts it, ``holds`` keeps both claims active.",
+        "properties": {
+          "replacement": {
+            "enum": [
+              "wrong",
+              "holds"
+            ],
+            "title": "Replacement",
+            "type": "string"
+          }
+        },
+        "required": [
+          "replacement"
+        ],
+        "title": "RetirementRestoreRequest",
+        "type": "object"
+      },
+      "RetirementRestoreResponse": {
+        "description": "What one restore did.",
+        "properties": {
+          "benchmark_fixture": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Benchmark Fixture"
+          },
+          "reanchored": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Reanchored",
+            "type": "array"
+          },
+          "replacement_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Replacement Id"
+          },
+          "retired_id": {
+            "title": "Retired Id",
+            "type": "string"
+          },
+          "retracted": {
+            "default": false,
+            "title": "Retracted",
+            "type": "boolean"
+          },
+          "ruling": {
+            "title": "Ruling",
+            "type": "string"
+          },
+          "successor_id": {
+            "title": "Successor Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "retired_id",
+          "successor_id",
+          "ruling"
+        ],
+        "title": "RetirementRestoreResponse",
+        "type": "object"
+      },
+      "RetractedRestatementCheck": {
+        "description": "What the retracted-restatement finder of one lint run did (\u00a73, \u00a75).\n\nSet on :class:`LintReport` on every run. A client prints it as the run's\n``retracted restatements:`` line when there was anything to compare.",
+        "properties": {
+          "active_other_model": {
+            "default": 0,
+            "title": "Active Other Model",
+            "type": "integer"
+          },
+          "anchors": {
+            "default": 0,
+            "title": "Anchors",
+            "type": "integer"
+          },
+          "anchors_left_out": {
+            "default": 0,
+            "title": "Anchors Left Out",
+            "type": "integer"
+          },
+          "anchors_other_model": {
+            "default": 0,
+            "title": "Anchors Other Model",
+            "type": "integer"
+          },
+          "anchors_without_vector": {
+            "default": 0,
+            "title": "Anchors Without Vector",
+            "type": "integer"
+          },
+          "flagged": {
+            "default": 0,
+            "title": "Flagged",
+            "type": "integer"
+          },
+          "oldest_anchor_retracted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oldest Anchor Retracted At"
+          },
+          "threshold": {
+            "title": "Threshold",
+            "type": "number"
+          },
+          "withheld": {
+            "items": {
+              "$ref": "#/components/schemas/WithheldRestatement"
+            },
+            "title": "Withheld",
+            "type": "array"
+          },
+          "withheld_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Withheld Counts",
+            "type": "object"
+          }
+        },
+        "required": [
+          "threshold"
+        ],
+        "title": "RetractedRestatementCheck",
+        "type": "object"
+      },
       "ReviewParticle": {
         "description": "Audit record written after a Review resolution action (\u00a79.6).",
         "properties": {
@@ -6796,6 +8458,187 @@
         "title": "Select",
         "type": "object"
       },
+      "ServedBelief": {
+        "description": "One belief a surface handed to a reader, in the order handed over.",
+        "properties": {
+          "contested_bases": {
+            "description": "The contested bases the result showed; empty when none.",
+            "items": {
+              "maxLength": 64,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Contested Bases",
+            "type": "array"
+          },
+          "effective_confidence": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The effective confidence the result showed, when it showed one.",
+            "title": "Effective Confidence"
+          },
+          "particle_id": {
+            "description": "The belief's full id.",
+            "maxLength": 64,
+            "title": "Particle Id",
+            "type": "string"
+          },
+          "rank": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its position among the retrieved hits, from 0. None for an opened belief.",
+            "title": "Rank"
+          },
+          "shown_as": {
+            "description": "How it was shown: a hit a result listed, or one belief opened by id.",
+            "enum": [
+              "listed",
+              "opened"
+            ],
+            "title": "Shown As",
+            "type": "string"
+          }
+        },
+        "required": [
+          "particle_id",
+          "shown_as"
+        ],
+        "title": "ServedBelief",
+        "type": "object"
+      },
+      "ServedResult": {
+        "description": "What one surface handed to a reader, as the surface reports it.\n\nThe engine adds the receipt time, the writer and the ranking configuration.\n``question`` and ``filters`` are kept only where the store's operator turned\nthat on (``served_results.questions``); otherwise only the question's length\nis kept.",
+        "properties": {
+          "beliefs": {
+            "items": {
+              "$ref": "#/components/schemas/ServedBelief"
+            },
+            "title": "Beliefs",
+            "type": "array"
+          },
+          "filters": {
+            "additionalProperties": true,
+            "title": "Filters",
+            "type": "object"
+          },
+          "max_similarity": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The highest similarity the response reported.",
+            "title": "Max Similarity"
+          },
+          "observer_scope_applied": {
+            "default": false,
+            "description": "Whether the read ran through the reader's project observer.",
+            "title": "Observer Scope Applied",
+            "type": "boolean"
+          },
+          "project_key": {
+            "default": "",
+            "description": "The reader's project key.",
+            "maxLength": 1024,
+            "title": "Project Key",
+            "type": "string"
+          },
+          "question": {
+            "anyOf": [
+              {
+                "maxLength": 20000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question"
+          },
+          "refused": {
+            "default": false,
+            "description": "Whether the answer refused.",
+            "title": "Refused",
+            "type": "boolean"
+          },
+          "result_chars": {
+            "default": 0,
+            "description": "The size of the result handed over, in characters.",
+            "minimum": 0.0,
+            "title": "Result Chars",
+            "type": "integer"
+          },
+          "retrieved": {
+            "default": 0,
+            "description": "How many hits the answer read.",
+            "minimum": 0.0,
+            "title": "Retrieved",
+            "type": "integer"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The harness session the read was made in, when the harness supplies one.",
+            "title": "Session Id"
+          },
+          "surface": {
+            "description": "The surface that served: mcp:query, mcp:particle_show, cli:query, cli:particle-show.",
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Surface",
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface"
+        ],
+        "title": "ServedResult",
+        "type": "object"
+      },
+      "ServedResultResponse": {
+        "description": "The id of the appended served-result row, or none when the engine keeps none.",
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "ServedResultResponse",
+        "type": "object"
+      },
       "SessionExposure": {
         "description": "One SessionStart's delivered context.",
         "properties": {
@@ -6882,10 +8725,11 @@
             "type": "string"
           },
           "shown_as": {
-            "description": "How it was shown: a projected MEMORY.md line, or a digest line.",
+            "description": "How it was shown: a projected MEMORY.md line, a digest line, or a loaded line named at session start as no longer held.",
             "enum": [
               "projection",
-              "digest"
+              "digest",
+              "retired"
             ],
             "title": "Shown As",
             "type": "string"
@@ -6896,6 +8740,30 @@
           "shown_as"
         ],
         "title": "ShownBelief",
+        "type": "object"
+      },
+      "ShownSuggestion": {
+        "description": "One suggestion as a card showed it.\n\n``namespace_key`` is the suggestion's own (``SuggestedSubject.namespace_key``):\nthe project is compared by its key, never by its display form.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "namespace_key": {
+            "title": "Namespace Key",
+            "type": "string"
+          },
+          "token_class": {
+            "title": "Token Class",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "token_class",
+          "namespace_key"
+        ],
+        "title": "ShownSuggestion",
         "type": "object"
       },
       "Snapshot": {
@@ -7270,6 +9138,7 @@
         "type": "string"
       },
       "StatusReason": {
+        "description": "Why a particle holds its status: an open enum.\n\nAn unknown reason reads as a pseudo-member that matches no named reason;\nthe machine's two reason checks refuse it, and each other reader is\nregistered with its side in ``core.open_enum.READER_SITES``.",
         "enum": [
           "RETRACTED_DEPENDENCY",
           "CORPUS_ENTRY_MISSING",
@@ -7304,6 +9173,102 @@
         "title": "StatusResponse",
         "type": "object"
       },
+      "StitchCandidate": {
+        "description": "One link an admitted rung found for a stranded region.",
+        "properties": {
+          "belief": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Belief"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "identity",
+              "mention"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "matched": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matched"
+          },
+          "rung": {
+            "title": "Rung",
+            "type": "string"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "source_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Name"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          },
+          "target_name": {
+            "title": "Target Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "target",
+          "target_name",
+          "rung"
+        ],
+        "title": "StitchCandidate",
+        "type": "object"
+      },
+      "StitchUndoRequest": {
+        "description": "The event of a stitch card's merge or link to reverse.",
+        "properties": {
+          "event_id": {
+            "title": "Event Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id"
+        ],
+        "title": "StitchUndoRequest",
+        "type": "object"
+      },
       "StoreLLMSpend": {
         "description": "A store's cumulative LLM spend, summed from its recorded run events.\n\nRead-time view over the append-only ``CONSOLIDATION_RUN`` and\n``EXTRACT_RUN`` events that carry measured usage (derived, never\nstored as a counter). The dollar figure is list price from recorded token\ncounts, never a billing API, and runs made before usage was recorded are\nnot in it, so it is a figure *since* ``since``.",
         "properties": {
@@ -7332,6 +9297,86 @@
           "since"
         ],
         "title": "StoreLLMSpend",
+        "type": "object"
+      },
+      "StrandedRegionBrief": {
+        "description": "A stitch card's region, as tonight's snapshot recorded it.",
+        "properties": {
+          "beliefs": {
+            "default": 0,
+            "title": "Beliefs",
+            "type": "integer"
+          },
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/StitchCandidate"
+            },
+            "title": "Candidates",
+            "type": "array"
+          },
+          "held_by": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Held By",
+            "type": "array"
+          },
+          "separate": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Separate",
+            "type": "array"
+          },
+          "snapshot": {
+            "default": "",
+            "title": "Snapshot",
+            "type": "string"
+          },
+          "subjects": {
+            "items": {
+              "$ref": "#/components/schemas/RegionSubject"
+            },
+            "title": "Subjects",
+            "type": "array"
+          }
+        },
+        "title": "StrandedRegionBrief",
+        "type": "object"
+      },
+      "StrandedRegionGestureRequest": {
+        "description": "A gesture on a ``stranded_region`` curation card.\n\n``candidate`` names the merge or link the card offers, by its id from the\ncard (``identity:\u2026`` or ``mention:\u2026``); ``separate`` takes none.",
+        "properties": {
+          "candidate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate"
+          },
+          "card_key": {
+            "title": "Card Key",
+            "type": "string"
+          },
+          "gesture": {
+            "enum": [
+              "merge-subjects",
+              "link-subject",
+              "separate"
+            ],
+            "title": "Gesture",
+            "type": "string"
+          }
+        },
+        "required": [
+          "card_key",
+          "gesture"
+        ],
+        "title": "StrandedRegionGestureRequest",
         "type": "object"
       },
       "StructuralAggregate": {
@@ -7536,6 +9581,46 @@
         "title": "Subject",
         "type": "object"
       },
+      "SubjectAcceptConflict": {
+        "description": "Why an accept wrote nothing, and what the store would link now.\n\n``suggested_subjects`` is empty when the belief has no suggestion any\nmore: no tier recovers a name, or it has a subject, or it is not ACTIVE.",
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "suggested_subjects": {
+            "items": {
+              "$ref": "#/components/schemas/SuggestedSubject"
+            },
+            "title": "Suggested Subjects",
+            "type": "array"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "SubjectAcceptConflict",
+        "type": "object"
+      },
+      "SubjectAcceptRequest": {
+        "description": "Accept the subjects a card suggested for one subjectless belief.\n\n``shown`` is every suggestion the belief's brief carried\n(``ParticleBrief.suggested_subjects``), so the engine links what the\ncurator saw or refuses.",
+        "properties": {
+          "shown": {
+            "items": {
+              "$ref": "#/components/schemas/ShownSuggestion"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "title": "Shown",
+            "type": "array"
+          }
+        },
+        "required": [
+          "shown"
+        ],
+        "title": "SubjectAcceptRequest",
+        "type": "object"
+      },
       "SubjectAcceptResponse": {
         "description": "Outcome of an accept: the Subject, and whether it was provisional.",
         "properties": {
@@ -7552,6 +9637,41 @@
           "accepted"
         ],
         "title": "SubjectAcceptResponse",
+        "type": "object"
+      },
+      "SubjectAcceptResult": {
+        "description": "What an ``accept-subject`` write did.\n\n``event_id`` names the recorded per-belief ``SUBJECTS_RELINKED`` event,\nwhich Undo takes. ``subject_ids`` are the links written, in order, and\n``subjects`` the suggestions accepted, each with the Subject it resolved\nto.",
+        "properties": {
+          "event_id": {
+            "title": "Event Id",
+            "type": "string"
+          },
+          "particle_id": {
+            "title": "Particle Id",
+            "type": "string"
+          },
+          "subject_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Subject Ids",
+            "type": "array"
+          },
+          "subjects": {
+            "items": {
+              "$ref": "#/components/schemas/SuggestedSubject"
+            },
+            "title": "Subjects",
+            "type": "array"
+          }
+        },
+        "required": [
+          "particle_id",
+          "event_id",
+          "subject_ids",
+          "subjects"
+        ],
+        "title": "SubjectAcceptResult",
         "type": "object"
       },
       "SubjectAliasRequest": {
@@ -7589,6 +9709,131 @@
           "added"
         ],
         "title": "SubjectAliasResponse",
+        "type": "object"
+      },
+      "SubjectChangeRequest": {
+        "description": "Swap or remove one subject link of a belief, in place.\n\n``from_subject_id`` names a link the belief has. Provide exactly one of\n``to_subject_id`` (a Subject the operator picked), ``to_subject_name`` (a\nname run through the standard resolver) or ``remove: true``.",
+        "properties": {
+          "from_subject_id": {
+            "title": "From Subject Id",
+            "type": "string"
+          },
+          "remove": {
+            "default": false,
+            "title": "Remove",
+            "type": "boolean"
+          },
+          "to_subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "To Subject Id"
+          },
+          "to_subject_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "To Subject Name"
+          }
+        },
+        "required": [
+          "from_subject_id"
+        ],
+        "title": "SubjectChangeRequest",
+        "type": "object"
+      },
+      "SubjectChangeResult": {
+        "description": "What a change-subject write or its Undo did.",
+        "properties": {
+          "added_subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Added Subject Id"
+          },
+          "added_subject_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Added Subject Name"
+          },
+          "after": {
+            "items": {
+              "type": "string"
+            },
+            "title": "After",
+            "type": "array"
+          },
+          "before": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Before",
+            "type": "array"
+          },
+          "event_id": {
+            "title": "Event Id",
+            "type": "string"
+          },
+          "particle_id": {
+            "title": "Particle Id",
+            "type": "string"
+          },
+          "removed_subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Removed Subject Id"
+          },
+          "subjectless": {
+            "default": false,
+            "title": "Subjectless",
+            "type": "boolean"
+          },
+          "undoes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Undoes"
+          }
+        },
+        "required": [
+          "particle_id",
+          "event_id",
+          "before",
+          "after"
+        ],
+        "title": "SubjectChangeResult",
         "type": "object"
       },
       "SubjectCoverageGap": {
@@ -7801,6 +10046,20 @@
         "title": "SubjectSuggestionItem",
         "type": "object"
       },
+      "SubjectUndoRequest": {
+        "description": "Undo one recorded subject write on this belief.",
+        "properties": {
+          "event_id": {
+            "title": "Event Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id"
+        ],
+        "title": "SubjectUndoRequest",
+        "type": "object"
+      },
       "SubjectView": {},
       "SuggestMode": {
         "description": "Operating mode for the ``links suggest`` operation.\n\n``REPORT`` lists candidate pairs above the similarity threshold with no\nLLM call and no mutation. ``LLM_JUDGE`` additionally sends each Subject's\ncandidate cluster to an LLM for a per-pair PARAPHRASE / DISTINCT / UNSURE\nverdict, still without mutating. ``APPLY`` implies ``LLM_JUDGE`` and\nauto-links the PARAPHRASE pairs via a CO_EVIDENTIAL relation.",
@@ -7864,6 +10123,51 @@
           "mode"
         ],
         "title": "SuggestReport",
+        "type": "object"
+      },
+      "SuggestedSubject": {
+        "description": "One subject the store's own relink would link a belief to.\n\n``name`` is the name the belief itself spells, ``token_class`` the gate's\nclass of it and ``class_label`` that class as a plain word. ``project`` is\nthe display form of the project that scopes the name and ``namespace_key``\nthat project's own key, which a write is compared on. ``subject_id`` is\nthe project-scoped Subject of that name when one exists; ``None`` means\naccepting the suggestion would create it.",
+        "properties": {
+          "class_label": {
+            "default": "",
+            "title": "Class Label",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "namespace_key": {
+            "default": "",
+            "title": "Namespace Key",
+            "type": "string"
+          },
+          "project": {
+            "title": "Project",
+            "type": "string"
+          },
+          "subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Id"
+          },
+          "token_class": {
+            "title": "Token Class",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "token_class",
+          "project"
+        ],
+        "title": "SuggestedSubject",
         "type": "object"
       },
       "TagNode": {
@@ -8168,6 +10472,105 @@
         ],
         "title": "UncertaintyNature",
         "type": "string"
+      },
+      "UnexaminedGestureRequest": {
+        "description": "A gesture on an ``unexamined_reliance`` curation card.\n\n``members`` names the beliefs ruled on, as ids or unique id prefixes of the\ncard's current members; there is no whole-card default, so a client names\nonly members it showed. ``preview`` returns what a ``retire`` would retract\nand writes nothing. ``reason`` is required on a ``retire``.",
+        "properties": {
+          "card_key": {
+            "title": "Card Key",
+            "type": "string"
+          },
+          "gesture": {
+            "enum": [
+              "affirm",
+              "retire",
+              "preview"
+            ],
+            "title": "Gesture",
+            "type": "string"
+          },
+          "members": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "card_key",
+          "gesture"
+        ],
+        "title": "UnexaminedGestureRequest",
+        "type": "object"
+      },
+      "UnexaminedGestureResponse": {
+        "description": "Outcome of an ``unexamined_reliance`` gesture, or a retire preview.",
+        "properties": {
+          "card_key": {
+            "title": "Card Key",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "preview": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/UnexaminedRetireLine"
+            },
+            "title": "Preview",
+            "type": "array"
+          }
+        },
+        "required": [
+          "card_key",
+          "message"
+        ],
+        "title": "UnexaminedGestureResponse",
+        "type": "object"
+      },
+      "UnexaminedRetireLine": {
+        "description": "One member a ``retire`` covers, with what the gesture rests on.",
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "exposure_sessions": {
+            "title": "Exposure Sessions",
+            "type": "integer"
+          },
+          "grounds": {
+            "title": "Grounds",
+            "type": "string"
+          },
+          "particle_id": {
+            "title": "Particle Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "particle_id",
+          "content",
+          "exposure_sessions",
+          "grounds"
+        ],
+        "title": "UnexaminedRetireLine",
+        "type": "object"
       },
       "ValidKind": {
         "description": "How a claim's world-time interval is read.\n\nAn ``EVENT`` is a moment: its interval is the point ``[valid_from,\nvalid_from]``, and it never carries a ``valid_until``. A ``STATE`` is a\nspan from ``valid_from`` until it closes (its own ``valid_until``, or for a\nretired claim the close rule), either end open.",
@@ -8747,6 +11150,49 @@
         ],
         "title": "WindowReading",
         "type": "string"
+      },
+      "WithheldRestatement": {
+        "description": "A pair the retracted-restatement finder withheld.\n\nListed by ``particles lint --verbose`` so a true restatement a withhold\nlost can be seen and labelled. ``withhold`` is ``\"identifier_cross\"`` (each\nclaim names an identifier the other lacks) or ``\"names_a_record\"`` (the\nACTIVE belief names a particle id, so it is about a record).",
+        "properties": {
+          "particle_content": {
+            "title": "Particle Content",
+            "type": "string"
+          },
+          "particle_id": {
+            "title": "Particle Id",
+            "type": "string"
+          },
+          "retracted_content": {
+            "title": "Retracted Content",
+            "type": "string"
+          },
+          "retracted_id": {
+            "title": "Retracted Id",
+            "type": "string"
+          },
+          "similarity": {
+            "title": "Similarity",
+            "type": "number"
+          },
+          "withhold": {
+            "enum": [
+              "identifier_cross",
+              "names_a_record"
+            ],
+            "title": "Withhold",
+            "type": "string"
+          }
+        },
+        "required": [
+          "particle_id",
+          "particle_content",
+          "retracted_id",
+          "retracted_content",
+          "similarity",
+          "withhold"
+        ],
+        "title": "WithheldRestatement",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -9460,7 +11906,7 @@
     },
     "/curation": {
       "get": {
-        "description": "Return the curation queue (HTTP mirror of `curate`).\n\nComposes the existing read diagnostics (lint, links/corpus-links suggest, the\ncontested digest, quality) into one leverage-ranked, snooze-filtered worklist;\nno new detection logic. ``limit`` overrides ``curation.session_size`` for\none call and is clamped to ``storage.max_page_size``;\n``kind`` restricts to a single ``CardKind`` (e.g. ``stale``,\n``contested``); ``semantic`` runs the LLM-assisted finders (defaults to\n``curation.semantic``), and a request that runs them is rate-limited like\n``/query``. 400 on an unknown ``kind``.\n\nServed from the persisted collection, which the nightly\nconsolidation cycle or ``POST /curation/rebuild`` writes. A store with no\ncollection yet is served **live** (correct, but as slow as it was before\nthe persisted-collection cutover) and labelled ``source:\nlive``; this route never writes the cache, so a GET stays a read.\n``no_snapshot=true`` forces that live path\nfor one request. The response carries the staleness stamp; see\n``CurationQueueResponse``.",
+        "description": "Return the curation queue (HTTP mirror of `curate`).\n\nComposes the existing read diagnostics (lint, links/corpus-links suggest, the\ncontested digest, quality) into one leverage-ranked, snooze-filtered worklist;\nno new detection logic. ``limit`` overrides ``curation.session_size`` for\none call and is clamped to ``storage.max_page_size``;\n``kind`` restricts to a single ``CardKind`` (e.g. ``stale``,\n``contested``); ``semantic`` runs the LLM-assisted finders (defaults to\n``curation.semantic``), and a request that runs them is rate-limited like\n``/query``. 400 on an unknown ``kind``.\n\nServed from the persisted collection, which the nightly\nconsolidation cycle or ``POST /curation/rebuild`` writes. A store with no\ncollection yet is served **live** (correct, but as slow as it was before\nthe persisted-collection cutover) and labelled ``source:\nlive``; this route never writes the cache, so a GET stays a read.\n``no_snapshot=true`` forces that live path\nfor one request. The response carries the staleness stamp; see\n``CurationQueueResponse``.\n\nWith ``curation.reach.enabled`` the batch holds only awake cards: those\nwith a belief that a session start or a served result named, or that\ncarries a utility event, inside ``curation.reach.window_days``, or that an\nACTIVE belief is derived from. Every other open card is dormant. It stays\nin the collection, is counted in ``reach.dormant``, and opens by key.\n``dormant=true`` returns the dormant cards in the same order.\n``open_count`` counts both.\n\nA card that asks for no decision is listed only on request. A claim the\nengine retired as replaced is already retired, so its ``demotion`` card is\nleft out of the queue and of ``open_count`` unless ``kind=demotion`` asks\nfor it. A ``no_subject`` or ``subjectless_source`` card is left out the same\nway while none of its claims has a suggested subject, and a served source\ncard briefs only its suggested claims; ``GET /curation/cards/{key}`` briefs\nthem all. ``on_request`` counts the cards left out, by kind.\n\nA subjectless claim with no suggested subject that reports only its\nsession's moment, as read by a stamp listed in\n``curation.episode.subject_admitted``, is on no card. ``session_bound``\ncounts such claims, and ``session_bound=true`` returns one ``no_subject``\ncard for each in place of the queue, newest first. It is refused with\n``dormant`` and with a ``kind`` other than ``no_subject``.",
         "operationId": "get_curation_queue_curation_get",
         "parameters": [
           {
@@ -9521,6 +11967,26 @@
               "title": "No Snapshot",
               "type": "boolean"
             }
+          },
+          {
+            "in": "query",
+            "name": "dormant",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Dormant",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "session_bound",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Session Bound",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -9551,6 +12017,60 @@
           }
         ],
         "summary": "Get Curation Queue"
+      }
+    },
+    "/curation/abstraction": {
+      "post": {
+        "description": "Accept or reject a proposed generalization.\n\n``accept`` asserts the generalization as a derived belief linked to its\npremises, through the same reconciliation as any new belief. ``reject``\nrecords the verdict and writes no belief. Either one closes the card. A\ncandidate already ruled on, or an ``accept`` whose premises are no longer\nall active, is refused with 400 and nothing is written. 403 when curation\nwrites are disabled. Refused (503) under the dev-key skip, even from\nloopback: it needs a real bearer.",
+        "operationId": "curation_abstraction_endpoint_curation_abstraction_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AbstractionGestureRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CurationGestureResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Curation Abstraction Endpoint"
       }
     },
     "/curation/affirm": {
@@ -9609,7 +12129,7 @@
     },
     "/curation/cards/{key}": {
       "get": {
-        "description": "Return one open curation card by its key, with every belief it names briefed.\n\nThe queue previews five beliefs of a ``subjectless_source`` card;\nthis read lists them all, each resolvable on its own ``no_subject`` key. It\nruns the same live checks as ``GET /curation``, and is rate-limited like it\nwhen ``curation.semantic`` is on, since a lookup with no snapshot collects the\nqueue with the model. 404 when no open card has the key.",
+        "description": "Return one open curation card by its key, with every belief it names briefed.\n\nThe queue previews five beliefs of a ``subjectless_source`` card;\nthis read lists them all, each resolvable on its own ``no_subject`` key. It\nruns the same live checks as ``GET /curation``, and is rate-limited like it\nwhen ``curation.semantic`` is on, since a lookup with no snapshot collects the\nqueue with the model. An open conflict recorded since the queue was last\nbuilt is returned too, under ``inconsistency:<record id>``, so it can be\nsettled before the next build. 404 when no open card has the key.",
         "operationId": "get_curation_card_endpoint_curation_cards__key__get",
         "parameters": [
           {
@@ -9822,6 +12342,168 @@
         "summary": "Curation Snooze Endpoint"
       }
     },
+    "/curation/stranded-region": {
+      "post": {
+        "description": "Merge, link or rule separate on a stitch card.\n\n``merge-subjects`` merges the candidate's stranded subject into its\nmain-body subject with one undoable event. ``link-subject`` adds the\nmain-body subject to the candidate's belief, keeping its other subjects.\n``separate`` rules the region's subjects about something the rest of the\nstore does not hold. A candidate the card does not offer, or one no longer\nopen, is refused with 400. 403 when curation writes are disabled.",
+        "operationId": "curation_stranded_region_endpoint_curation_stranded_region_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrandedRegionGestureRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CurationGestureResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Curation Stranded Region Endpoint"
+      }
+    },
+    "/curation/stranded-region/undo": {
+      "post": {
+        "description": "Reverse one stitch card's merge or link from its event.\n\nA merge is reversed by the store's one-to-one reversal and a link by the\nlink change's undo. An event that is not a stitch merge or link, one\nalready undone, or one the store has moved past is refused with 400.",
+        "operationId": "curation_stitch_undo_endpoint_curation_stranded_region_undo_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StitchUndoRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CurationGestureResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Curation Stitch Undo Endpoint"
+      }
+    },
+    "/curation/unexamined": {
+      "post": {
+        "description": "Affirm or retire members of an ``unexamined_reliance`` card.\n\n``affirm`` records that the named members were read and are right; a later\nbelief from the same source is still asked about. ``retire`` retracts the\nnamed members under the reason given, at most\n``curation.unexamined.retire_page`` a request; a restore returns one.\n``preview`` lists what a ``retire`` would retract and writes nothing. A\nmember that is not on the card as the queue serves it is refused with 400.\n403 when curation writes are disabled. Refused (503) under the dev-key skip,\neven from loopback: it needs a real bearer.",
+        "operationId": "curation_unexamined_endpoint_curation_unexamined_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnexaminedGestureRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnexaminedGestureResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Curation Unexamined Endpoint"
+      }
+    },
     "/db/init": {
       "post": {
         "description": "Idempotently create database tables. Safe to call on a\nfully-initialised store; existing tables are not touched. It migrates the\nstore, an operator step, so it is refused (503) under the dev-key skip;\nthe local CLI's `db init` runs in-process.",
@@ -9943,6 +12625,75 @@
           }
         ],
         "summary": "Get Digest Endpoint"
+      }
+    },
+    "/digest/{store}/loaded-status": {
+      "post": {
+        "description": "Read the status of each loaded trailer id that is not ACTIVE.\n\nThe SessionStart hook names the lines of the loaded memory region whose\nbelief the store no longer holds as current. A read by id, so no observer\nfilter applies, and gated as the digest is, since it carries claim text.\nSparse: an ACTIVE id is left out, and an id the store no longer holds is\nreturned with no status. 400 above ``storage.max_page_size`` ids.",
+        "operationId": "post_loaded_status_endpoint_digest__store__loaded_status_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "store",
+            "required": true,
+            "schema": {
+              "title": "Store",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoadedStatusRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/LoadedStatus"
+                  },
+                  "title": "Response Post Loaded Status Endpoint Digest  Store  Loaded Status Post",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Post Loaded Status Endpoint"
       }
     },
     "/digest/{store}/retirements": {
@@ -10312,7 +13063,7 @@
     },
     "/graph": {
       "get": {
-        "description": "One scoped epistemic subgraph: the same ``GraphData`` the\nstatic ``export graph`` artifact embeds, computed fresh per request.\n\nScope is mandatory (the anti-hairball invariant: a whole-store render does\nnot exist): ``scope=subject`` needs ``subject_id``, ``scope=query`` needs\n``q``, ``scope=inconsistency`` needs ``inconsistency_id`` (a contradiction's\nevidence: the INCONSISTENCY anchor, its disputants, their\nsubjects), ``scope=projection`` needs ``manifest`` + ``section`` (a\nmanifest section's deterministic selection); anything else is\n422. ``manifest`` is a relative name under ``graph.manifest_root``; with no\nroot configured the projection scope is refused (404), and a name that is\nabsolute, climbs out with ``..``, or names a missing, non-regular,\noversized or invalid file gets one fixed 404 with no exception text, so the\nroute reads nothing on the engine host outside that directory and does not\nsay which files exist (security review 2026-10-24-2, P1; 2026-10-25, Q43).\n``subject_id`` accepts a subject id or an exact (case-insensitive) canonical\nname / alias; ``inconsistency_id``\naccepts a full id or unique prefix; ``scope_ref`` in the response is always\nthe resolved anchor address. ``hops`` / ``max_nodes`` are clamped to the\n``graph.*`` caps; ``as_of`` renders the graph as believed at T;\n``history`` adds supersession-chain ghosts; ``store`` selects the target\nstore (404 on an unknown handle). ``observer_project`` reads the\nsubject, query and projection scopes through a project observer;\nthe inconsistency scope addresses its evidence by id and is never filtered.\n\nBearer-gated regardless of ``api.require_auth_for_reads`` and rate-limited\n(same posture as ``/query``): the query scope drives a paid embedding per\nrequest. All epistemics are computed server-side; clients only render.",
+        "description": "One scoped epistemic subgraph: the same ``GraphData`` the\nstatic ``export graph`` artifact embeds, computed fresh per request.\n\nScope is mandatory (the anti-hairball invariant: a whole-store render does\nnot exist): ``scope=subject`` needs ``subject_id``, ``scope=query`` needs\n``q``, ``scope=inconsistency`` needs ``inconsistency_id`` (a contradiction's\nevidence: the INCONSISTENCY anchor, its disputants, their\nsubjects), ``scope=projection`` needs ``manifest`` + ``section`` (a\nmanifest section's deterministic selection); anything else is\n422. ``manifest`` is a relative name under ``graph.manifest_root``; with no\nroot configured the projection scope is refused (404), and a name that is\nabsolute, climbs out with ``..``, or names a missing, non-regular,\noversized or invalid file gets one fixed 404 with no exception text, so the\nroute reads nothing on the engine host outside that directory and does not\nsay which files exist (security review 2026-10-24-2, P1; 2026-10-25, Q43).\n``subject_id`` accepts a subject id or an exact (case-insensitive) canonical\nname / alias; ``inconsistency_id``\naccepts a full id or unique prefix; ``scope_ref`` in the response is always\nthe resolved anchor address. ``hops`` / ``max_nodes`` are clamped to the\n``graph.*`` caps; ``as_of`` renders the graph as believed at T;\n``history`` adds supersession-chain ghosts; ``store`` selects the target\nstore (404 on an unknown handle). ``observer_project`` reads the\nsubject, query and projection scopes through a project observer;\nthe inconsistency scope addresses its evidence by id and is never filtered.\n\n``view`` chooses between the two shapes of a one-hop subject scope.\n``subjects``, the default, draws the neighbourhood's subjects,\ncut to the node cap. ``groups`` returns the overview: every neighbour is\ncounted in one part (the largest groups of subjects that share particles,\nthe smaller groups together, the subjects in no group), each group\ncaptioned by its most-linked subjects, and the anchor is the only subject\ndrawn. ``auto`` returns the overview when the neighbourhood holds more\nsubjects than the node cap would draw, and the subject render otherwise.\n``part`` names a subject of the neighbourhood, as an overview's\n``groups[].part`` gives it, and renders the anchor with the part that holds\nthat subject in place of the whole neighbourhood; ``part_kind`` is the kind\nof part the caller expected, and the render says when the subject now sits\nin a part of another kind. ``view=groups`` or ``part`` on another scope, at\ntwo hops, or for a subject outside the neighbourhood is 422.\n\nA part that is a group has the same two views. ``part`` with\n``view=groups`` returns the overview of that part: its own groups, each\ncounted and captioned, with ``enclosing`` naming the part. ``part`` with\n``view=auto`` returns that overview when at least\n``graph.part_groups_min_crossing_lines`` lines run between two different\ngroups inside the part, and the part's subjects otherwise; each part of an\noverview states both counts (``member_links``, ``cross_group_links``).\n``depth=2`` reads ``part`` as a subject of one group inside a part and\nrenders that group's subjects. A part with no groups of its own renders\nas its subjects, with a note. ``depth=2`` without ``part``, or with\n``view=groups``, is 422.\n\n``members`` sets how many members an opened part lists.\n``listed``, the default, is the first ``graph.group_members_listed``.\n``all`` is every member, up to ``graph.max_overview_subjects``, and a\nnotice says how many are left out when that bound cuts the list. An\noverview lists the first few members of each part whatever is asked.\n\n``notices`` carries each line of ``disclosures`` with what it is:\nthe scope of the render, a limit that left something out, or\na note, and whether it applies to the picture or to a list in a panel.\n\nBearer-gated regardless of ``api.require_auth_for_reads`` and rate-limited\n(same posture as ``/query``): the query scope drives a paid embedding per\nrequest. All epistemics are computed server-side; clients only render.",
         "operationId": "get_graph_graph_get",
         "parameters": [
           {
@@ -10491,6 +13242,85 @@
               ],
               "title": "Observer Project"
             }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "default": "subjects",
+              "enum": [
+                "subjects",
+                "groups",
+                "auto"
+              ],
+              "title": "View",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "part",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Part"
+            }
+          },
+          {
+            "in": "query",
+            "name": "part_kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "group",
+                    "smaller_groups",
+                    "ungrouped"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Part Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "members",
+            "required": false,
+            "schema": {
+              "default": "listed",
+              "enum": [
+                "listed",
+                "all"
+              ],
+              "title": "Members",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "depth",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "maximum": 2,
+              "minimum": 1,
+              "title": "Depth",
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -10545,6 +13375,265 @@
           }
         ],
         "summary": "Health"
+      }
+    },
+    "/history": {
+      "get": {
+        "description": "The store's changes in the order it recorded them, from a cursor.\n\nReturns the history log's rows with ``seq`` greater than ``after``, oldest\nfirst. ``seq`` is never reused or reordered, so a reader resumes from the\nlast ``seq`` it saw and misses nothing; ``next`` is that ``seq``, or null\nwhen no row followed the page. ``limit`` defaults to 200, the most beliefs\none served result lists, and is clamped to ``storage.max_page_size``.\n``store`` selects the store (404 on an unknown handle); each store has its\nown log.\n\nThe feed is unscoped: an ``observer_project`` (400) and a project-bound\nkey (403) are refused, since a per-project history is deferred.\nIts operator events are the audit log ``GET /events`` serves, so it needs\na key of any role once any key exists; a keyless engine serves it to\nloopback. A call with an agent or operator key records one served result\nlisting the beliefs it returned; a reader key writes nothing.\nA store on another backend than SQLite answers 501, and one whose schema\npredates the log answers 503.",
+        "operationId": "history_endpoint_history_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "After",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "in": "query",
+            "name": "observer_project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Observer Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "store",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "minLength": 1,
+              "title": "Store",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "An observer_project was named"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A project-bound key"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The store is not SQLite"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The store is not migrated"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "History Endpoint"
+      }
+    },
+    "/history/records": {
+      "get": {
+        "description": "The records a reader of the history feed needs beside it (\u00a76).\n\nFor one page of the history-log rows with ``after < seq <= through``\n(every row after ``after`` when ``through`` is absent): the claim text of each belief they\nassert (its first wording, never edited), the URI of each source they\nname, and each operator event's type, time and the payload keys a\nsuccessor lookup reads (ids only). No event's free-text reason is served,\nto any caller. A record the store\nno longer holds, after a hard delete, is left out. Unscoped like\n``GET /history``: an ``observer_project`` (400) and a project-bound key\n(403) are refused. It needs a key once any key exists, as\n``GET /history`` does; a keyless engine serves it to loopback.\n\nA page covers at most ``limit`` of the rows that name a record\n(assertions and operator events). ``limit`` defaults to 200, the most\nbeliefs one served result lists, and is clamped to\n``storage.max_page_size``. ``next`` is the ``after`` for the following\npage of the same range, or null at its end. Each page read with an agent\nor operator key records one served result listing the beliefs\nwhose text it returned.",
+        "operationId": "history_records_endpoint_history_records_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "After",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "through",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Through"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "in": "query",
+            "name": "observer_project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Observer Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "store",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "minLength": 1,
+              "title": "Store",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryRecords"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "An observer_project was named"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A project-bound key"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "History Records Endpoint"
       }
     },
     "/links": {
@@ -10655,7 +13744,7 @@
     },
     "/links/suggest": {
       "post": {
-        "description": "Propose (and optionally resolve) co-evidential candidate links.\n\nMirrors the ``particles links suggest`` CLI. Returns ``409`` when\n``APPLY`` would link more pairs than the confirm threshold and\n``confirmed`` was not set. The judging modes call the model per pair, so\nthey are rate-limited like ``/query``; ``REPORT`` is not. ``APPLY`` links\npairs with the operator's authority, so it is refused (503) under the\ndev-key skip, even from loopback.",
+        "description": "Propose (and optionally resolve) co-evidential candidate links.\n\nMirrors the ``particles links suggest`` CLI. Returns ``409`` when\n``APPLY`` would link more pairs than the confirm threshold and\n``confirmed`` was not set, and ``422`` when ``threshold`` is below\n``links_suggest.min_threshold`` or above 1.0. The judging modes call the model per pair, so\nthey are rate-limited like ``/query``; ``REPORT`` is not. ``APPLY`` links\npairs with the operator's authority, so it is refused (503) under the\ndev-key skip, even from loopback.",
         "operationId": "run_links_suggest_links_suggest_post",
         "requestBody": {
           "content": {
@@ -11003,7 +14092,7 @@
     },
     "/particles/assert": {
       "post": {
-        "description": "Assert a belief through the \u00a76.6 ladder (HTTP mirror of MCP ``particle_assert``).\n\nA confirmed contradiction returns ``verdict=INCONSISTENCY_RAISED`` (consensus\nmode), a first-class result, not an error; so does re-asserting a claim an\noperator or reviewer retired (it is held for review), and\n``HELD_FOR_REVIEW`` when the claim is already on an open hold. 400 on a\ngranularity / provenance violation; 403 when belief writes are disabled for\nthe store; 404 on an unknown ``store``. Rate-limited like\n``/query``: the reconciliation ladder's contradiction and update probes call\nthe model.",
+        "description": "Assert a belief through the \u00a76.6 ladder (HTTP mirror of MCP ``particle_assert``).\n\nA confirmed contradiction returns ``verdict=INCONSISTENCY_RAISED`` (consensus\nmode), a first-class result, not an error; so does re-asserting a claim an\noperator or reviewer retired (it is held for review), and\n``HELD_FOR_REVIEW`` when the claim is already on an open hold.\n``RETRACTION_CARRIED`` when the claim restates word for word one an\noperator retracted, in a scope the retraction covers: no belief is minted\nand the retracted claim records the source. 400 on a\ngranularity / provenance violation; 403 when belief writes are disabled for\nthe store; 404 on an unknown ``store``. Rate-limited like\n``/query``: the reconciliation ladder's contradiction and update probes call\nthe model.",
         "operationId": "particle_assert_endpoint_particles_assert_post",
         "parameters": [
           {
@@ -11698,7 +14787,7 @@
     },
     "/particles/{particle_id}": {
       "get": {
-        "description": "Fetch a single particle by ID (HTTP mirror of `particle show`). 404 if absent.",
+        "description": "Fetch a single particle by ID or unambiguous prefix (HTTP mirror of `particle show`).\n\nAccepts the display form `p-XXXXXXXX` too, which the digest and MEMORY.md\nprint. 404 if absent or ambiguous.",
         "operationId": "get_particle_endpoint_particles__particle_id__get",
         "parameters": [
           {
@@ -11920,6 +15009,71 @@
         "summary": "Get Containing Narratives"
       }
     },
+    "/particles/{particle_id}/restore": {
+      "post": {
+        "description": "Restore a claim an automatic rung retired as replaced.\n\nThe HTTP mirror of ``particles particle restore``, for the curation card\nthat asks about the retirement. The claim returns as a new ACTIVE belief\nand the retirement stays on record. ``replacement`` says what the replacing\nclaim was: ``wrong`` retracts it, ``holds`` keeps both claims active and\nexempts the restored claim from retirement by replacement. 400 when the\nclaim is not such a retirement or was restored already; 403 when curation\nwrites are disabled.\nRefused (503) under the dev-key skip, even from loopback: it needs a real bearer.",
+        "operationId": "operator_restore_endpoint_particles__particle_id__restore_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "particle_id",
+            "required": true,
+            "schema": {
+              "title": "Particle Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetirementRestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetirementRestoreResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Operator Restore Endpoint"
+      }
+    },
     "/particles/{particle_id}/retract": {
       "post": {
         "description": "Operator-retract any belief, incl. an extracted one.\n\nRetract one extraction-/operator-sourced belief by id: the per-particle\nretract a curation card needs (vs the blunt per-source\n``POST /corpus/{id}/retract``). Skips only the ownership check; the\nHUMAN_REVIEW guard and ACTIVE-status check still apply. 400 on a guard\nviolation or empty reason; 403 when curation writes are disabled.\nRefused (503) under the dev-key skip, even from loopback: it needs a real bearer.",
@@ -11987,7 +15141,7 @@
     },
     "/particles/{particle_id}/source": {
       "get": {
-        "description": "Return the source passage behind a particle, with how it was found.\n\n``match`` is ``EXACT`` (the hash-verified chunk the extractor saw),\n``LOCATED`` (best term-overlap paragraph; a reading aid, not\nverification), ``WHOLE`` (the snapshot text), or ``UNAVAILABLE`` with a\n``note``. Display only: never a ranking input. 404 if the particle does\nnot exist.",
+        "description": "Return the source passage behind a particle, with how it was found.\n\n``match`` is ``EXACT`` (the hash-verified chunk the extractor saw),\n``LOCATED`` (best term-overlap paragraph; a reading aid, not\nverification), ``WHOLE`` (the snapshot text), or ``UNAVAILABLE`` with a\n``note``. Display only: never a ranking input. 404 if the particle does\nnot exist. Takes an unambiguous id prefix or the `p-` form too.",
         "operationId": "get_particle_source_particles__particle_id__source_get",
         "parameters": [
           {
@@ -12195,6 +15349,231 @@
           }
         ],
         "summary": "Assign Subject Endpoint"
+      }
+    },
+    "/particles/{particle_id}/subjects/accept": {
+      "post": {
+        "description": "Link a subjectless belief to the subjects its card suggested.\n\nThe suggestion is the link the store's own relink would make: the file,\nrecord, identifier or command the belief itself names, scoped by project.\nThe engine plans that one belief again and compares the result with\n``shown``. When they match it attaches the subjects in place, as\nassign-subject does, and the response gives the recorded event, which\n``/subjects/undo`` takes. When they differ it writes nothing and answers\n409 with the current suggestion. 400 on a guard, 403 when writes are\ndisabled. Refused (503) under the dev-key skip, even from loopback.",
+        "operationId": "accept_suggested_subject_endpoint_particles__particle_id__subjects_accept_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "particle_id",
+            "required": true,
+            "schema": {
+              "title": "Particle Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubjectAcceptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubjectAcceptResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubjectAcceptConflict"
+                }
+              }
+            },
+            "description": "The suggestion changed since the card showed it"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Accept Suggested Subject Endpoint"
+      }
+    },
+    "/particles/{particle_id}/subjects/change": {
+      "post": {
+        "description": "Swap or remove one subject link of a belief, in place.\n\nThe belief keeps its id, confidence, provenance and utility evidence. A\nSubject the removal leaves with no beliefs is kept, and removing the last\nlink returns the belief to the subjectless queue. The response gives the\nlinks before and after and the recorded event, which ``/subjects/undo``\ntakes. 400 on a bad request or a guard, 409 when the belief's subjects\nchanged since they were read, 403 when writes are disabled. Refused (503)\nunder the dev-key skip, even from loopback.",
+        "operationId": "change_subject_endpoint_particles__particle_id__subjects_change_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "particle_id",
+            "required": true,
+            "schema": {
+              "title": "Particle Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubjectChangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubjectChangeResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The belief's subjects changed since read"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Change Subject Endpoint"
+      }
+    },
+    "/particles/{particle_id}/subjects/undo": {
+      "post": {
+        "description": "Undo one recorded subject write on a belief.\n\nThe event is a change-subject write or an assign-subject on this belief.\nThe inverse applies only when the belief's subjects are still what that\nwrite left, and only once; it is recorded as a new event. 400 on a bad\nevent, 409 when the subjects changed since, 403 when writes are disabled.\nRefused (503) under the dev-key skip, even from loopback.",
+        "operationId": "undo_subject_change_endpoint_particles__particle_id__subjects_undo_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "particle_id",
+            "required": true,
+            "schema": {
+              "title": "Particle Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubjectUndoRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubjectChangeResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The belief's subjects changed since read"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Undo Subject Change Endpoint"
       }
     },
     "/particles/{particle_id}/supersede": {
@@ -12629,6 +16008,140 @@
         "summary": "Review Particle"
       }
     },
+    "/served-results": {
+      "post": {
+        "description": "Append what one read handed to its reader.\n\nThe surface that served a query result or an opened belief calls this after\nits own cut, with the beliefs it listed. Rows are only appended, and no\nroute reads them back. ``store`` selects the store the read was made from\n(404 on an unknown handle).\n\nThe row records the key's principal and the engine's own receipt time. A\nproject-bound key records its own project, and a body naming another is\nrefused (403). The store must be in ``mcp.write.enabled_stores`` (403), a\nrequest names at most 200 beliefs (422), and the route is rate-limited per\nprincipal on the bucket of the agent writes that make no model call\n(``api.write_rate_limit_per_minute``), so recording never spends a query's\nallowance. The question is kept only under\n``served_results.questions: text``. With ``served_results.enabled`` off\nnothing is written and ``id`` is null.",
+        "operationId": "record_served_result_endpoint_served_results_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "store",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "minLength": 1,
+              "title": "Store",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServedResult"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServedResultResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Another project than the key's, or writes disabled on the store"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "More beliefs than one result may name"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Record Served Result Endpoint"
+      }
+    },
+    "/session-context-manifests": {
+      "post": {
+        "description": "Append what one session was told by the files it loaded.\n\nThe SessionEnd harvest calls this beside the transcript deposit: each\ndocument by path and SHA-256, never its text, and the session's\nenvironment paths. The engine matches the session's claims against the\nsnapshots those hashes name. Rows are only appended, and no route reads\nthem back. ``store`` selects the store the transcript was deposited to\n(404 on an unknown handle).\n\nThe row records the key's principal and the engine's own receipt time. The\nstore must be in ``mcp.write.enabled_stores`` (403), a manifest holds at\nmost 500 items (422), and the route is rate-limited per principal on the\nbucket of the agent writes that make no model call.",
+        "operationId": "record_context_manifest_endpoint_session_context_manifests_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "store",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "minLength": 1,
+              "title": "Store",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContextManifest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContextManifestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Writes disabled on the store"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Record Context Manifest Endpoint"
+      }
+    },
     "/session-exposures": {
       "post": {
         "description": "Append the beliefs one session was shown at session start.\n\nThe SessionStart hook calls this after it has cut what it injects to its\nbyte budget. Short ``p-`` ids are resolved to full ids here. Rows are only\nappended, and no route reads them back. ``store`` selects the store the\ndigest was read from (404 on an unknown handle).\n\nThe row records the key's principal and the engine's own receipt time, not\na time the body names. A project-bound key records its own project, and a\nbody naming another is refused (403). The store must be in\n``mcp.write.enabled_stores`` (403), a request names at most\n``storage.max_page_size`` beliefs (422), and the route is rate-limited per\nprincipal (``api.rate_limit_per_minute``).",
@@ -12820,6 +16333,73 @@
         "summary": "Create Subject"
       }
     },
+    "/subjects/lookup": {
+      "get": {
+        "description": "Resolve the subject reference a reader types: an ID, ID prefix, name or alias.\n\nThe engine mirror of the local lookup. ``ref`` rides\nthe query string, since a name holding ``/`` cannot ride a path segment.\n404 when nothing matches. 409 when the reference matches more than one\nSubject (a prefix several IDs share, a name two Subjects share, or a\nreference that is both), with the candidates named in ``detail``. A Subject\nis not a belief, so the lookup is not observer-scoped, as ``/subjects`` and\n``/subjects/search`` are not.",
+        "operationId": "lookup_subject_endpoint_subjects_lookup_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "ref",
+            "required": true,
+            "schema": {
+              "maxLength": 500,
+              "minLength": 1,
+              "title": "Ref",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubjectView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ambiguous reference"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Lookup Subject Endpoint"
+      }
+    },
     "/subjects/merge": {
       "post": {
         "description": "Merge several source subjects into one target (HTTP mirror of `subjects merge`).\n\nIrreversible unless `dry_run` is set: every source is deleted and its\nparticles and aliases fold into the target, recorded as one operator event.\nEvery source is checked before anything is written, so one bad source\nrefuses the whole merge. 404 if a subject is absent or was already merged;\n400 if a source is the target or is listed twice. A real merge is refused\n(503) under the dev-key skip, even from loopback; a `dry_run` plan is served\nas before.",
@@ -12886,7 +16466,7 @@
     },
     "/subjects/relink-gated": {
       "post": {
-        "description": "Link subjectless beliefs to the project-scoped subjects they name.\n\nRecovers each belief's names from its own gated-subjects record, its\nstructured claim's subject term, or its backtick spans, and links them in\nplace, one event per run. The `relink` gesture of the `gated_subjects`\ncuration card. 403 when writes are disabled and `dry_run` is false. A\nreal relink is refused (503) under the dev-key skip, even from loopback;\na `dry_run` plan is served as before.",
+        "description": "Link subjectless beliefs to the project-scoped subjects they name.\n\nRecovers each belief's names from its own gated-subjects record, its\nstructured claim's subject term, or its backtick spans, and links them in\nplace, one event per run. The curation queue offers the same links one\nbelief at a time (`/particles/{id}/subjects/accept`). 403 when writes are\ndisabled and `dry_run` is false. A\nreal relink is refused (503) under the dev-key skip, even from loopback;\na `dry_run` plan is served as before.",
         "operationId": "relink_gated_endpoint_subjects_relink_gated_post",
         "requestBody": {
           "content": {
@@ -13108,7 +16688,7 @@
     },
     "/subjects/{subject_id}": {
       "get": {
-        "description": "Fetch a Subject by ID. 404 if not present. A provisional Subject carries\n``provisional``; a read by id is never filtered.",
+        "description": "Fetch a Subject by ID or unambiguous ID prefix. 404 if not present, 400\nwhen the prefix is shared by several Subjects, as ``/subjects/{id}/accept``\nanswers. A provisional Subject carries ``provisional``; a read\nby id is never filtered.",
         "operationId": "get_subject_endpoint_subjects__subject_id__get",
         "parameters": [
           {
@@ -13131,6 +16711,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input"
           },
           "404": {
             "content": {

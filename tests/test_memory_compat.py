@@ -519,12 +519,13 @@ async def _open_inconsistencies(session: Any) -> list[str]:
 
 
 class TestHeldWrites:
-    """A write the store holds for review is never reported as written.
+    """A write the store holds for review, or keeps retracted, is never reported as written.
 
-    A façade delete is a retraction, a judgment retirement, so re-adding the
-    identical claim is held by the retired-value rung behind an INCONSISTENCY
-    record. Reads will not return it, so the write's result must not
-    list it either: it is left out and named in a note instead.
+    A façade delete is a retraction, so re-adding the identical claim restates
+    a retracted claim: the retraction carries to it, the retracted claim
+    records the write as a source, and nothing is minted. Reads will
+    not return it, so the write's result must not list it either: it is left
+    out and named in a note instead.
     """
 
     async def _delete_alice_observation(self, session: Any) -> None:
@@ -535,27 +536,25 @@ class TestHeldWrites:
             deletions=[{"entityName": "Alice", "observations": ["works at Acme Corp"]}],
         )
 
-    async def test_re_added_deleted_observation_is_held_not_reported_added(
+    async def test_re_added_deleted_observation_stays_retracted_not_reported_added(
         self, db_session: Any, facade: Any
     ) -> None:
         await self._delete_alice_observation(db_session)
         results, notes = await _add(db_session, "Alice", ["works at Acme Corp"])
 
-        # What the backend actually holds: the retracted original, the
-        # quarantined re-assertion, and an open INCONSISTENCY naming them.
+        # What the backend actually holds: the retracted original alone, with
+        # no hold and nothing to review.
         assert await _stored(db_session, "works at Acme Corp") == [
-            ("PROVENANCE_STALE", "CONFLICT_PENDING"),
             ("RETRACTED", "EXPLICIT_RETRACTION"),
         ]
-        (inconsistency_id,) = await _open_inconsistencies(db_session)
+        assert await _open_inconsistencies(db_session) == []
 
         # What the façade reports: not added, and why.
         assert results == [{"entityName": "Alice", "addedObservations": []}]
         assert len(notes) == 1
-        assert "add_observations: 1 observation(s) held for review, not added" in notes[0]
-        assert 'Alice: "works at Acme Corp"' in notes[0]
-        assert f"INCONSISTENCY {inconsistency_id}" in notes[0]
-        assert "particles review" in notes[0]
+        assert "add_observations: 1 observation(s) not added" in notes[0]
+        assert 'Alice: "works at Acme Corp" (retracted as ' in notes[0]
+        assert "held for review" not in notes[0]
 
         # And the reads agree with the report.
         assert _entity(await _graph(db_session), "Alice")["observations"] == []
@@ -565,13 +564,13 @@ class TestHeldWrites:
     async def test_repeating_the_held_observation_is_still_not_added(
         self, db_session: Any, facade: Any
     ) -> None:
-        """The second re-add lands on the open hold; still not added."""
+        """The second re-add lands on the retraction too; still not added."""
         await self._delete_alice_observation(db_session)
         await _add(db_session, "Alice", ["works at Acme Corp"])
         results, notes = await _add(db_session, "Alice", ["works at Acme Corp"])
         assert results == [{"entityName": "Alice", "addedObservations": []}]
-        assert len(notes) == 1 and "held for review" in notes[0]
-        assert len(await _open_inconsistencies(db_session)) == 1
+        assert len(notes) == 1 and "1 observation(s) not added" in notes[0]
+        assert await _open_inconsistencies(db_session) == []
 
     async def test_only_the_held_observation_is_left_out_of_a_mixed_batch(
         self, db_session: Any, facade: Any
@@ -579,7 +578,7 @@ class TestHeldWrites:
         await self._delete_alice_observation(db_session)
         results, notes = await _add(db_session, "Alice", ["works at Acme Corp", "likes coffee"])
         assert results == [{"entityName": "Alice", "addedObservations": ["likes coffee"]}]
-        assert len(notes) == 1 and "1 observation(s) held" in notes[0]
+        assert len(notes) == 1 and "1 observation(s) not added" in notes[0]
         assert _entity(await _graph(db_session), "Alice")["observations"] == ["likes coffee"]
 
     async def test_an_ordinary_add_carries_no_note(self, db_session: Any, facade: Any) -> None:
@@ -604,9 +603,9 @@ class TestHeldWrites:
         assert result.structuredContent == expected
         assert json.loads(result.content[0].text) == expected  # type: ignore[union-attr]
         assert len(result.content) == 2
-        assert "held for review" in result.content[1].text  # type: ignore[union-attr]
+        assert "not added" in result.content[1].text  # type: ignore[union-attr]
 
-    async def test_re_created_deleted_relation_is_held_not_reported_created(
+    async def test_re_created_deleted_relation_stays_retracted_not_reported_created(
         self, db_session: Any, facade: Any
     ) -> None:
         await _create(db_session, [ALICE, BOB])
@@ -618,14 +617,14 @@ class TestHeldWrites:
         )
         assert created == []
         assert len(notes) == 1
-        assert "create_relations: 1 relation(s) held for review" in notes[0]
-        assert "Alice knows Bob (INCONSISTENCY " in notes[0]
+        assert "create_relations: 1 relation(s) not added" in notes[0]
+        assert "Alice knows Bob (retracted as " in notes[0]
         assert (await _graph(db_session))["relations"] == []
 
     async def test_reviving_an_entity_reports_only_the_observations_that_landed(
         self, db_session: Any, facade: Any
     ) -> None:
-        """The entity revives; its old observation, retired by the delete, is held."""
+        """The entity revives; its old observation, retracted by the delete, stays retracted."""
         await _create(db_session, [ALICE])
         await ops.delete_entities(db_session, store=DEFAULT_STORE, entity_names=["Alice"])
 
@@ -634,7 +633,7 @@ class TestHeldWrites:
         )
         assert created == [{"name": "Alice", "entityType": "person", "observations": []}]
         assert len(notes) == 1
-        assert "create_entities: 1 observation(s) held for review" in notes[0]
+        assert "create_entities: 1 observation(s) not added" in notes[0]
         assert _entity(await _graph(db_session), "Alice")["observations"] == []
 
     async def test_a_revived_entity_can_be_deleted_again(

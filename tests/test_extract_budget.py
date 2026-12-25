@@ -28,6 +28,7 @@ from particles.operations import consolidation as consolidation_mod
 from particles.operations import consolidation_plan as plan_mod
 from particles.operations import extract_budget as budget_mod
 from particles.operations.consolidation import ConsolidationReport
+from particles.operations.pass_one_order import order_pass_one
 
 T0 = datetime(2026, 11, 1, tzinfo=UTC)
 
@@ -65,12 +66,12 @@ class TestTranscriptOrder:
             _snap("new", "n2", 30),
             _snap("mid", "m1", 25),
         ]
-        ordered = consolidation_mod._prioritised(pending)
+        ordered = order_pass_one(pending)
         assert [p.snapshot_id for p in ordered] == ["n1", "n2", "m1", "o1", "o2"]
 
     def test_least_tried_still_comes_first(self) -> None:
         pending = [_snap("tried", "t1", 50, attempts=2), _snap("fresh", "f1", 0)]
-        ordered = consolidation_mod._prioritised(pending)
+        ordered = order_pass_one(pending)
         assert [p.snapshot_id for p in ordered] == ["f1", "t1"]
 
     def test_priority_class_first_then_transcripts_then_the_rest(self) -> None:
@@ -79,13 +80,13 @@ class TestTranscriptOrder:
             _snap("chat", "c1", 5),
             _snap("rules", "r1", 1, tags=frozenset({"rule-file"}), source_type="LOCAL_MARKDOWN"),
         ]
-        ordered = consolidation_mod._prioritised(pending)
+        ordered = order_pass_one(pending)
         assert [p.snapshot_id for p in ordered] == ["r1", "c1", "v1"]
 
     def test_the_setting_off_restores_the_listing_order(self) -> None:
         get_config().consolidation.transcripts_newest_first = False
         pending = [_snap("old", "o1", 0), _snap("new", "n1", 20)]
-        assert consolidation_mod._prioritised(pending) == pending
+        assert order_pass_one(pending) == pending
 
     def test_round_heads_are_each_entrys_oldest_pending_snapshot(self) -> None:
         pending = [_snap("a", "a2", 10), _snap("a", "a1", 0), _snap("b", "b1", 5)]
@@ -429,3 +430,164 @@ async def test_the_dry_run_shows_the_bounded_first_round(monkeypatch: pytest.Mon
     planned = await plan_mod._plan_budgeted_extract(_session(), pending, 4.0)
     assert "round 1 would read 20 snapshots of class CONVERSATION" in planned.detail
     assert "not projected" in planned.detail
+
+
+# ---------------------------------------------------------------------------
+# The backlog floor under a budget (acceptance 6)
+# ---------------------------------------------------------------------------
+
+
+async def _price_classes(
+    _session: Any,
+    heads: Sequence[PendingSnapshot],
+    cache: dict[str, RoundCandidate],
+    *,
+    batched: bool,
+) -> list[RoundCandidate]:
+    from particles.operations.pass_one_order import OrderPolicy, queue_class
+
+    policy = OrderPolicy.from_config()
+    return [
+        RoundCandidate(h.snapshot_id, budget_mod.class_of(h), 0.18, 0.2, queue_class(h, policy))
+        for h in heads
+    ]
+
+
+def _web(entry: str, minutes: int, source_type: str = "WEB_PAGE") -> PendingSnapshot:
+    from dataclasses import replace
+
+    return replace(_snap(entry, entry, minutes, source_type=source_type), mutability="MUTABLE")
+
+
+class TestBacklogFloorBudgeted:
+    @pytest.fixture(autouse=True)
+    def _budget(self, loop: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        cfg = get_config().consolidation
+        cfg.extract_budget_usd = 4.0
+        cfg.max_pending_entries = 200
+        cfg.extract_max_rounds = 3
+        self.loop = loop
+        self.monkeypatch = monkeypatch
+
+    def _queue(self, usage: _FakeUsage, backlog: list[PendingSnapshot], **kw: Any) -> _Queue:
+        chats = [_snap(f"c{i}", f"c{i}", 1000 - i) for i in range(300)]
+        queue = _Queue(chats + backlog, usage, **kw)
+        self.loop(queue)
+        # The loop fixture prices without queue classes; this class needs them.
+        self.monkeypatch.setattr(consolidation_mod, "price_candidates", _price_classes)
+        return queue
+
+    @pytest.mark.asyncio
+    async def test_the_transcripts_yield_the_last_round(self) -> None:
+        usage = _FakeUsage()
+        queue = self._queue(usage, [_web("w1", 0), _web("w2", 1)])
+        report = await _run(queue, usage)
+
+        assert len(queue.rounds) == 3
+        assert all(sid.startswith("c") for r in queue.rounds[:2] for sid in r)
+        assert queue.rounds[2] == ["w1", "w2"]
+        summary = report.extract_budget
+        assert summary is not None
+        assert [r.queue_class for r in summary.rounds] == ["transcripts", "transcripts", "backlog"]
+
+    @pytest.mark.asyncio
+    async def test_with_no_backlog_every_round_is_the_transcripts(self) -> None:
+        usage = _FakeUsage()
+        queue = self._queue(usage, [])
+        await _run(queue, usage)
+        assert all(sid.startswith("c") for r in queue.rounds for sid in r)
+        assert len(queue.rounds) == 3
+
+    @pytest.mark.asyncio
+    async def test_the_floor_off_restores_strict_order(self) -> None:
+        get_config().consolidation.backlog_share = 0.0
+        usage = _FakeUsage()
+        queue = self._queue(usage, [_web("w1", 0)])
+        await _run(queue, usage)
+        assert "w1" not in {sid for r in queue.rounds for sid in r}
+
+    @pytest.mark.asyncio
+    async def test_a_two_rate_class_backlog_is_read_one_class_per_reserved_round(self) -> None:
+        usage = _FakeUsage()
+        queue = self._queue(
+            usage, [_web("reddit", 0, source_type="REDDIT_POST"), _web("w1", 5), _web("w2", 6)]
+        )
+        await _run(queue, usage)
+        assert queue.rounds[-1] == ["reddit"]
+
+    @pytest.mark.asyncio
+    async def test_the_dollar_hold_keeps_the_last_of_the_night_for_the_backlog(self) -> None:
+        get_config().consolidation.extract_max_rounds = 50
+        usage = _FakeUsage()
+        queue = self._queue(usage, [_web("w1", 0)])
+        report = await _run(queue, usage, limit=4.0)
+        read = [sid for r in queue.rounds for sid in r]
+        assert "w1" in read
+        # Read on the dollar hold, not on a reserved round: rounds were left.
+        assert len(queue.rounds) < 49
+        assert report.extract_budget is not None
+        assert report.extract_budget.spent_usd <= 4.0
+
+    @pytest.mark.asyncio
+    async def test_the_batch_wait_form_of_the_reserved_round(self) -> None:
+        get_config().consolidation.extract_max_rounds = 10
+        usage = _FakeUsage()
+        wait = BatchWaitBudget(budget_seconds=3600, min_remaining_seconds=300)
+        queue = self._queue(usage, [_web("w1", 0)], wait=wait, wait_per_round=500.0)
+        with batch_wait_budget(wait):
+            report = await _run(queue, usage)
+        # Share 1,800 s: after round 2 (1,000 s used, slowest 500 s) a third
+        # round fits but a fourth would not, so round 3 is the backlog's.
+        assert len(queue.rounds) == 3
+        assert queue.rounds[2] == ["w1"]
+        assert report.extract_budget is not None
+        assert report.extract_budget.stopped_by in ("batch_wait", "queue", "budget")
+
+    @pytest.mark.asyncio
+    async def test_a_held_round_the_backlog_cannot_use_goes_to_the_transcripts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A reserved round whose backlog head cannot be admitted is not wasted."""
+        from particles.core import spend_budget as sb
+
+        real = sb.admit_round
+
+        def picky(candidates: Sequence[RoundCandidate], **kw: Any) -> Any:
+            # The backlog never fits (as a calibrated charge above what is left would).
+            return real(
+                [c for c in candidates if c.queue_class != "backlog"]
+                if kw.get("holds")
+                else candidates,
+                **kw,
+            )
+
+        monkeypatch.setattr(consolidation_mod, "admit_round", picky)
+        usage = _FakeUsage()
+        queue = self._queue(usage, [_web("w1", 0)])
+        report = await _run(queue, usage)
+        assert len(queue.rounds) == 3
+        assert all(sid.startswith("c") for r in queue.rounds for sid in r)
+        assert report.extract_budget is not None
+        assert report.extract_budget.stopped_by == "rounds"
+
+    @pytest.mark.asyncio
+    async def test_absences_follow_the_rounds_in_class_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dataclasses import replace
+
+        seen: list[str] = []
+
+        async def serial(_s: Any, items: Sequence[PendingSnapshot], *_a: Any, **_k: Any) -> int:
+            seen.extend(i.snapshot_id for i in items)
+            return 0
+
+        monkeypatch.setattr(consolidation_mod, "_pass_extract_serial", serial)
+        usage = _FakeUsage()
+        never = replace(_web("gone-unread", 0), absent=True)
+        read = replace(
+            _web("gone-read", 5, source_type="LOCAL_MARKDOWN"), absent=True, read_before=True
+        )
+        queue = self._queue(usage, [never, read])
+        await _run(queue, usage)
+        assert seen == ["gone-read", "gone-unread"]

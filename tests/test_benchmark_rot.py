@@ -524,6 +524,24 @@ class TestEstimate:
         assert second > 0
         assert est.cost_usd == pytest.approx(expected)
 
+    def test_live_output_assumption_is_the_metered_rate(self) -> None:
+        # five metered seed-42 live runs averaged 391 output tokens
+        # an extraction call; the old 1,500 over-projected about 3.6x.
+        cfg = get_config().benchmark_rot
+        assert cfg.estimate_output_tokens_per_extraction_call == 390
+        est = estimate_rot_run("live", seeds=[42], days=90, checkpoints=[90])
+        assert est.extraction_output_tokens == est.extraction_calls * 390
+        assert any(a.startswith("390 output + ") for a in est.assumptions)
+
+    def test_live_estimate_says_cache_reads_are_not_modelled(self) -> None:
+        from particles.benchmark.rot import render_estimate
+
+        live = estimate_rot_run("live", seeds=[42], days=90, checkpoints=[90])
+        assert "prompt-cache reads are not modelled" in render_estimate(live)
+        # Only the arm that extracts carries the caveat.
+        probe = estimate_rot_run("probe", seeds=[42], days=90, checkpoints=[90])
+        assert not any("prompt-cache" in a for a in probe.assumptions)
+
     def test_unknown_arm_refused(self) -> None:
         with pytest.raises(RotArmError):
             estimate_rot_run("nope", seeds=[1], days=90, checkpoints=[90])
@@ -696,6 +714,81 @@ class TestCli:
         assert data["selection"]["arm"] == "oracle"
         assert data["selection"]["checkpoints"] == [15, 30]
         assert data["metrics"]["recall_current_at_k"]["value"] is not None
+        # the run is metered; the oracle arm makes no call.
+        assert data["llm_usage"]["rows"] == []
+        assert "LLM usage: no LLM calls." in result.output
+
+    def test_run_records_the_metered_usage_on_the_report(
+        self, bow_encoder: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # whatever the providers report inside the run lands on the
+        # report as ``llm_usage`` and on the usage line. The calls are
+        # simulated at the usage seam; no provider is reached.
+        import json
+
+        import particles.benchmark.rot as rot
+        from particles.api.cli import app
+        from particles.llm.usage import purpose_scope, record_usage
+
+        real = rot.run_rot_benchmark
+
+        async def metered(**kwargs: Any) -> Any:
+            with purpose_scope("extraction"):
+                record_usage(
+                    "anthropic:claude-sonnet-5-5",
+                    input_tokens=365,
+                    output_tokens=391,
+                    cache_read_tokens=5968,
+                )
+            return await real(**kwargs)
+
+        monkeypatch.setattr(rot, "run_rot_benchmark", metered)
+        get_config().llm.price_per_mtok["claude-sonnet-5-5"] = TokenPrice(input=3.0, output=15.0)
+        out = tmp_path / "rot.json"
+        result = cli.invoke(
+            app,
+            [
+                "benchmark",
+                "rot",
+                "--seed",
+                "42",
+                "--days",
+                "30",
+                "--format",
+                "json",
+                "-o",
+                str(out),
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        usage = json.loads(out.read_text())["llm_usage"]
+        [row] = usage["rows"]
+        assert (row["purpose"], row["model"], row["calls"]) == (
+            "extraction",
+            "claude-sonnet-5-5",
+            1,
+        )
+        assert (row["output_tokens"], row["cache_read_tokens"]) == (391, 5968)
+        assert usage["cost_usd"] is not None and usage["cost_usd"] > 0
+        assert "LLM usage: 1 extraction call (claude-sonnet-5-5)" in result.output
+
+    def test_a_refused_run_still_prints_its_usage(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # A paid run that stops part-way has still spent: the usage line
+        # prints with the error, however the run ends.
+        import particles.benchmark.rot as rot
+        from particles.api.cli import app
+        from particles.llm.usage import purpose_scope, record_usage
+
+        async def refused(**_: Any) -> Any:
+            with purpose_scope("semantic_lint"):
+                record_usage("anthropic:claude-haiku-5-5", input_tokens=10, output_tokens=5)
+            raise RotArmError("stopped part-way")
+
+        monkeypatch.setattr(rot, "run_rot_benchmark", refused)
+        result = cli.invoke(app, ["benchmark", "rot", "--seed", "42", "--days", "30"])
+        assert result.exit_code == 1
+        assert "LLM usage: 1 semantic lint call (claude-haiku-5-5)" in result.output
+        assert "stopped part-way" in result.output
 
 
 # ---------------------------------------------------------------------------

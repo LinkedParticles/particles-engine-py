@@ -123,15 +123,26 @@ class TestSubjectResolution:
         req = backend.query.await_args.args[0]
         assert req.subject_id == backend.subject_show.return_value.id
 
-    def test_remote_backend_passes_the_subject_through_unresolved(self, backend: MagicMock) -> None:
-        """graceful degradation: no local prefix/name lookup remotely."""
+    def test_remote_backend_resolves_the_subject_on_the_engine(self, backend: MagicMock) -> None:
+        """a remote engine resolves the name too, and the query gets its ID."""
         backend.remote = True
+        backend.subject_show.return_value = Subject(canonical_name="the user", asserted_by="test")
         result = runner.invoke(
-            app, ["query", "anything?", "--subject", "s-123"], catch_exceptions=False
+            app, ["query", "anything?", "--subject", "the user"], catch_exceptions=False
         )
         assert result.exit_code == 0
-        backend.subject_show.assert_not_awaited()
-        assert backend.query.await_args.args[0].subject_id == "s-123"
+        backend.subject_show.assert_awaited_once_with("the user", by_name=True)
+        assert backend.query.await_args.args[0].subject_id == backend.subject_show.return_value.id
+
+    def test_remote_ambiguous_subject_exits_one(self, backend: MagicMock) -> None:
+        backend.remote = True
+        backend.subject_show.side_effect = ValueError("Subject 'Heller' is ambiguous: …")
+        result = runner.invoke(
+            app, ["query", "anything?", "--subject", "Heller"], catch_exceptions=False
+        )
+        assert result.exit_code == 1
+        assert "Subject 'Heller' is ambiguous" in result.output
+        backend.query.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

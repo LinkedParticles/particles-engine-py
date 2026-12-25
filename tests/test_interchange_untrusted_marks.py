@@ -306,7 +306,12 @@ async def test_an_imported_unit_takes_no_arbitration_exemption_from_its_modality
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "properties",
-    [{"extraction:scope": "DOCUMENT_META"}, {"extraction:polarity": "DECLINED"}],
+    [
+        {"extraction:scope": "DOCUMENT_META"},
+        {"extraction:polarity": "DECLINED"},
+        {"stance:holder": "github:someone"},
+        {"extraction:told_by": "someone"},
+    ],
 )
 async def test_an_imported_unit_takes_no_routing_exemption_from_its_properties(
     db_session: Any, stub_encoder: None, properties: dict[str, object]
@@ -796,12 +801,13 @@ async def test_an_imported_claim_this_store_retracts_still_holds_its_reassertion
     db_session: Any, stub_encoder: None
 ) -> None:
     """Control: an imported claim the operator retracts here is a judgment made here, so
-    a later re-assertion is held behind it as any retired value is."""
+    a later re-assertion does not re-enter ACTIVE: in the retraction's scope it is
+    recorded on the retracted claim, as on any claim retracted here."""
     from particles.core.status import Status, StatusReason
     from particles.db import write_transaction
     from particles.ingest.pipeline import reconcile_and_insert
     from particles.interchange.store import import_units
-    from particles.store.particle_store import update_particle_status
+    from particles.store.particle_store import get_particle, update_particle_status
 
     content = "The imported widget weighs five kilograms."
     await import_units(db_session, [_unit(content, "bundle-entry", "bundle-snapshot")])
@@ -816,7 +822,10 @@ async def test_an_imported_claim_this_store_retracts_still_holds_its_reassertion
             db_session, _particle(content, "agent-entry", "agent-snapshot", asserted_by="mcp:agent")
         )
     assert (Status.ACTIVE, None) not in await _statuses(db_session, content)
-    assert len(await _open_records(db_session)) == 1
+    assert await _open_records(db_session) == []
+    retracted = await get_particle(db_session, imported.id)
+    assert retracted is not None and retracted.status is Status.RETRACTED
+    assert "agent-entry" in {r.corpus_entry_id for r in retracted.provenance}
 
 
 def test_the_retired_value_index_names_the_asserter_the_import_stamps() -> None:

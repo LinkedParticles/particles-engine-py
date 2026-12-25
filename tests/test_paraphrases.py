@@ -42,6 +42,7 @@ from particles.core.scoring.confidence import CalibrationSource
 from particles.core.status import Status, StatusReason
 from particles.ingest.pipeline import SlotReading, update_decided_by
 from particles.store.event_store import OperatorEventType
+from tests._session_capture import harvested_after_start
 
 T0 = datetime(2026, 9, 1, tzinfo=UTC)
 DIM = 16
@@ -102,6 +103,7 @@ class _World:
             # One project, as the harness stamps it.
             tags=["project:-Users-o-src-app"],
         )
+        await harvested_after_start(self.session, snapshot_id)
         particle = Particle(
             id=str(uuid.uuid4()),
             content=content,

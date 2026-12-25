@@ -29,9 +29,11 @@ from collections.abc import Set as AbstractSet
 from enum import Enum
 
 from particles.core.schema import Particle
-from particles.extraction.polarity import is_non_asserted
-from particles.extraction.scope import is_excluded_document_meta
-from particles.ingest.duplicate_suppression import DuplicateIndex
+from particles.core.stance import STANCE_HOLDER_KEY
+from particles.core.told import TOLD_PROPERTY_KEYS
+from particles.extraction.polarity import POLARITY_KEY, is_non_asserted
+from particles.extraction.scope import SCOPE_KEY, is_excluded_document_meta
+from particles.ingest.duplicate_suppression import DuplicateIndex, is_pending_hold
 
 
 class Route(Enum):
@@ -43,10 +45,26 @@ class Route(Enum):
     """Append provenance to the ACTIVE twin."""
     RETIRED_TWIN = "retired_twin"
     """Hold or absorb against the retired twin or open hold."""
+    CARRY = "carry"
+    """Record the source on the explicitly retracted claim; mint nothing."""
     INSERT = "insert"
     """No live conflict: insert ACTIVE."""
     LADDER = "ladder"
     """Run the §6.6 ladder against the conflict."""
+
+
+#: Every property that decides whether, or against what, a claim is arbitrated:
+#: the scope and polarity that keep it off the conflict surface, the stance
+#: holder that pairs it only with the same holder's claims and splits its
+#: duplicate and retraction keys, and the told keys that name its teller. An
+#: untrusted import keeps each only as the bundle's claim. A key a pairing rule
+#: starts to read is added here (``tests/test_arbitration_property_keys.py``).
+ARBITRATION_PROPERTY_KEYS: tuple[str, ...] = (
+    SCOPE_KEY,
+    POLARITY_KEY,
+    STANCE_HOLDER_KEY,
+    *TOLD_PROPERTY_KEYS,
+)
 
 
 def skips_conflict_resolution(properties: dict[str, object] | None) -> bool:
@@ -75,6 +93,9 @@ def route_particle(
     retired_values: DuplicateIndex,
     conflict: Particle | None,
     retired_ids: AbstractSet[str],
+    retraction: Particle | None = None,
+    retraction_covers: bool = False,
+    retraction_hold: Particle | None = None,
 ) -> tuple[Route, Particle | None]:
     """Pick the rung that handles ``particle``, and the particle it acts on.
 
@@ -88,10 +109,18 @@ def route_particle(
             or the search has not run yet.
         retired_ids: Ids retired earlier in this pass. A conflict
             among them is no longer live.
+        retraction: The explicitly retracted claim ``particle`` restates under
+            text and holder, or ``None``.
+        retraction_covers: Whether that retraction's scope covers the
+            candidate, as the caller read it.
+        retraction_hold: An open hold of the candidate's text and holder,
+            whatever its subjects, consulted only when ``retraction`` is set:
+            a text already held for review keeps landing on its hold (§4).
 
     Returns:
         The route, with its target: the ACTIVE twin for ``SUPPRESS``, the
-        retired twin for ``RETIRED_TWIN``, the conflict for ``LADDER``, and
+        retired twin for ``RETIRED_TWIN``, the retracted claim for ``CARRY``,
+        the conflict for ``LADDER``, and
         ``None`` for ``UNCHECKED`` and ``INSERT``.
     """
     if skips_conflict_resolution(particle.properties):
@@ -100,6 +129,16 @@ def route_particle(
     if duplicate_of is not None:
         return Route.SUPPRESS, duplicate_of
     retired_twin = retired_values.find(particle)
+    # an open hold first, so a text already held for review keeps
+    # landing on its hold; then an explicit retraction that covers the copy;
+    # then the judgment-retired twin. A retraction the scope does not cover
+    # holds the candidate under the text-and-holder key (§3).
+    if retired_twin is not None and is_pending_hold(retired_twin):
+        return Route.RETIRED_TWIN, retired_twin
+    if retraction is not None:
+        if retraction_hold is not None:
+            return Route.RETIRED_TWIN, retraction_hold
+        return (Route.CARRY if retraction_covers else Route.RETIRED_TWIN), retraction
     if retired_twin is not None:
         return Route.RETIRED_TWIN, retired_twin
     if conflict is None or conflict.id in retired_ids:

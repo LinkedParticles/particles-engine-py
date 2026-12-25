@@ -44,6 +44,7 @@ from particles.core.schema import (
 from particles.core.status import Status
 from particles.corpus.deposit import sha256
 from particles.corpus.fetch import (
+    FetchedSource,
     RefetchUnsupported,
     _floor_seconds,
     _parse_last_modified,
@@ -334,14 +335,16 @@ class _FakeImporter:
 
     def __init__(self, body: bytes = b'{"thread": 1}') -> None:
         self.body = body
+        self.author_id: str | None = "site:ada"
+        self.published: datetime | None = datetime(2026, 1, 2, tzinfo=UTC)
         self.calls: list[str] = []
 
     def accepts_url(self, url: str) -> bool:
         return url.startswith("https://threads.example/")
 
-    async def refetch(self, uri_r: str) -> bytes:
+    async def refetch(self, uri_r: str) -> FetchedSource:
         self.calls.append(uri_r)
-        return self.body
+        return FetchedSource(self.body, self.author_id, self.published)
 
 
 class _NoRefetchImporter:
@@ -391,6 +394,18 @@ class TestImporterOwnedEntries:
         assert snap.content_hash == sha256(importer.body)
         assert snap.extraction_status == ExtractionStatus.PENDING
         assert snap.etag is None  # an importer body carries no HTTP validators
+        # The site's author and date come with it, as at a deposit (RD3).
+        assert snap.author_id == "site:ada"
+        assert snap.content_published_at == importer.published
+
+    @pytest.mark.asyncio
+    async def test_a_refreshed_date_is_never_later_than_the_refresh(self, db_session: Any) -> None:
+        importer = _FakeImporter(body=b"new")
+        importer.published = datetime.now(UTC) + timedelta(days=400)
+        entry, _prior = await self._stale_entry(db_session, "old")
+        snap = await maybe_refetch(db_session, entry.entry_id, importers=[importer])
+        assert snap is not None and snap.content_published_at is not None
+        assert snap.content_published_at <= datetime.now(UTC)
 
     @pytest.mark.asyncio
     async def test_first_capture_goes_through_the_importer(self, db_session: Any) -> None:

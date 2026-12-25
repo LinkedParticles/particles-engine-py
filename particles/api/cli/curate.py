@@ -36,8 +36,12 @@ from particles.config import get_config
 from particles.core.ladders import WITHHELD_REASONS
 from particles.core.schema import ProvenanceRefType
 from particles.db import session_scope
-from particles.operations.curation import BeliefRevision
+from particles.operations.curation import BeliefRevision, QueueReach
 from particles.operations.curation.cards import (
+    KIND_TITLES,
+    ON_REQUEST_WITHOUT_SUGGESTION,
+    STITCH_CANDIDATE_GESTURES,
+    UNEXAMINED_MEMBER_GESTURES,
     CardKind,
     ConflictBrief,
     CurationCard,
@@ -45,8 +49,12 @@ from particles.operations.curation.cards import (
     ObserverScopeKind,
     ParticleBrief,
     describe_gesture,
+    session_bound_line,
+    suggested_line,
 )
+from particles.operations.curation.session import served_unexamined
 from particles.operations.curation.snapshot import CurationQueueResult
+from particles.operations.curation.unexamined import retire_preview
 
 curate_app = typer.Typer(no_args_is_help=False)
 app.add_typer(curate_app, name="curate")
@@ -64,6 +72,46 @@ def _episode_line(shadow: dict[str, Any] | None) -> str:
         f"Episode shadow: {withheld:,} pair and group cards would fold into {sessions:,} session "
         f"cards; admitted entries {admitted:,} (net {net:,}). Nothing is withheld yet."
     )
+
+
+def _subjectless_episode_lines(shadow: dict[str, Any] | None) -> list[str]:
+    """What each rung reads among the subjectless cards' members (stage 1)."""
+    block = (shadow or {}).get("subjectless")
+    if not isinstance(block, dict):
+        return []
+    rungs = block.get("rungs")
+    lines = [
+        f"Episode shadow, subjectless cards: of {int(block.get('members', 0)):,} members "
+        f"({int(block.get('suggested', 0)):,} suggested), "
+        f"{int(block.get('asked', 0)):,} come from sessions alone and "
+        f"{int(block.get('no_reading', 0)):,} of those have no stored reading. "
+        f"{int(block.get('session_bound', 0)):,} are read as reporting only their "
+        f"session's moment ({int(block.get('session_bound_suggested', 0)):,} suggested). "
+        + _left_out_clause(int(block.get("left_out", 0)))
+    ]
+    for stamp, counts in sorted(rungs.items()) if isinstance(rungs, dict) else ():
+        if not isinstance(counts, dict):
+            continue
+        lines.append(
+            f"  {stamp}: {int(counts.get('session_bound', 0)):,} "
+            f"({int(counts.get('suggested', 0)):,} suggested, "
+            f"{int(counts.get('unsuggested', 0)):,} not)"
+        )
+    return lines
+
+
+def _left_out_clause(left_out: int) -> str:
+    """The shadow line's last sentence: what an admitted stamp kept off the cards."""
+    if not left_out:
+        return "No member is left out."
+    return f"{left_out:,} more were left out under an admitted stamp."
+
+
+def session_bound_lines(count: int) -> list[str]:
+    """The disclosure line for the claims no subject card asks about."""
+    if count <= 0:
+        return []
+    return [f"{session_bound_line(count)} List them with `particles curate --session-bound`."]
 
 
 def _freshness_line(result: CurationQueueResult, *, bypassed: bool = False) -> str:
@@ -179,12 +227,29 @@ def curate_main(
         "--format",
         help="With --precision: table (default) or json.",
     ),
+    dormant: bool = typer.Option(
+        False,
+        "--dormant",
+        help="List the dormant cards instead of the awake ones, highest leverage "
+        "first. A card is dormant when no session has reached any of its beliefs "
+        "inside curation.reach.window_days. It stays open and takes the same "
+        "gestures. Lists nothing unless curation.reach.enabled is set.",
+    ),
+    session_bound: bool = typer.Option(
+        False,
+        "--session-bound",
+        help="List, in place of the queue, the claims with no subject that no card "
+        "asks about because they report only their session's moment, newest first, "
+        "each by its no_subject key. Each still takes every gesture. A claim is left "
+        "out only under a stamp listed in curation.episode.subject_admitted, and "
+        "never when it has a suggested subject.",
+    ),
     card_key: str | None = typer.Option(
         None,
         "--card",
         help="Show one open card by its key, with every belief it names, each "
-        "with its own key. A subjectless_source card previews five of its "
-        "beliefs in the queue; this lists them all.",
+        "with its own key. A subjectless_source card lists its beliefs with a "
+        "suggested subject in the queue; this lists them all.",
     ),
     verbose: bool = typer.Option(False, "--verbose"),
     debug: bool = typer.Option(False, "--debug"),
@@ -205,6 +270,7 @@ def curate_main(
       merge           a duplicate pair is one claim; link it co-evidential
       deposit         deposit a frequently cited URL into the corpus
       assign-subject  attach an unsubjected belief (--subject ID-OR-NAME)
+      accept-subject  attach the subject the listing suggests for the belief
       supersede       replace the belief with a corrected one (--content TEXT
                       --reason TEXT --confidence F)
       accept, reject  decide on a proposed generalization
@@ -217,6 +283,32 @@ def curate_main(
     from the gesture log: per kind, the share of cards acted on, dismissed,
     snoozed, and never touched, and what acted and dismissed mean for that
     kind. The same block appears in `particles quality`.
+    \b
+    With `curation.reach.enabled`, the queue offers only awake cards: those
+    with a belief a session was shown at its start, was served by a query or
+    an MCP read, or used, inside `curation.reach.window_days`, or that another
+    active belief is derived from. Every other open card is dormant. It stays
+    open, is counted in the queue's heading, opens with `--card`, and is
+    offered again once a session reaches one of its beliefs. `--dormant`
+    lists the dormant cards.
+    \b
+    A card that asks for no decision is listed only on request. A claim the
+    engine retired as replaced is already retired, and a ruling on its card
+    records whether the engine was right. The queue leaves those cards out,
+    says how many there are, and `--kind demotion` lists them.
+    \b
+    A card of claims with no subject is in the queue only while the store has
+    a suggested subject for one of them. The listing shows those claims, each
+    with its suggestion, and `--card KEY` lists the others. A card with no
+    suggestion is counted on its own line, and `--kind subjectless_source` or
+    `--kind no_subject` lists it. `dismiss` on such a card rules only on the
+    claims with no suggestion.
+    \b
+    A claim with no subject and no suggestion that reports only its session's
+    moment, such as a test run or a commit landing, is on no card once the
+    stamp that read it is listed in `curation.episode.subject_admitted`. The
+    queue says how many there are, `--session-bound` lists them, and each
+    still opens and takes every gesture by its `no_subject` key.
     """
     if ctx.invoked_subcommand is not None:
         return
@@ -230,13 +322,24 @@ def curate_main(
             ("--semantic", semantic),
             ("--refresh", refresh),
             ("--no-snapshot", no_snapshot),
+            ("--dormant", dormant),
+            ("--session-bound", session_bound),
         ):
             if on:
                 raise typer.BadParameter(f"{flag} does not apply to --precision.")
         run(_show_precision(since=_parse_since(since), kind=kind_enum, format_=format_))
         return
     if card_key is not None:
-        if precision or refresh or no_snapshot or semantic or limit is not None or kind:
+        if (
+            precision
+            or refresh
+            or no_snapshot
+            or semantic
+            or dormant
+            or session_bound
+            or limit is not None
+            or kind
+        ):
             raise typer.BadParameter("--card takes no other option.", param_hint="--card")
         run(_show_card(card_key))
         return
@@ -244,6 +347,16 @@ def curate_main(
         raise typer.BadParameter("--since applies only with --precision.", param_hint="--since")
     if format_ != "table":
         raise typer.BadParameter("--format applies only with --precision.", param_hint="--format")
+    if session_bound and dormant:
+        raise typer.BadParameter(
+            "--session-bound lists claims on no card; --dormant lists cards.",
+            param_hint="--session-bound",
+        )
+    if session_bound and kind_enum not in (None, CardKind.NO_SUBJECT):
+        raise typer.BadParameter(
+            "--session-bound lists no_subject cards; drop --kind or use --kind no_subject.",
+            param_hint="--session-bound",
+        )
     run(
         _show(
             limit=limit,
@@ -251,6 +364,8 @@ def curate_main(
             semantic=semantic,
             refresh=refresh,
             no_snapshot=no_snapshot,
+            dormant=dormant,
+            session_bound=session_bound,
         )
     )
 
@@ -260,8 +375,10 @@ def curate_apply_cmd(
     gesture: str = typer.Argument(
         ...,
         help="affirm | snooze | dismiss | retract | merge | split | deposit | assign-subject "
-        "| supersede | accept | reject | resolve. The queue listing says what each one "
-        "does to that card.",
+        "| accept-subject | supersede | accept | reject | resolve | restore | retire "
+        "| merge-subjects | link-subject | separate. The queue "
+        "listing says what "
+        "each one does to that card.",
     ),
     card_key: str = typer.Argument(..., help="The card key shown in the queue listing."),
     reason: str | None = typer.Option(
@@ -309,15 +426,30 @@ def curate_apply_cmd(
     members: list[str] | None = typer.Option(
         None,
         "--members",
-        help="merge / split on a duplicate group: the members to rule on, as ids or id "
-        "prefixes from the listing, comma-separated or repeated. `all` names every member "
-        "of a group of ten or fewer.",
+        help="merge / split on a duplicate group, or affirm / retire / supersede / retract "
+        "on an unexamined_reliance card: the members to rule on, as ids or id prefixes "
+        "from the listing, comma-separated or repeated. `all` names every member of a "
+        "duplicate group of ten or fewer; an unexamined_reliance card has no such default. "
+        "merge-subjects / link-subject on a stranded_region card: the one candidate id "
+        "from the listing.",
     ),
     keep: str | None = typer.Option(
         None,
         "--keep",
         help="merge on a duplicate group: the member the others are linked to. Defaults "
         "to the elected survivor among those named.",
+    ),
+    replacement: str | None = typer.Option(
+        None,
+        "--replacement",
+        help="restore on a demotion card: your ruling on the replacing claim. `wrong` "
+        "retracts it; `holds` keeps both claims active. Required, with no default.",
+    ),
+    preview: bool = typer.Option(
+        False,
+        "--preview",
+        help="retire on an unexamined_reliance card: list the members it would retract "
+        "and the grounds for each, and write nothing.",
     ),
 ) -> None:
     """Apply a gesture to a card from the curation queue.
@@ -330,11 +462,17 @@ def curate_apply_cmd(
       particles curate apply snooze KEY --days 30
       particles curate apply retract KEY --reason "Superseded upstream"
       particles curate apply assign-subject KEY --subject pre-commit
+      particles curate apply accept-subject KEY
       particles curate apply supersede KEY --content "The window is 30 days."
           --reason "Changed in 1.140" --confidence 0.85
       particles curate apply resolve KEY --action BOTH_VALID --note "Different runs"
       particles curate apply merge KEY --members all
       particles curate apply split KEY --members 1a2b3c4d,5e6f7a8b
+      particles curate apply restore KEY --replacement wrong
+      particles curate apply retire KEY --members 1a2b3c4d,5e6f7a8b --preview
+      particles curate apply retire KEY --members 1a2b3c4d,5e6f7a8b
+          --reason "One session's narration"
+      particles curate apply link-subject KEY --members mention:BELIEF:SUBJECT
     """
     # No engine route applies a gesture yet: refuse rather than write a local
     # store while the daily loop runs on the engine.
@@ -378,15 +516,32 @@ def curate_apply_cmd(
             _fail(f"{', '.join(stray)} applies only to the supersede gesture.")
         if len(subject_list) > 1:
             _fail(f"{gesture} takes one --subject.")
+        if subject_list and gesture.lower() == "accept-subject":
+            _fail("accept-subject takes no --subject: it links what the listing suggests.")
     if gesture.lower() not in ("resolve", "comment"):
         stray = [flag for flag, value in (("--action", action), ("--note", note)) if value]
         if stray:
             _fail(f"{', '.join(stray)} applies only to the resolve gesture.")
     member_list = [v.strip() for raw in members or [] for v in raw.split(",") if v.strip()]
-    if (member_list or keep) and gesture.lower() not in ("merge", "split"):
-        _fail("--members and --keep apply only to merge and split on a duplicate group.")
+    unexamined = card_key.strip("'").startswith(f"{CardKind.UNEXAMINED_RELIANCE.value}:")
+    if member_list and not (
+        gesture.lower() in ("merge", "split")
+        or (unexamined and gesture.lower() in UNEXAMINED_MEMBER_GESTURES)
+        or gesture.lower() in STITCH_CANDIDATE_GESTURES
+    ):
+        _fail(
+            "--members applies only to merge and split on a duplicate group, to "
+            "affirm, retire, supersede and retract on an unexamined_reliance card, and "
+            "to merge-subjects and link-subject on a stranded_region card."
+        )
+    if keep and gesture.lower() != "merge":
+        _fail("--keep applies only to merge on a duplicate group.")
+    if preview and not (unexamined and gesture.lower() == "retire"):
+        _fail("--preview applies only to retire on an unexamined_reliance card.")
     if keep and gesture.lower() != "merge":
         _fail("--keep applies only to merge.")
+    if replacement is not None and gesture.lower() != "restore":
+        _fail("--replacement applies only to the restore gesture.")
     run(
         _apply(
             gesture=gesture,
@@ -399,8 +554,38 @@ def curate_apply_cmd(
             note=note,
             members=member_list or None,
             keep=keep,
+            replacement=replacement,
+            preview=preview,
         )
     )
+
+
+@curate_app.command("stitch-undo")
+def curate_stitch_undo_cmd(
+    event_id: str = typer.Argument(
+        ..., help="The event id a stitch card's merge-subjects or link-subject printed."
+    ),
+) -> None:
+    """Reverse one merge or link taken on a stitch card.
+
+    A merge is reversed by recreating the stranded subject and moving its
+    beliefs back; a link is removed again. Refused when the event is not a
+    stitch card's, was already undone, or the store has moved past it.
+    """
+    from particles.operations.curation.stitch import undo_stitch
+
+    refuse_remote_sync("curate stitch-undo")
+
+    async def _undo() -> str:
+        async with session_scope(write=True) as session:
+            line = await undo_stitch(session, event_id, store="default", actor="curate")
+            await session.commit()
+            return line
+
+    try:
+        terminal_echo(run(_undo()))
+    except ValueError as exc:
+        _fail(str(exc))
 
 
 def _fail(message: str) -> NoReturn:
@@ -448,7 +633,7 @@ async def _show_precision(*, since: datetime | None, kind: CardKind | None, form
         rows = [r for r in report.kinds if r.kind == kind.value]
         totals = {
             f: sum(getattr(r, f) for r in rows)
-            for f in ("offered", "acted", "dismissed", "snoozed", "open", "expired")
+            for f in ("offered", "acted", "dismissed", "snoozed", "open", "dormant", "expired")
         }
         decided = totals["acted"] + totals["dismissed"]
         report = report.model_copy(
@@ -472,6 +657,8 @@ async def _show(
     semantic: bool,
     refresh: bool = False,
     no_snapshot: bool = False,
+    dormant: bool = False,
+    session_bound: bool = False,
 ) -> None:
     backend = get_backend()
     report = await backend.quality()
@@ -483,9 +670,18 @@ async def _show(
             "contradiction cards carry forward)…"
         )
         await backend.curation_rebuild(semantic=semantic)
-    result = await backend.curation_queue(
-        limit=limit, kind=kind, semantic=semantic, no_snapshot=no_snapshot
-    )
+    if session_bound:
+        result = await backend.curation_queue(
+            limit=limit,
+            kind=kind,
+            semantic=semantic,
+            no_snapshot=no_snapshot,
+            session_bound=True,
+        )
+    else:
+        result = await backend.curation_queue(
+            limit=limit, kind=kind, semantic=semantic, no_snapshot=no_snapshot, dormant=dormant
+        )
     related = await _load_related(backend, result.cards)
 
     terminal_echo(
@@ -498,26 +694,177 @@ async def _show(
     episode_line = _episode_line(result.episode_shadow)
     if episode_line:
         terminal_echo(episode_line)
+    for line in _subjectless_episode_lines(result.episode_shadow):
+        terminal_echo(line)
     for line in withheld_lines(result.withheld):
         terminal_echo(line)
+    crossed = cross_subject_line(result.cross_subject)
+    if crossed:
+        terminal_echo(crossed)
     terminal_echo("")
 
+    if session_bound:
+        _render_session_bound(result, related)
+        return
+
+    reach = result.reach
+    not_applied = reach_not_applied_line(reach)
     cards = result.cards
+    if dormant and not reach.applied:
+        terminal_echo(not_applied or "No card is dormant: the reach rule is off.")
+        return
     if not cards:
-        terminal_echo("Curation queue empty — nothing flagged. ✨")
+        if reach.applied and dormant:
+            terminal_echo("No dormant cards: every open card is awake.")
+        elif reach.applied and reach.dormant:
+            terminal_echo(f"No awake cards. {reach_dormant_line(reach)}")
+        else:
+            terminal_echo("Curation queue empty — nothing flagged. ✨")
+        for line in on_request_lines(result.on_request):
+            terminal_echo(line)
+        for line in session_bound_lines(result.session_bound):
+            terminal_echo(line)
         return
 
     snooze_days = get_config().curation.snooze_days
-    terminal_echo(
-        f"Curation queue: {len(cards)} of {result.open_count:,} open cards, "
-        "highest leverage first.\n"
-    )
+    for line in queue_heading_lines(len(cards), result.open_count, reach, dormant=dormant):
+        terminal_echo(line)
+    if not_applied:
+        terminal_echo(not_applied)
+    for line in on_request_lines(result.on_request):
+        terminal_echo(line)
+    for line in session_bound_lines(result.session_bound):
+        terminal_echo(line)
+    terminal_echo("")
     for i, c in enumerate(cards, 1):
         for line in _render_card(i, c, related, snooze_days=snooze_days):
             terminal_echo(line)
         terminal_echo("")
+    # The awake count is taken before the status walk drops a card whose belief
+    # was retired, so a listing shorter than the limit asked for is also the end.
+    spent = len(cards) >= reach.awake or (limit is not None and len(cards) < limit)
+    if reach.applied and not dormant and spent and reach.dormant:
+        # the awake cards have run out, so the session ends here.
+        terminal_echo(f"No more awake cards. {reach_dormant_line(reach)}")
     terminal_echo("Resolve a card with:  particles curate apply GESTURE KEY")
     terminal_echo("Inspect a belief with:  particles particle show ID")
+
+
+def _render_session_bound(result: CurationQueueResult, related: _Related) -> None:
+    """The claims no subject card asks about, one per card, by key."""
+    if not result.cards:
+        if result.session_bound:
+            terminal_echo(
+                "Every claim this collection left out has since been given a subject or retired."
+            )
+        else:
+            terminal_echo(
+                "No claim is left out of the subject cards. A claim is left out only under a "
+                "stamp listed in curation.episode.subject_admitted."
+            )
+        return
+    terminal_echo(
+        f"Claims that report only their session's moment: {len(result.cards):,} of "
+        f"{result.open_count:,}, newest first. No card asks for their subject."
+    )
+    terminal_echo("")
+    snooze_days = get_config().curation.snooze_days
+    for i, c in enumerate(result.cards, 1):
+        for line in _render_card(i, c, related, snooze_days=snooze_days):
+            terminal_echo(line)
+        terminal_echo("")
+    terminal_echo("Give one a subject with:  particles curate apply assign-subject KEY --subject S")
+
+
+def _cards(count: int) -> str:
+    return f"{count:,} {'card' if count == 1 else 'cards'}"
+
+
+def reach_dormant_line(reach: QueueReach) -> str:
+    """How many cards are dormant, the window, and the flag that lists them."""
+    verb = "remains" if reach.dormant == 1 else "remain"
+    days = f"{reach.window_days:,} {'day' if reach.window_days == 1 else 'days'}"
+    return (
+        f"{_cards(reach.dormant)} {verb} dormant: no session was shown, served or used "
+        f"their beliefs in the last {days}. List them with `particles curate --dormant`."
+    )
+
+
+def reach_not_applied_line(reach: QueueReach) -> str | None:
+    """Why the reach rule did not run on this queue, when it is set but could not."""
+    days = f"{reach.window_days:,} {'day' if reach.window_days == 1 else 'days'}"
+    if reach.reason == "no_evidence":
+        return (
+            "Reach rule not applied: the store recorded no session exposure and no "
+            f"use in the last {days}, so every open card is offered."
+        )
+    if reach.reason == "collection_predates_reach":
+        return (
+            "Reach rule not applied: the stored collection was built before the rule. "
+            "`particles curate --refresh` rebuilds it; until then every open card is offered."
+        )
+    return None
+
+
+def queue_heading_lines(
+    shown: int, open_count: int, reach: QueueReach, *, dormant: bool = False
+) -> list[str]:
+    """The queue's heading: the open count keeps its meaning beside the awake one."""
+    if not reach.applied:
+        return [f"Curation queue: {shown} of {open_count:,} open cards, highest leverage first."]
+    if dormant:
+        return [
+            f"Dormant cards: {shown:,} of {reach.dormant:,} ({open_count:,} open, "
+            f"{reach.awake:,} awake), highest leverage first.",
+            "Each stays open and takes the same gestures. It is offered in the queue "
+            "again once a session reaches one of its beliefs.",
+        ]
+    lines = [
+        f"Curation queue: {reach.awake:,} awake of {open_count:,} open cards. "
+        f"Showing {shown:,}, highest leverage first."
+    ]
+    if reach.dormant:
+        lines.append(reach_dormant_line(reach))
+    return lines
+
+
+def others_line(count: int) -> str:
+    """The fold over a source card's beliefs with no suggestion."""
+    return f"{count:,} {'other' if count == 1 else 'others'} with no subject"
+
+
+def on_request_lines(on_request: dict[str, int]) -> list[str]:
+    """One line per reason the queue lists a card only on request, with the flag that lists it.
+
+    The two subjectless kinds share one line: a card of either
+    is left out for the same reason, that no belief on it has a suggestion.
+    """
+    lines: list[str] = []
+    subjectless = sum(
+        max(on_request.get(k.value, 0), 0) for k in sorted(ON_REQUEST_WITHOUT_SUGGESTION)
+    )
+    for value, n in sorted(on_request.items()):
+        if n <= 0 or value in {k.value for k in ON_REQUEST_WITHOUT_SUGGESTION}:
+            continue
+        try:
+            title = KIND_TITLES[CardKind(value)][0]
+        except (ValueError, KeyError):
+            # A kind a newer engine names and this client does not know.
+            title = value.replace("_", " ")
+        verb = "is" if n == 1 else "are"
+        lines.append(
+            f"{n:,} “{title}” {'card' if n == 1 else 'cards'} {verb} listed only on "
+            "request: the engine has already acted, and a ruling records whether it "
+            f"was right. List them with `particles curate --kind {value}`."
+        )
+    if subjectless:
+        verb = "is" if subjectless == 1 else "are"
+        lines.append(
+            f"{subjectless:,} {'card' if subjectless == 1 else 'cards'} of claims with no "
+            f"subject and no suggestion {verb} listed only on request. List them with "
+            "`particles curate --kind subjectless_source` or `--kind no_subject`."
+        )
+    return lines
 
 
 def withheld_lines(withheld: dict[str, int | None]) -> list[str]:
@@ -531,6 +878,18 @@ def withheld_lines(withheld: dict[str, int | None]) -> list[str]:
             noun = "pair" if n == 1 else "pairs"
             lines.append(f"{n:,} duplicate candidate {noun} withheld: {reason} ({stamp})")
     return lines
+
+
+def cross_subject_line(counts: dict[str, int]) -> str | None:
+    """The duplicate groups whose claims were filed under different subjects."""
+    groups = counts.get("groups", 0)
+    if not groups:
+        return None
+    pairs = counts.get("pairs", 0)
+    return (
+        f"{groups:,} duplicate group{'s' if groups != 1 else ''} join claims filed under "
+        f"different subjects ({pairs:,} pair{'s' if pairs != 1 else ''})"
+    )
 
 
 async def _show_card(key: str) -> None:
@@ -572,6 +931,11 @@ def _brief_meta(brief: ParticleBrief) -> str:
         meta += " · subjects: " + ", ".join(brief.subject_labels)
     if brief.observer_scope is not None:
         meta += " · in view: " + _scope_text(brief.observer_scope)
+    if brief.exposure_sessions is not None:
+        # how many sessions were shown it, and when last.
+        meta += f" · shown to {brief.exposure_sessions} sessions"
+        if brief.last_exposed_at is not None:
+            meta += f", last {brief.last_exposed_at.date().isoformat()}"
     return meta
 
 
@@ -698,7 +1062,7 @@ def _render_card(
     shown = [b for b in card.particles if b.particle_id not in side_ids]
     # A pair reads as A / B; a batch card's beliefs are a list, one bullet each.
     group = card.kind is CardKind.DUPLICATE_GROUP
-    batch = group or card.kind in (CardKind.GATED_SUBJECTS, CardKind.SUBJECTLESS_SOURCE)
+    batch = group or card.kind is CardKind.SUBJECTLESS_SOURCE
     labels = "AB" if len(shown) == 2 and not batch else "•" * len(shown)
     linked_with = {pid: s for s in card.linked_sets or [] for pid in s}
     for tag, brief in zip(labels, shown, strict=False):
@@ -710,12 +1074,26 @@ def _render_card(
             others = [p[:8] for p in linked_with[brief.particle_id] if p != brief.particle_id]
             meta += " · linked with " + ", ".join(others)
         lines.append(_INDENT + meta)
+        for suggestion in brief.suggested_subjects:
+            # what accept-subject would link, before it is applied.
+            lines += _wrap(suggested_line(suggestion), _INDENT)
         if card.kind is CardKind.SUBJECTLESS_SOURCE:
             # each belief can still be fixed on its own key.
             own = f"{CardKind.NO_SUBJECT.value}:{brief.particle_id}"
             lines.append(f"{_INDENT}key: {shlex.quote(own)}")
     unshown = len(card.particle_ids) - len(card.particles)
-    if batch and card.kind is not CardKind.GATED_SUBJECTS and card.particles and unshown > 0:
+    suggested = card.suggested_ids() if card.kind is CardKind.SUBJECTLESS_SOURCE else []
+    if suggested and card.particles and unshown > 0:
+        # the listing shows the suggested beliefs; the others
+        # open with the card.
+        opener = f"particles curate --card {shlex.quote(card.key)}"
+        more = len(suggested) - sum(1 for b in card.particles if b.particle_id in set(suggested))
+        if more > 0:
+            lines.append(f"   … and {more} more with a suggested subject: {opener}")
+        unsuggested = len(card.unsuggested_ids())
+        if unsuggested > 0:
+            lines.append(f"   {others_line(unsuggested)}: {opener}")
+    elif batch and card.particles and unshown > 0:
         lines.append(f"   … and {unshown} more: particles curate --card {shlex.quote(card.key)}")
     for classes in card.prior_rulings or []:
         # a cut a later claim has bridged; no merge may cross it.
@@ -729,6 +1107,17 @@ def _render_card(
         lines += _wrap(judge, "   ")
     if card.scope_note:
         lines += _wrap(card.scope_note, "   ")
+    if card.region is not None:
+        # each candidate names the id the gesture takes.
+        for c in card.region.candidates:
+            lines.append(f"{_INDENT}candidate: {c.id}")
+    if card.stake_note:
+        # what this claim alone holds on, and the card that offers a link.
+        lines += _wrap(f"{card.stake_note} Stitch card: {card.stake_card}", "   ")
+    if card.demotion is not None:
+        # The retirement's own record: both ids, the event, the dates compared.
+        for note in card.demotion.notes:
+            lines += _wrap(note, "   ")
 
     for pid in dict.fromkeys(_UUID.findall(card.diagnostic)):
         if pid in related.beliefs and pid not in card.particle_ids:
@@ -770,6 +1159,8 @@ async def _apply(
     note: str | None = None,
     members: list[str] | None = None,
     keep: str | None = None,
+    replacement: str | None = None,
+    preview: bool = False,
 ) -> None:
     from particles.operations.curation import apply_gesture
 
@@ -782,6 +1173,10 @@ async def _apply(
     except ValueError as exc:
         terminal_echo(f"✗ {exc}", err=True)
         raise typer.Exit(1) from exc
+
+    if preview:
+        await _retire_preview(card_key, members)
+        return
 
     async with session_scope() as session:
         try:
@@ -797,12 +1192,29 @@ async def _apply(
                 note=note,
                 members=members,
                 keep=keep,
+                replacement=replacement,
             )
         except ValueError as exc:
             terminal_echo(f"✗ {exc}", err=True)
             raise typer.Exit(1) from exc
         # A gesture that committed its own writes under the writer lock
-        # (supersede, assign-subject) leaves nothing to commit here.
+        # (supersede, assign-subject, accept-subject) leaves nothing to commit here.
         if session.in_transaction():
             await session.commit()
     terminal_echo(f"✓ {message}")
+
+
+async def _retire_preview(card_key: str, members: list[str] | None) -> None:
+    """Print what ``retire`` would retract on an unexamined card, writing nothing."""
+    async with session_scope() as session:
+        try:
+            served = await served_unexamined(session, card_key)
+            lines = await retire_preview(session, served, members)
+        except ValueError as exc:
+            terminal_echo(f"✗ {exc}", err=True)
+            raise typer.Exit(1) from exc
+    terminal_echo(f"retire would retract {len(lines)} belief(s) on {card_key}:")
+    for line in lines:
+        terminal_echo(f"  {line.particle_id[:8]}  {line.content}")
+        terminal_echo(f"            {line.grounds}")
+    terminal_echo("Nothing was written. Run it again without --preview, with --reason, to retire.")

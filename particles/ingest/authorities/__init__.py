@@ -26,6 +26,7 @@ from particles.ingest.authorities.registry import (
     is_applicable,
 )
 from particles.ingest.authorities.wikidata import WikidataAuthority
+from particles.ingest.authorities.work import WorkAuthority
 
 __all__ = [
     "ArtifactAuthority",
@@ -36,6 +37,7 @@ __all__ = [
     "RecognizeContext",
     "SubjectAuthority",
     "WikidataAuthority",
+    "WorkAuthority",
     "clear_authorities",
     "get_authorities",
     "is_applicable",

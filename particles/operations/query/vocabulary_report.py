@@ -33,9 +33,10 @@ from particles.core.vocabulary_report import (
     alignments_from_documents,
     build_vocabulary_report,
 )
+from particles.operations.subject_classes import effective_class_rows, effective_classes_by_id
 from particles.store.event_store import OperatorEventType, count_events_by_type
 from particles.store.particle_store import count_structured_claim_coverage
-from particles.store.subject_store import get_subject_classes, list_subject_classes_and_links
+from particles.store.subject_store import list_subject_classes_and_links
 from particles.store.vocabulary_store import get_adopted_documents
 
 
@@ -107,7 +108,7 @@ async def classed_claims(
     particle is an edge, and its other subjects are not what the predicate
     attaches to.
     """
-    classes = await get_subject_classes(session, {c.subject_id for c in claims if c.subject_id})
+    classes = await effective_classes_by_id(session, {c.subject_id for c in claims if c.subject_id})
     rows: list[tuple[StructuredClaim, str]] = []
     for claim in claims:
         if claim.subject_id is None or claim.subject_id not in classes:
@@ -115,6 +116,14 @@ async def classed_claims(
         else:
             rows.append((claim, classes[claim.subject_id] or UNCLASSED))
     return rows
+
+
+async def _with_effective_classes(
+    session: AsyncSession, rows: list[tuple[str | None, list[ExternalRef]]]
+) -> list[tuple[str | None, list[ExternalRef]]]:
+    """The header's rows with each subject's effective class."""
+    classes = await effective_class_rows(session, rows)
+    return [(cls, refs) for cls, (_stored, refs) in zip(classes, rows, strict=True)]
 
 
 async def gather_vocabulary_inputs(
@@ -132,7 +141,9 @@ async def gather_vocabulary_inputs(
     coverage = await count_structured_claim_coverage(session)
     return VocabularyInputs(
         claims=await classed_claims(session, claims),
-        subjects=await list_subject_classes_and_links(session, created_by=as_of),
+        subjects=await _with_effective_classes(
+            session, await list_subject_classes_and_links(session, created_by=as_of)
+        ),
         event_counts=Counter(await count_events_by_type(session, until=as_of)),
         structured_claims_total=int(coverage["annotated"]),
     )

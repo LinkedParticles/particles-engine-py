@@ -37,6 +37,7 @@ from particles.ingest.pair_selection import (
     plan_update_extras,
     plan_update_probes,
     select_pairs,
+    source_ref_entry_ids,
     write_order,
 )
 
@@ -337,7 +338,15 @@ def _entry(published: datetime | None, uri: str = "claude-code://session/a") -> 
     return CorpusEntry(
         uri_r=uri,
         source_type="CONVERSATION",
-        snapshots=[Snapshot(content_hash="0" * 64, content_published_at=published)],
+        # Harvested an hour after it began: a session claim is dated by that
+        # span.
+        snapshots=[
+            Snapshot(
+                content_hash="0" * 64,
+                content_published_at=published,
+                **({"captured_at": published + timedelta(hours=1)} if published else {}),
+            )
+        ],
         deposited_by="test",
         # One project, as the harness stamps it: a session's lineage is its project.
         tags=["project:-Users-o-src-app"],
@@ -380,6 +389,37 @@ def _pairs(
 
 
 class TestPlanUpdateExtras:
+    def test_an_extra_is_dated_by_its_latest_observation(self) -> None:
+        """an extra restated in a session that overlaps the winner's is not ordered."""
+        first = _entry(T0)
+        overlapping = CorpusEntry(
+            uri_r="claude-code://session/long",
+            source_type="CONVERSATION",
+            snapshots=[
+                Snapshot(
+                    content_hash="1" * 64,
+                    content_published_at=T0 + timedelta(days=9),
+                    captured_at=T0 + timedelta(days=11),
+                )
+            ],
+            deposited_by="test",
+            tags=["project:-Users-o-src-app"],
+        )
+        winner, once = _winner(), _p("o1", entry=first)
+        restated = _p("o2", entry=first)
+        restated.provenance.append(
+            ProvenanceRef(
+                type=ProvenanceRefType.SOURCE,
+                corpus_entry_id=overlapping.entry_id,
+                snapshot_id=overlapping.snapshots[0].snapshot_id,
+            )
+        )
+        assert source_ref_entry_ids(restated) == [first.entry_id, overlapping.entry_id]
+        # With only the first observation at hand it is older than the winner.
+        assert _plan(winner, [once, restated], [first]) == [once.id, restated.id]
+        # Its latest observation runs past the winner's session start.
+        assert _plan(winner, [once, restated], [first, overlapping]) == [once.id]
+
     def test_an_extra_without_a_same_slot_verdict_is_left_alone(self) -> None:
         e1, e2 = _entry(T0), _entry(T0 + timedelta(days=1))
         winner, o1, o2 = _winner(), _p("o1", entry=e1), _p("o2", entry=e2)

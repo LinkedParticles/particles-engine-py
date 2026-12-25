@@ -38,8 +38,15 @@ from particles.operations.curation.collect import rank_lift_card
 from particles.operations.rank_lift_monitor import (
     PAYLOAD_KEY,
     STORE_WIDE,
+    Band,
+    HeadReading,
+    RankLiftMonitorReport,
+    ViewReading,
     off_head_sessions,
+    press_line,
+    rank_lift_decision,
     render_rank_lift_lines,
+    render_rank_lift_monitor,
     run_rank_lift_monitor,
 )
 from particles.store.event_store import OperatorEventType, record_event
@@ -445,3 +452,150 @@ def test_the_threshold_flags_need_the_monitor_reading() -> None:
 
     assert result.exit_code == 2
     assert "--off-head-cohort" in result.output
+
+
+class TestPressReading:
+    """the monitor reports where one press would land a cap belief."""
+
+    def test_probe_rank_and_heads(self) -> None:
+        rows = [_row(f"c{i}", 0.70) for i in range(5)] + [_row("u", 0.60, 20.0)]
+        line = press_line(rows, lam=0.065, weight=3.0, target_lift=0.09, head_sizes=[3, 10])
+        # The probe scores 0.70 + 0.065·ln 4 = 0.790, above the 0.70 tie and below
+        # u at 0.60 + 0.065·ln 21 = 0.798, so it ranks second.
+        assert line.probe_rank == 2
+        assert line.in_heads == [3, 10]
+        assert line.pressed == 0
+        assert math.isclose(line.lift, round(0.065 * math.log1p(3.0), 4))
+
+    def test_pressed_beliefs_are_disclosed_in_one_line(self) -> None:
+        pressed = SweepRow(
+            particle_id="p",
+            effective_confidence=0.65,
+            reinforcement=3.0,
+            content_key="p",
+            explicit=1.0,
+            explicit_weight=3.0,
+        )
+        rows = [_row("c", 0.70), pressed]
+        report = RankLiftMonitorReport(
+            configured_rank_lift=0.065, thresholds={}, head_sizes=[3], window_days=30.0
+        )
+        report.press = press_line(rows, lam=0.065, weight=3.0, target_lift=0.09, head_sizes=[3])
+        lines = render_rank_lift_lines(report)
+        assert len(lines) == 2
+        assert "1 pressed belief(s)" in lines[1]
+
+    def test_no_press_adds_no_report_line(self) -> None:
+        report = RankLiftMonitorReport(
+            configured_rank_lift=0.065, thresholds={}, head_sizes=[3], window_days=30.0
+        )
+        report.press = press_line(
+            [_row("c", 0.70)], lam=0.065, weight=3.0, target_lift=0.09, head_sizes=[3]
+        )
+        assert len(render_rank_lift_lines(report)) == 1
+
+
+async def test_the_run_records_the_press_reading(db_session: Any) -> None:
+    await _store(db_session)
+    report = await run_rank_lift_monitor(
+        db_session, run_id="run-1", thresholds=DEFAULT, head_sizes=[4]
+    )
+    assert report.press is not None
+    assert report.press.target_lift == 0.09
+    assert report.press.probe_rank >= 1
+    assert "Useful press: held at a lift of 0.09" in render_rank_lift_monitor(report)
+
+
+def _head(size: int, verdict: str, floor: float, ceiling: float) -> HeadReading:
+    lo, hi = (floor, ceiling) if floor <= ceiling else (None, None)
+    return HeadReading(
+        head_size=size,
+        verdict=verdict,
+        cohort_size=10,
+        captured=8,
+        entry_share=0.1,
+        floor=Band(low=floor, high=0.12),
+        ceiling=Band(low=0.0, high=ceiling),
+        band=Band(low=lo, high=hi),
+        retained=10,
+        retention_size=10,
+        distinct_contents=size,
+    )
+
+
+def _report(*heads: HeadReading, carried: HeadReading | None = None) -> RankLiftMonitorReport:
+    extra = [ViewReading(view="rotated-out", heads=[carried], carried=True)] if carried else []
+    return RankLiftMonitorReport(
+        configured_rank_lift=0.065,
+        thresholds={"capture": 0.75, "min_cohort": 3, "entry_share": 0.25, "min_sessions": 2},
+        head_sizes=[h.head_size for h in heads],
+        window_days=30,
+        views=[
+            ViewReading(view=STORE_WIDE, heads=list(heads)),
+            ViewReading(view="cold-project", heads=[_head(60, "cold", 0.0, 0.0)]),
+            *extra,
+        ],
+    )
+
+
+def test_a_card_with_no_common_value_names_both_choices_and_their_costs() -> None:
+    text = rank_lift_decision(
+        _report(_head(60, "no_band", 0.054, 0.048), _head(200, "in_band", 0.054, 0.12))
+    )
+
+    assert "In the 60-belief head no value passes both tests" in text
+    assert "at least 0.054" in text and "at most 0.048" in text
+    assert "The 200-belief head is in band at 0.065." in text
+    assert "λ 0.048 or less keeps room for new beliefs in every head" in text
+    assert "and the 60 and 200-belief heads hold fewer than 75%" in text
+    assert "λ from 0.054 to 0.120 holds those beliefs in every head" in text
+    assert "and the 60-belief head keeps less than 25%" in text
+    assert "The current 0.065 is the second choice: snooze to keep it." in text
+    assert "utility.default.rank_lift" in text
+    assert "particles memory sweep-rank-lift --off-head-cohort" in text
+
+
+def test_a_card_with_a_common_value_proposes_one_inside_every_head() -> None:
+    text = rank_lift_decision(
+        _report(_head(60, "above_ceiling", 0.04, 0.06), _head(200, "in_band", 0.04, 0.12))
+    )
+
+    assert "λ 0.065 is too high" in text and "at most 0.060" in text
+    assert "Every head accepts 0.040 to 0.060: set λ to 0.049" in text
+    assert "snooze to keep 0.065 for now" in text
+    assert "No single value" not in text
+
+
+def test_a_band_with_a_gap_proposes_no_value() -> None:
+    gapped = _head(200, "in_band", 0.04, 0.12)
+    gapped.band = Band(low=0.04, high=0.12, contiguous=False)
+    gapped.floor = Band(low=0.04, high=0.12, contiguous=False)
+
+    text = rank_lift_decision(_report(_head(60, "above_ceiling", 0.04, 0.06), gapped))
+
+    assert "a band has a gap: use the sweep below" in text
+    assert "set λ to" not in text
+    assert "particles memory sweep-rank-lift" in text
+
+
+def test_a_carried_view_does_not_move_the_proposed_value() -> None:
+    text = rank_lift_decision(
+        _report(
+            _head(60, "above_ceiling", 0.04, 0.06),
+            _head(200, "in_band", 0.04, 0.12),
+            carried=_head(60, "no_band", 0.08, 0.02),
+        )
+    )
+
+    assert "Every head accepts 0.040 to 0.060: set λ to 0.049" in text
+
+
+def test_a_second_out_of_band_view_is_named() -> None:
+    report = _report(_head(60, "above_ceiling", 0.04, 0.06), _head(200, "in_band", 0.04, 0.12))
+    report.views.append(
+        ViewReading(view="other-project", heads=[_head(60, "below_floor", 0.07, 0.1)])
+    )
+
+    text = rank_lift_decision(report)
+
+    assert "Also out of band in the view(s): other-project." in text

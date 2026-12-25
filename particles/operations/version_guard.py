@@ -36,7 +36,12 @@ from __future__ import annotations
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from particles.core.schema import SCHEMA_VERSION, SchemaVersionMismatchError
+from particles.core.schema import (
+    SCHEMA_VERSION,
+    Particle,
+    SchemaVersionMismatchError,
+    unrecognised_members,
+)
 from particles.core.schema_version import SchemaCompatibility, schema_compatibility
 from particles.store.particle_store import (
     count_active_particles_by_schema_version,
@@ -77,3 +82,13 @@ def written_by_newer_minor(schema_version: str) -> bool:
     record never retires it in favour of a poorer copy of itself.
     """
     return schema_compatibility(schema_version, SCHEMA_VERSION) is SchemaCompatibility.NEWER_MINOR
+
+
+def beyond_this_sdk(particle: Particle) -> bool:
+    """True when a housekeeping replacement must leave ``particle`` for a newer SDK.
+
+    A newer-minor stamp (D2), or a member of an open enum this SDK
+    does not know, whatever the stamp: a newer SDK may write a newer member
+    into an older row by a column update.
+    """
+    return written_by_newer_minor(particle.schema_version) or bool(unrecognised_members(particle))

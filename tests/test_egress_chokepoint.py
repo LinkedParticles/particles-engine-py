@@ -193,12 +193,16 @@ _PARTICLES_ROOT = Path(particles.__file__).resolve().parent
 #                         SHA-256-verified before anything parses or caches it,
 #                         and the call still rides particles_client's
 #                         SSRF-validating transport.
+#   git_remote/helper.py — the git remote helper reading *our own* engine's
+#                         history feed, like api/client/http.py; its
+#                         client comes from particles.http.egress_client.
 _ALLOWLISTED_RAW_CLIENT_FILES = {
     "http.py",
     "llm/adapters/openai_compat.py",
     "exporters/notion.py",
     "api/client/http.py",
     "benchmark/memory/loader.py",
+    "git_remote/helper.py",
 }
 
 
@@ -416,15 +420,21 @@ _SUBPROCESS_EGRESS_ALLOWLIST: dict[tuple[str, str, str], tuple[int, str]] = {
         "clone: resolve_and_pin → git -c http.curloptResolve; "
         "log: exemption class 3, local-only (no remote)",
     ),
-    ("api/cli/_projection_git.py", "_git", _DYNAMIC): (
+    ("api/cli/_projection_git.py", "_git_raw", _DYNAMIC): (
         1,
-        "exemption class 3, local-only: rev-parse / add / diff / "
-        "commit against a local working tree; adds no remote and pushes nothing",
+        "exemption class 3, local-only: rev-parse, hash-object, "
+        "update-index and commit-tree against a local working tree; adds no remote, pushes nothing",
     ),
     ("api/cli/subjects.py", "_checkout_files", "git"): (
         1,
         "exemption class 3, local-only: `git ls-files` over the "
         "checkout the operator names for `subjects fold-artifacts`; never fetches",
+    ),
+    ("api/cli/subjects.py", "_git_lines", "git"): (
+        1,
+        "exemption class 3, local-only: `git tag -l`, `rev-list --all` and"
+        " `config --get remote.origin.url` over the checkout the operator names for"
+        " `subjects fold-work-ids`; never fetches",
     ),
     ("api/cli/hook.py", "_git", "git"): (
         1,

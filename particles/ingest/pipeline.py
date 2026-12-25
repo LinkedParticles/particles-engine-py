@@ -30,6 +30,7 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from typing import Any, Literal
 
 import numpy as np
@@ -54,7 +55,12 @@ from particles.core.conflict_resolution import (
 from particles.core.duplicate_key import normalize_content
 from particles.core.generics import is_generic_claim
 from particles.core.ladders import UpdatePair, update_ladder
-from particles.core.observer_scope import BeliefScope, PairPrecondition
+from particles.core.observer_scope import (
+    BeliefScope,
+    PairPrecondition,
+    retraction_carries,
+    same_scope,
+)
 from particles.core.probe_verdict import prompt_hash
 from particles.core.provenance import reobservation_ref
 from particles.core.provisional import ResolutionArgs, ResolutionKind, resolution_args
@@ -83,6 +89,7 @@ from particles.core.stance import (
     stance_holder,
 )
 from particles.core.status import Status, StatusReason, validate_transition
+from particles.core.told import TOLD_RULE_KEY, is_told, told_properties
 from particles.corpus.deposit import load_blob
 from particles.corpus.deposit_role import agent_depositor
 from particles.corpus.refusals import RefusalKey, clear_refusals, record_refusals
@@ -107,6 +114,7 @@ from particles.extraction.calibration import (
     version_mismatch_reason,
 )
 from particles.extraction.components import ComponentRecord, ComponentTally, tally_components
+from particles.extraction.convert import off_loop
 from particles.extraction.day_marks import reduce_marks
 from particles.extraction.general import (
     CandidateParticle,
@@ -123,7 +131,12 @@ from particles.extraction.scope import (
     apply_source_exemption,
     is_scope_exempt_source,
 )
-from particles.extraction.subject_gate import GATE_COMPONENT, gate_candidate_subjects, gate_digest
+from particles.extraction.subject_gate import (
+    GATE_COMPONENT,
+    gate_candidate_subjects,
+    gate_digest,
+    strip_record_id_subjects,
+)
 from particles.ingest.absence import memory_absence_holder, process_absence
 from particles.ingest.append_base import (
     AUTO_BASE,
@@ -133,7 +146,11 @@ from particles.ingest.append_base import (
     reduces_marks,
     waiting_on,
 )
-from particles.ingest.artifact_namespace import artifact_namespace_for, qualified_contexts
+from particles.ingest.artifact_namespace import (
+    artifact_namespace_for,
+    qualified_contexts,
+    work_repository_for,
+)
 from particles.ingest.authorities.registry import RecognizeContext
 from particles.ingest.candidate_dedup import dedupe_exact_candidates
 from particles.ingest.conflict_plan import (
@@ -146,10 +163,13 @@ from particles.ingest.conflict_plan import (
 )
 from particles.ingest.duplicate_suppression import (
     DuplicateIndex,
+    RetractionIndex,
     build_duplicate_index,
     build_retired_value_index,
+    build_retraction_index,
     is_pending_hold,
     retired_value_note,
+    retraction_carried_note,
     suppression_note,
 )
 from particles.ingest.generation import cascade_superseded_generation, late_generation_note
@@ -168,13 +188,13 @@ from particles.ingest.pair_selection import (
     ReadingTally,
     admits_update_first,
     apply_readings,
-    first_source_ref_entry_id,
     plan_probes,
     plan_readings,
     plan_update_extras,
     plan_update_first,
     plan_update_probes,
     select_pairs,
+    source_ref_entry_ids,
     write_order,
 )
 from particles.ingest.partial_read import (
@@ -215,6 +235,11 @@ from particles.ingest.second_reading import (
     source_line,
     source_name,
 )
+from particles.ingest.still_stated import (
+    StillStatedOutcome,
+    keep_still_stated,
+    still_stated_notes,
+)
 from particles.ingest.structure_edges import plan_structure_edges
 from particles.ingest.subject_resolver import (
     LiveAnswers,
@@ -225,6 +250,14 @@ from particles.ingest.subject_resolver import (
     prefetch_subjects,
     resolve_subjects,
 )
+from particles.ingest.told import (
+    ToldContext,
+    ToldReading,
+    gather_told,
+    read_candidate,
+    record_readings,
+    told_notes,
+)
 from particles.ingest.update_supersession import (
     SPEAKER_COMPONENT,
     SPEAKER_EXCLUDED_SOURCE_TYPES,
@@ -233,7 +266,8 @@ from particles.ingest.update_supersession import (
     attach_speaker,
     candidate_speaker_name,
     candidate_subject_names,
-    latest_source_date,
+    is_extractor_asserted,
+    latest_source_interval,
     own_assertion_order,
     particle_subject_ids,
     persona_names,
@@ -260,6 +294,7 @@ from particles.store.change_journal import (
 )
 from particles.store.event_store import record_event
 from particles.store.extractor_store import get_calibration
+from particles.store.observer_scope_join import lens_may_engage, load_scopes
 from particles.store.particle_store import (
     append_provenance_ref,
     compute_context_fingerprint,
@@ -359,6 +394,22 @@ class SnapshotOutcome:
     """Judged restatements that would have carried had the judge been admitted."""
     restatement_unasked: int = 0
     """Restatement pairs over ``generation.restatement.max_judged``, not asked."""
+    still_stated_asked: int = 0
+    """Earlier claims the cascade would retire that were looked for in the new
+    text."""
+    still_stated_reasked: int = 0
+    """…of those, claims an earlier generation was already kept for."""
+    still_stated_shadow: int = 0
+    """Claims the new text still states that would have been kept, the rung in shadow."""
+    still_stated_kept: int = 0
+    """Claims kept because the new text still states them."""
+    still_stated_no_anchor: int = 0
+    """Asked claims naming nothing literal enough to look for."""
+    still_stated_not_found: int = 0
+    """Asked claims whose anchors or words the new text does not hold together."""
+    still_stated_not_asked: int = 0
+    """Claims not asked: a candidate was near, a reading spoke against them,
+    or they have no embedding."""
     append_fallback: int = 0
     """1 when an APPEND_ONLY snapshot the delta read covers was read whole
     instead; ``append_fallback_reason`` says why."""
@@ -531,7 +582,35 @@ async def extract_snapshot(
             raise
         span.set_attribute("particles.extracted_count", len(written))
         _extracted_counter.add(len(written))
+        await _link_restated(session, written)
         return written
+
+
+async def _link_restated(session: AsyncSession, written: Sequence[Particle]) -> None:
+    """Link this snapshot's new claims to what other sources state.
+
+    Runs after the snapshot's writes are committed and the writer lock is
+    free: the judge is asked outside the lock and the links are written in a
+    transaction of their own. A failure here costs a link, never the claims:
+    it is logged and the extraction returns as it would have.
+    """
+    if get_config().links_suggest.cross_source.admitted == "none":
+        return
+    ids = frozenset(p.id for p in written if p.status is Status.ACTIVE)
+    if not ids:
+        return
+    # Deferred import: the ingest↔operations cycle-break seam, as
+    # ``version_guard`` above (AGENTS.md § Deferred imports, case 1).
+    from particles.operations.restated_links import link_restated_claims
+
+    try:
+        report = await link_restated_claims(session, scope_ids=ids, actor="extract")
+    except Exception as exc:
+        await session.rollback()
+        log.warning("Restated links skipped for this snapshot: %s", type(exc).__name__)
+        return
+    if report.linked:
+        log.info("Linked %d new claim(s) to what other sources state", len(report.linked))
 
 
 async def _extract_snapshot_impl(
@@ -1002,16 +1081,20 @@ async def _read_snapshot(
     if result.transient_error_count and partial_policy is not None:
         is_markdown, mark_tools = source_text_flags(entry.source_type)
         extraction_cfg = get_config().extraction
-        keep = decide_partial_keep(
-            result.chunk_outcomes,
-            delta=result.append_delta,
-            content=content,
-            is_markdown=is_markdown,
-            mark_tools=mark_tools,
-            earlier_all_complete=partial_policy.earlier_complete,
-            chunk_chars=extraction_cfg.append_chunk_chars,
-            context_chars=extraction_cfg.append_context_chars,
-            dated=reduces_marks(entry),
+        # Off the loop: it converts the document again to place the stop point.
+        keep = await off_loop(
+            partial(
+                decide_partial_keep,
+                result.chunk_outcomes,
+                delta=result.append_delta,
+                content=content,
+                is_markdown=is_markdown,
+                mark_tools=mark_tools,
+                earlier_all_complete=partial_policy.earlier_complete,
+                chunk_chars=extraction_cfg.append_chunk_chars,
+                context_chars=extraction_cfg.append_context_chars,
+                dated=reduces_marks(entry),
+            )
         )
     if outcome_out is not None:
         outcome_out.failed_calls = result.transient_error_count
@@ -1260,9 +1343,13 @@ def _stamp_candidates(
                 cli_binaries=gate_cfg.cli_binaries,
                 allowlist=gate_cfg.allowlist,
                 dispositions=gate_cfg.dispositions,
+                branch_prefixes=gate_cfg.work_ids.branch_prefixes,
             ),
         )
         namespace_key = artifact_namespace_for(entry.tags, entry.uri_r)
+        # the repository a bare pull-request or release name of
+        # this namespace belongs to, when the operator or a Surface names one.
+        work_repository = work_repository_for(namespace_key)
         for candidate in result.candidates:
             suppressed = gate_candidate_subjects(
                 candidate,
@@ -1270,6 +1357,9 @@ def _stamp_candidates(
                 allowlist=gate_cfg.allowlist,
                 dispositions=gate_cfg.dispositions,
                 namespace_key=namespace_key,
+                work_repository=work_repository,
+                related_repositories=gate_cfg.work_ids.related_repositories,
+                branch_prefixes=gate_cfg.work_ids.branch_prefixes,
             )
             if suppressed:
                 log.info(
@@ -1277,6 +1367,16 @@ def _stamp_candidates(
                     len(suppressed),
                     ", ".join(f"{name!r} [{cls}]" for name, cls in suppressed),
                 )
+
+    # A particle or corpus-entry id is never a Subject, on any source: this
+    # backstop runs whatever the gate's configuration (disabled, or the source
+    # type exempt), so a belief that mentions another by id keeps its claim and
+    # loses only the fake subject. Where the gate ran it already suppressed and
+    # recorded these names; this pass then finds none.
+    for candidate in result.candidates:
+        dropped = strip_record_id_subjects(candidate)
+        if dropped:
+            log.debug("Dropped %d record-id subject name(s): %s", len(dropped), dropped)
 
     # a first-person claim from a persona source carries the
     # speaker. The extractor often leaves the speaker out of "subjects" for a
@@ -1509,13 +1609,13 @@ async def _plan_conflicts(
     # In a ``multi`` store the lineage gather has already read every one.
     for pairs, selection in zip(candidate_pairs, selections, strict=True):
         for other in selection.extras:
-            key = first_source_ref_entry_id(other)
-            if (
-                key is not None
-                and key not in entries
-                and pairs.precondition_of(other) is PairPrecondition.RECONCILE
-            ):
-                entries[key] = await get_entry(session, key)
+            if pairs.precondition_of(other) is not PairPrecondition.RECONCILE:
+                continue
+            # Every SOURCE ref, not only the first: an extra is dated by its
+            # latest observation.
+            for key in source_ref_entry_ids(other):
+                if key not in entries:
+                    entries[key] = await get_entry(session, key)
     return _ConflictPlan(
         gate=gate,
         candidate_scope=candidate_scope,
@@ -1540,9 +1640,12 @@ class _WriteGather:
 
     duplicates: DuplicateIndex
     retired_values: DuplicateIndex
+    retractions: RetractionIndex
     order: list[int]
     qualified_by_index: dict[int, dict[str, RecognizeContext]]
     live_answers: LiveAnswers
+    # what this session was told, when the entry is a transcript.
+    told: ToldContext | None = None
 
 
 @dataclass
@@ -1557,9 +1660,18 @@ class _WriteTally:
     restated_into: list[str] = field(default_factory=list)
     retired_held: list[str] = field(default_factory=list)
     retired_absorbed: list[str] = field(default_factory=list)
+    # the explicitly retracted claims this pass recorded a
+    # verbatim restatement's source on, one per candidate.
+    retraction_carried: list[str] = field(default_factory=list)
     # the existing claims of the revision pairs this pass settled
     # by the generation, one per pair, disclosed in the quality notes.
     revision_settled: list[str] = field(default_factory=list)
+    # every candidate a told rung read as told, the ones an admitted
+    # rung marked, and how many of those were linked to a verbatim twin.
+    told_readings: list[ToldReading] = field(default_factory=list)
+    told_marked: list[ToldReading] = field(default_factory=list)
+    told_linked: int = 0
+    told_counts: dict[str, int] = field(default_factory=dict)
 
 
 async def _gather_writes(
@@ -1568,6 +1680,9 @@ async def _gather_writes(
     result: ExtractionResult,
     selections: list[PairSelection],
     supersede_ids: frozenset[str],
+    *,
+    snapshot: Snapshot | None = None,
+    content: bytes | str | None = None,
 ) -> _WriteGather:
     """Read what the write loop consults, before the writer lock.
 
@@ -1605,6 +1720,14 @@ async def _gather_writes(
         if get_config().extraction.retired_value_quarantine.enabled
         else DuplicateIndex()
     )
+    # the explicit retractions some candidate restates word for
+    # word, under text and holder, with each one's ever-scope. Part of the
+    # retired-value rung, so the same switch turns it off.
+    retractions = (
+        await build_retraction_index(session, [c.content for c in result.candidates])
+        if get_config().extraction.retired_value_quarantine.enabled
+        else RetractionIndex()
+    )
     # A candidate that may retire a claim by update is written before its
     # siblings, so a sibling that only contradicts that claim meets it
     # retired whichever order the extractor emitted them in.
@@ -1631,12 +1754,22 @@ async def _gather_writes(
             answers=live_answers,
             **resolution,
         )
+    # what the session was told, read before the lock. Best-effort:
+    # a failure costs this pass's told reading, never the extraction.
+    told: ToldContext | None = None
+    if snapshot is not None:
+        try:
+            told = await gather_told(session, entry, snapshot, content)
+        except Exception:  # noqa: BLE001 - see above
+            log.warning("told gather failed for %s", entry.entry_id, exc_info=True)
     return _WriteGather(
         duplicates=dup_index,
         retired_values=retired_index,
+        retractions=retractions,
         order=order,
         qualified_by_index=qualified_by_index,
         live_answers=live_answers,
+        told=told,
     )
 
 
@@ -1677,6 +1810,7 @@ async def _write_candidates(
     unverified = plan.unverified
     dup_index = gathered.duplicates
     retired_index = gathered.retired_values
+    retractions = gathered.retractions
     order = gathered.order
     qualified_by_index = gathered.qualified_by_index
     live_answers = gathered.live_answers
@@ -1759,6 +1893,23 @@ async def _write_candidates(
             extractor_ref=ext_ref,
             calibration=calibration,
         )
+        # does this candidate add nothing to what the session was
+        # told? An admitted rung's TOLD marks it and keys it by its teller.
+        told_reading = (
+            read_candidate(gathered.told, candidate.content) if gathered.told is not None else None
+        )
+        if told_reading is not None:
+            tally.told_readings.append(told_reading)
+            if told_reading.admitted:
+                particle = particle.model_copy(
+                    update={
+                        "properties": {
+                            **(particle.properties or {}),
+                            **told_properties(told_reading.sentence, told_reading.rule),
+                        }
+                    }
+                )
+                tally.told_marked.append(told_reading)
         emb = embeddings[i] if i < len(embeddings) else None
         if emb is None:
             emb_list = None
@@ -1777,13 +1928,23 @@ async def _write_candidates(
         # it is then no longer ACTIVE and routes to a plain insert.
         selection = selections[i]
         retired = subject_index.retired if subject_index is not None else set()
+        retraction, covers = await _retraction_for(session, particle, retractions)
         route, target = route_particle(
             particle,
             duplicates=dup_index,
             retired_values=retired_index,
             conflict=selection.primary,
             retired_ids=retired | lapsed_ids,
+            retraction=retraction,
+            retraction_covers=covers,
+            retraction_hold=retractions.open_hold(particle),
         )
+        # a told claim skips the fold. It is written in
+        # its own right and linked to its verbatim twin, so the echo is not
+        # recorded as a second source of the twin.
+        told_twin: Particle | None = None
+        if route is Route.SUPPRESS and is_told(particle.properties):
+            told_twin, route, target = target, Route.INSERT, None
         # A claim committed since the gather, found only under the lock.
         found_late: Particle | None = None
         if (
@@ -1868,6 +2029,15 @@ async def _write_candidates(
             else:
                 retired_absorbed.append(held.id)
             index_to_id[i] = held.id
+        elif route is Route.CARRY:
+            # the operator retracted this exact text, in a scope
+            # that covers this source. Mint nothing; record the source on the
+            # retracted claim, as on an ACTIVE twin. Its status,
+            # retirement stamp and confidence are untouched.
+            assert target is not None
+            await _carry_retraction(session, particle, target)
+            tally.retraction_carried.append(target.id)
+            index_to_id[i] = target.id
         elif route is Route.INSERT:
             # No conflict: write the candidate's status (ACTIVE from the
             # extractor), checked against the transition table (D3).
@@ -1875,8 +2045,21 @@ async def _write_candidates(
             await insert_particle(session, particle, emb_list)
             written.append(particle)
             index_to_id[i] = particle.id
-            # Same-pass siblings suppress against it (first writer wins).
+            # Same-pass siblings suppress against it (first writer wins); a
+            # told claim is never a suppression target.
             dup_index.add(particle)
+            if (
+                told_twin is not None
+                and told_reading is not None
+                and await _link_told_twin(session, particle, told_twin, told_reading.rule)
+            ):
+                tally.told_linked += 1
+            elif (told_only := dup_index.find_told(particle)) is not None:
+                # an observed claim whose only verbatim twin is a
+                # told copy is not folded into it; the two are linked.
+                rule = str((told_only.properties or {}).get(TOLD_RULE_KEY) or "")
+                if await _link_told_twin(session, particle, told_only, rule):
+                    tally.told_linked += 1
         else:
             # Conflict found — apply resolution ladder
             # Returns None when trust resolution kept existing particle (new is dropped)
@@ -1931,7 +2114,39 @@ async def _write_candidates(
                         updatable=selection.updatable,
                         revision=revision,
                     )
+    # every told reading is recorded and counted, shadow or not.
+    if tally.told_readings:
+        await record_readings(session, snapshot_id, tally.told_readings)
+    if gathered.told is not None:
+        tally.told_counts = dict(gathered.told.counts)
     return tally
+
+
+async def _link_told_twin(
+    session: AsyncSession, particle: Particle, twin: Particle, rule: str
+) -> bool:
+    """Join a told claim to its verbatim twin, unless that would widen a scope.
+
+    One ``CO_EVIDENTIAL`` relation, stamped with the deciding rung, so a query
+    collapses the pair and the merge keys the told side by its teller. Written
+    only when the two beliefs are in view for the same readers or the store
+    was never rescoped: a relay must not widen what another project can read.
+    """
+    if await lens_may_engage(session):
+        scopes = await load_scopes(session, [particle, twin])
+        mine, theirs = scopes.get(particle.id), scopes.get(twin.id)
+        if mine is None or theirs is None or not same_scope(mine, theirs):
+            return False
+    await create_relation(
+        session,
+        twin.id,
+        particle.id,
+        RelationType.CO_EVIDENTIAL,
+        RelationCreatedBy.EXTRACTOR_DIRECT,
+        actor="extraction",
+        decided_by=rule or None,
+    )
+    return True
 
 
 async def _finish_snapshot(
@@ -1943,6 +2158,7 @@ async def _finish_snapshot(
     plan: _ConflictPlan,
     tally: _WriteTally,
     *,
+    embeddings: list[Any],
     stance_specs: list[tuple[int, int, RelationType]],
     supersede_ids: frozenset[str],
     partial_policy: _PartialPolicy | None,
@@ -1974,6 +2190,7 @@ async def _finish_snapshot(
     restated_into = tally.restated_into
     retired_held = tally.retired_held
     retired_absorbed = tally.retired_absorbed
+    retraction_carried = tally.retraction_carried
     revision_settled = tally.revision_settled
     divergences = 0
     # record every declined, probe-confirmed pair once the claim
@@ -2033,18 +2250,47 @@ async def _finish_snapshot(
         new_id = index_to_id.get(i)
         if new_id is not None and await _apply_restatement_lineage(session, earlier.id, new_id):
             lineage_written += 1
+    kept_current = (
+        frozenset(result.carry_forward_ids)
+        | supersede_ids
+        | frozenset(suppressed_into)
+        | restatement.carried_ids
+    )
+    # a reading can leave out a fact the document still states.
+    # Each claim the cascade is about to retire, with no candidate of this
+    # pass near it, is looked for in the new text. The rung is pure, so this
+    # costs no model call; in shadow it records and retires as before.
+    # The text is built only for an entry the question can apply to: this
+    # runs under the writer lock.
+    still_stated = StillStatedOutcome()
+    if entry.mutability == Mutability.MUTABLE and get_config().generation.still_stated.enabled:
+        still_stated = await keep_still_stated(
+            session,
+            entry=entry,
+            snapshot=snapshot,
+            text=snapshot_text(content, entry.source_type),
+            exclude_ids=kept_current,
+            candidate_embeddings=embeddings,
+            spoken_against=_spoken_against(plan.selections),
+        )
     await cascade_superseded_generation(
         session,
         entry_id=entry_id,
         current_snapshot_id=snapshot_id,
-        exclude_ids=(
-            frozenset(result.carry_forward_ids)
-            | supersede_ids
-            | frozenset(suppressed_into)
-            | restatement.carried_ids
-        ),
+        exclude_ids=kept_current | still_stated.carried_ids,
         late_out=retired_late,
     )
+    for note in still_stated_notes(still_stated):
+        result.quality_notes.append(note)
+        log.info("Snapshot %s: %s", snapshot_id, note)
+    if outcome_out is not None:
+        outcome_out.still_stated_asked += still_stated.asked
+        outcome_out.still_stated_reasked += still_stated.reasked
+        outcome_out.still_stated_shadow += still_stated.shadow
+        outcome_out.still_stated_kept += len(still_stated.carried)
+        outcome_out.still_stated_no_anchor += still_stated.no_anchor
+        outcome_out.still_stated_not_found += still_stated.not_found
+        outcome_out.still_stated_not_asked += still_stated.not_asked
     # carries, lineage, would-be carries and unasked pairs are
     # disclosed as a suppression is.
     for note in restatement_notes(
@@ -2073,6 +2319,17 @@ async def _finish_snapshot(
     # a hold is never silent either.
     if retired_held or retired_absorbed:
         note = retired_value_note(len(retired_held), len(retired_absorbed))
+        result.quality_notes.append(note)
+        log.info("Snapshot %s: %s", snapshot_id, note)
+    # a told claim is never marked silently, and the shadow
+    # readings are counted so the operator sees the rungs are running.
+    shadow_only = sum(1 for r in tally.told_readings if not r.admitted)
+    for note in told_notes(tally.told_marked, tally.told_linked, shadow_only, tally.told_counts):
+        result.quality_notes.append(note)
+        log.info("Snapshot %s: %s", snapshot_id, note)
+    # neither is a carried retraction.
+    if retraction_carried:
+        note = retraction_carried_note(len(retraction_carried))
         result.quality_notes.append(note)
         log.info("Snapshot %s: %s", snapshot_id, note)
     if suppressed_ids_out is not None:
@@ -2403,7 +2660,9 @@ async def _extract_claimed(
         outcome_out=outcome_out,
     )
 
-    gathered = await _gather_writes(session, entry, result, plan.selections, supersede_ids)
+    gathered = await _gather_writes(
+        session, entry, result, plan.selections, supersede_ids, snapshot=snapshot, content=content
+    )
 
     # hold the cross-process writer lock around the write phase
     # only. The LLM extraction and the §6.6 contradiction probes above ran
@@ -2442,6 +2701,7 @@ async def _extract_claimed(
             reading,
             plan,
             tally,
+            embeddings=embeddings,
             stance_specs=stance_specs,
             supersede_ids=supersede_ids,
             partial_policy=partial_policy,
@@ -2677,6 +2937,26 @@ def second_reading_note(read: int, cleared: int, unread: int) -> str:
     return "conflict reading: " + "; ".join(parts)
 
 
+def _spoken_against(selections: Sequence[PairSelection]) -> frozenset[str]:
+    """The earlier claims a reading of this pass spoke against.
+
+    The existing side of every pair whose contradiction the probe confirmed
+    (the primary pair, the extras and the declined pairs) or whose update
+    reading answered ``CHANGES``. No verdict is reused as an answer to another
+    question: a claim named here is only not asked whether the text still
+    states it.
+    """
+    spoken: set[str] = set()
+    for selection in selections:
+        if selection.signal and selection.primary is not None:
+            spoken.add(selection.primary.id)
+        spoken.update(p.id for p in selection.extras)
+        spoken.update(p.id for p in selection.declined)
+        spoken.update(pid for pid, slot in selection.slots.items() if slot is SlotVerdict.CHANGES)
+        spoken.update(selection.same_slot)
+    return frozenset(spoken)
+
+
 async def _record_carry_forward(
     session: AsyncSession, particle_ids: Sequence[str], entry_id: str, snapshot_id: str
 ) -> int:
@@ -2826,6 +3106,12 @@ async def reconcile_and_insert(
     )
 
 
+#: Whether a write may append its sources to an existing claim it restates.
+#: An agent's write passes the check its other mutations pass; ``None`` is the
+#: engine's own write, which records on any twin.
+MayRecordOn = Callable[[Particle], Awaitable[bool]]
+
+
 @dataclass(frozen=True)
 class ReconcileGather:
     """What :func:`reconcile_and_insert` embeds, reads and asks before it writes.
@@ -2930,30 +3216,94 @@ async def _reconcile_embedding(
 
 
 async def _route_cheap_rungs(
-    session: AsyncSession, particle: Particle, exclude_ids: frozenset[str] = frozenset()
-) -> tuple[Route, Particle | None]:
+    session: AsyncSession,
+    particle: Particle,
+    exclude_ids: frozenset[str] = frozenset(),
+    *,
+    carry_retraction: bool = True,
+    may_record_on: MayRecordOn | None = None,
+) -> tuple[Route, Particle | None, frozenset[str]]:
     """Route ``particle`` on the rungs above §6.6, before any conflict search.
 
     The one pure router the extract loop uses (D2), so "duplicate"
     means one thing on both write paths. The conflict search is the
     expensive gather, so it runs only when these rungs route to ``INSERT``.
+
+    The third value is the ACTIVE exact twins ``may_record_on`` refuses. They
+    are no suppression target, so the writer gets a belief of its own, and the
+    caller leaves them out of the conflict search: a claim does not conflict
+    with its own text.
     """
-    duplicates = (
-        await build_duplicate_index(session, [particle.content], exclude_ids=exclude_ids)
-        if get_config().extraction.duplicate_suppression.enabled
-        else DuplicateIndex()
-    )
+    duplicates, refused = DuplicateIndex(), frozenset[str]()
+    if get_config().extraction.duplicate_suppression.enabled:
+        duplicates = await build_duplicate_index(
+            session, [particle.content], exclude_ids=exclude_ids
+        )
+        # One twin at a time, in the index's own order, until one may be
+        # recorded on or none is left.
+        while may_record_on is not None and (twin := duplicates.find(particle)) is not None:
+            if await may_record_on(twin):
+                break
+            refused |= {twin.id}
+            duplicates = await build_duplicate_index(
+                session, [particle.content], exclude_ids=exclude_ids | refused
+            )
+    quarantine = get_config().extraction.retired_value_quarantine.enabled
     retired_values = (
         await build_retired_value_index(session, [particle.content])
-        if get_config().extraction.retired_value_quarantine.enabled
+        if quarantine
         else DuplicateIndex()
     )
-    return route_particle(
+    retractions = (
+        await build_retraction_index(session, [particle.content])
+        if quarantine
+        else RetractionIndex()
+    )
+    retraction, covers = await _retraction_for(session, particle, retractions)
+    route, target = route_particle(
         particle,
         duplicates=duplicates,
         retired_values=retired_values,
         conflict=None,
         retired_ids=frozenset(),
+        retraction=retraction,
+        # A caller that may not carry (a supersede, an import) holds a covered
+        # copy for review instead.
+        retraction_covers=covers and carry_retraction,
+        retraction_hold=retractions.open_hold(particle),
+    )
+    return route, target, refused
+
+
+async def _retraction_for(
+    session: AsyncSession, particle: Particle, retractions: RetractionIndex
+) -> tuple[Particle | None, bool]:
+    """The explicit retraction ``particle`` restates, and whether its scope covers it.
+
+    The match is on text and holder (§3); the copy's scope is
+    read over every source it names, since its own snapshot is being written
+    and is not an extracted generation yet (the reading the observer gate
+    uses for a candidate). Read only on a match, which is rare.
+    """
+    retraction = retractions.find(particle)
+    if retraction is None:
+        return None, False
+    copy = (await load_scopes(session, [particle], current_only=False))[particle.id]
+    infixes = get_config().observer_scope.worktree_infixes
+    return retraction.particle, retraction_carries(retraction.scope, copy, worktree_infixes=infixes)
+
+
+async def _carry_retraction(session: AsyncSession, particle: Particle, retracted: Particle) -> None:
+    """Record ``particle``'s sources on the explicitly retracted claim.
+
+    One provenance ref per source, as on an ACTIVE twin, so a
+    source adds one only when a new generation of it is extracted.
+    """
+    for ref in particle.provenance:
+        await append_provenance_ref(session, retracted.id, ref)
+    log.info(
+        "Retraction carried: candidate restates retracted claim %s",
+        retracted.id[:8],
     )
 
 
@@ -3016,6 +3366,7 @@ async def gather_reconcile(
     *,
     candidate_cache: list[EmbeddingPair] | None = None,
     exclude_ids: frozenset[str] = frozenset(),
+    may_record_on: MayRecordOn | None = None,
 ) -> ReconcileGather:
     """Embed ``particle``, find its §6.6 conflict, and run the probes on it; write nothing.
 
@@ -3024,9 +3375,13 @@ async def gather_reconcile(
     store's writer lock. ``exclude_ids`` are left out of the duplicate index
     and the conflict search: an explicit supersede passes the belief it is
     about to retire, which the apply retires before it writes.
+    ``may_record_on`` is :func:`apply_reconcile`'s.
     """
     emb = await _reconcile_embedding(particle, embedding)
-    route, _ = await _route_cheap_rungs(session, particle, exclude_ids)
+    route, _, refused = await _route_cheap_rungs(
+        session, particle, exclude_ids, may_record_on=may_record_on
+    )
+    exclude_ids |= refused
     if route is not Route.INSERT:
         return ReconcileGather(embedding=emb, searched=False, exclude_ids=exclude_ids)
 
@@ -3098,8 +3453,22 @@ async def apply_reconcile(
     single_trust_order: bool | None = None,
     fail_closed: bool = False,
     append_provenance: bool = True,
+    carry_retraction: bool = True,
+    may_record_on: MayRecordOn | None = None,
 ) -> Particle | None:
     """Write ``particle`` on what :func:`gather_reconcile` found; calls no model.
+
+    ``carry_retraction=False`` holds a copy of an explicitly retracted claim
+    for review even where the retraction covers it, for a write
+    whose particle must exist afterwards: an explicit supersede, whose
+    predecessor is already retired, and an import, which appends no
+    provenance. ``append_provenance=False`` implies it.
+
+    ``may_record_on`` decides, for a writer with limited rights (an agent),
+    whether this write may add its sources to an existing claim it restates.
+    An ACTIVE twin it refuses is left as it is and the particle is stored
+    beside it; a retracted or held twin it refuses is still returned, with
+    nothing recorded on it (security review 2026-12-23-1, RD1).
 
     The half of :func:`reconcile_and_insert` that runs under the store's writer
     lock. It reads the cheap rungs again and runs the conflict search again (a
@@ -3120,7 +3489,12 @@ async def apply_reconcile(
     """
     emb = gathered.embedding
     emb_list = emb.tolist() if emb is not None else None
-    route, target = await _route_cheap_rungs(session, particle)
+    route, target, refused = await _route_cheap_rungs(
+        session,
+        particle,
+        carry_retraction=carry_retraction and append_provenance,
+        may_record_on=may_record_on,
+    )
     if route is Route.UNCHECKED:
         # DOCUMENT_META and non-asserted never participate
         # in §6.6 (mirrors extract_snapshot). They are also excluded from the
@@ -3144,6 +3518,14 @@ async def apply_reconcile(
         )
         return target
 
+    if route is Route.CARRY:
+        # the operator retracted this exact text in a scope that
+        # covers it. Mint nothing; the retracted claim takes the source.
+        assert target is not None
+        if may_record_on is None or await may_record_on(target):
+            await _carry_retraction(session, particle, target)
+        return target
+
     if route is Route.RETIRED_TWIN:
         # a re-asserted retired claim is held on both write paths.
         assert target is not None
@@ -3162,6 +3544,7 @@ async def apply_reconcile(
             snapshot_id=snapshot_id,
             trigger_ref_type=trigger_ref_type,
             domain=infer_domain(entry.source_type) if entry else None,
+            record=may_record_on is None or await may_record_on(target),
         )
 
     # Search again under the lock: the store, and the subjects resolved under
@@ -3174,7 +3557,9 @@ async def apply_reconcile(
         gathered_ids.add(gathered.conflict.id)
     found = await search_store_under_lock(session, gathered.watermark, gathered_ids)
     pairs = found[0] if found is not None else await load_active_conflict_candidates(session)
-    conflict, _ = await _nearest_conflict(session, particle, emb, pairs, gathered.exclude_ids)
+    conflict, _ = await _nearest_conflict(
+        session, particle, emb, pairs, gathered.exclude_ids | refused
+    )
     probe, slot, same_slot_update = None, None, False
     probed = (
         gathered.searched
@@ -4039,6 +4424,7 @@ async def _hold_retired_reassertion(
     snapshot_id: str,
     domain: str | None,
     trigger_ref_type: ProvenanceRefType = ProvenanceRefType.SOURCE,
+    record: bool = True,
 ) -> Particle:
     """Hold a candidate that re-asserts a judgment-retired claim.
 
@@ -4048,7 +4434,9 @@ async def _hold_retired_reassertion(
       ordinary §6.6 loser, or an earlier hold under this rung): the new observation is
       recorded on it (a provenance append, as for a suppression) and the hold is
       returned. No second record — a repeated reindex of an unchanged source is
-      idempotent, and one review lifts every observation at once.
+      idempotent, and one review lifts every observation at once. With
+      ``record=False`` (a writer that may not change the hold) it is returned
+      as it is.
     * a **judgment-retired twin**: the candidate is stored in full, born
       quarantined, and an INCONSISTENCY record pairing the retired
       twin (A) with the held candidate (B) is written for Review, with the
@@ -4059,6 +4447,8 @@ async def _hold_retired_reassertion(
     ``confidence.value`` of anything.
     """
     if is_pending_hold(twin):
+        if not record:
+            return twin
         for ref in particle.provenance:
             await append_provenance_ref(session, twin.id, ref)
         log.info(
@@ -4156,6 +4546,11 @@ async def _apply_restatement_lineage(session: AsyncSession, earlier_id: str, new
     if earlier.status is not Status.ACTIVE or new.status is not Status.ACTIVE:
         return False
     if new.supersedes is not None:
+        return False
+    if not (is_extractor_asserted(earlier) and is_extractor_asserted(new)):
+        # As in ``update_order``: a claim the operator or an agent asserted is
+        # never replaced by a reading of its source (security review RC15). The
+        # generation cascade still retires it, as a claim whose source moved on.
         return False
     if not await admits_retirement(
         session, source_entry_id(new), pair=(earlier_id, new_id), retired_id=earlier_id
@@ -4544,7 +4939,7 @@ async def _gather_rung_inputs(
         # A claim re-observed since its first extraction carries the date
         # of that latest observation (folds the
         # repeat into this same particle, in a later entry).
-        existing_latest = await latest_source_date(session, existing)
+        existing_latest = await latest_source_interval(session, existing)
         order = update_order(
             new_particle,
             new_entry,
@@ -4553,7 +4948,7 @@ async def _gather_rung_inputs(
             existing_entry,
             existing_snapshot_id,
             require_attribution=not effective_single,
-            existing_date=existing_latest,
+            existing_interval=existing_latest,
         )
         if revision_pair:
             order = generation_order(order)
@@ -4929,7 +5324,7 @@ async def _pair_update_order(
         other_entry,
         other_ref.snapshot_id if other_ref is not None else None,
         require_attribution=require_attribution,
-        existing_date=await latest_source_date(session, other),
+        existing_interval=await latest_source_interval(session, other, entries),
     )
 
 

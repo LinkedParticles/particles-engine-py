@@ -24,12 +24,15 @@ export type ApiErrorKind =
 export class ApiError extends Error {
   readonly kind: ApiErrorKind;
   readonly status: number | null;
+  /** The engine's answer body, for a refusal that carries more than a detail. */
+  readonly body: unknown;
 
-  constructor(kind: ApiErrorKind, message: string, status: number | null = null) {
+  constructor(kind: ApiErrorKind, message: string, status: number | null = null, body: unknown = undefined) {
     super(message);
     this.name = "ApiError";
     this.kind = kind;
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -78,8 +81,9 @@ export function errorForStatus(
       "unauthorized",
       facts.hasToken
         ? "The engine rejected the bearer token. Check the token in settings."
-        : "This engine requires a bearer token and none is set — it may have " +
-            "been restarted with a PARTICLES_API_KEY. Add it in settings.",
+        : "This engine requires a bearer token and none is set. Create a key " +
+            "for this device with 'particles engine keys create' on the " +
+            "engine's host, and add it in settings.",
       401,
     );
   }
@@ -98,7 +102,7 @@ export function errorForStatus(
     );
   }
   if (status === 404) return new ApiError("not-found", detailOf(body, "Not found."), 404);
-  return new ApiError("http", detailOf(body, `Engine returned HTTP ${status}.`), status);
+  return new ApiError("http", detailOf(body, `Engine returned HTTP ${status}.`), status, body);
 }
 
 /** The failure for an engine that could not be reached at all. */

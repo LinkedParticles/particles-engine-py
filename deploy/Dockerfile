@@ -13,8 +13,10 @@
 # refuses to start without a real PARTICLES_API_KEY. The image cannot come up
 # open by accident; that refusal is a tested property, not a hope.
 #
-# Build (from the repo root):
-#   docker build -f deploy/Dockerfile -t ghcr.io/linkedparticles/engine:dev .
+# Build (from the repo root), naming the version the image installs: the
+# project's version is read from the release tag and the build context has
+# no git metadata (D1), so the build refuses to guess one:
+#   docker build -f deploy/Dockerfile --build-arg VERSION=1.2.3 -t ghcr.io/linkedparticles/engine:dev .
 #
 # Publication: the public image is pushed by the PUBLIC engine
 # repository's publish-image workflow, built with `--build-arg SOURCE=pypi`
@@ -35,13 +37,26 @@ ARG SOURCE=tree
 # same bytes; Dependabot's docker entry moves the digests as a reviewable PR.
 # uv comes from its own release image by digest rather than from a `pip
 # install` that checks no hash, and is the version the publish workflows pin.
-FROM ghcr.io/astral-sh/uv:0.13.8@sha256:5cc1805e2426484abca4ad46ea783bab281fdb225fd82d8ce6d66a81254bac85 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 # ---------------------------------------------------------------------------
 # Stage 1a — builder-tree: resolve the locked closure into a self-contained
 # venv and bake the encoder weights.
 # ---------------------------------------------------------------------------
-FROM python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535 AS builder-tree
+# Stage 1a0 — closure-key: the inputs of the closure and encoder layers below,
+# with the release version taken out (deploy/closure_key.py). Every release
+# changes the project's own version in pyproject.toml and uv.lock; copied as
+# they are, either change rebuilt the whole closure and re-downloaded the
+# encoder, about two and a half minutes of every upgrade. This stage reruns on
+# every build (it is cheap), and the layers that copy its output come from the
+# cache whenever that output is unchanged, which is whenever only the code or
+# the version changed.
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS closure-key
+COPY deploy/closure_key.py pyproject.toml uv.lock /in/
+COPY particles/embeddings.py /in/embeddings.py
+RUN python /in/closure_key.py /in/pyproject.toml /in/uv.lock /in/embeddings.py /key
+
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS builder-tree
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -54,6 +69,44 @@ COPY --from=uv /uv /uvx /bin/
 
 WORKDIR /src
 
+# The locked closure, from the version-free manifest and lockfile. --frozen:
+# install exactly the locked closure, never re-resolve. --no-dev: the dev group
+# (pytest, mypy, mkdocs) has no business in a runtime image. --extra otel:
+# the image carries the OpenTelemetry SDK, exporter and
+# instrumentation, and the baked config keeps observability off, so an
+# operator turns telemetry on with a config change instead of a rebuild. The
+# uv cache mount keeps downloaded wheels between builds, so a lock change
+# fetches only what it changed; it is never part of a layer or the image.
+COPY --from=closure-key /key/pyproject.toml /key/uv.lock ./
+RUN --mount=type=cache,id=particles-uv,target=/root/.cache/uv,sharing=locked \
+    uv sync --frozen --no-dev --no-editable --extra otel --no-install-project
+
+# Bake the embedding encoder (the bake-vs-download question,
+# routed here in favour of bake): predictable cold start, air-gap friendly, and
+# the image is pulled far less often than the daemon restarts. There is no
+# slim/no-encoder variant in v1 — rejected until a measured need exists; the
+# size cost is disclosed in docs/operator-guide/container-deployment.md.
+# The model id and revision come from particles/embeddings.py by way of the
+# closure-key stage, so this layer is cached until the pin moves; the check
+# after the package is installed loads it offline, the way the engine does,
+# and fails the build if the two ever disagree.
+# The download authenticates when the builder passes `--secret id=hf_token`
+# (scripts/build_engine_image.py does when HF_TOKEN is set): a secret mount is
+# never written to a layer or the image history, unlike a build argument.
+# Without it the download is anonymous, as before. The download runs the
+# library directly rather than the package's loader, which is not installed
+# yet; the TLS key-log guard that loader adds has nothing to guard here, since
+# a build step inherits no environment from the host but what this file sets.
+COPY --from=closure-key /key/encoder.txt /tmp/encoder.txt
+RUN --mount=type=secret,id=hf_token \
+    if [ -s /run/secrets/hf_token ]; then export HF_TOKEN="$(cat /run/secrets/hf_token)"; fi; \
+    /opt/venv/bin/python -c "\
+import pathlib; \
+from sentence_transformers import SentenceTransformer; \
+model, revision = pathlib.Path('/tmp/encoder.txt').read_text().split(); \
+SentenceTransformer(model, revision=revision); \
+print('baked encoder:', model, revision)"
+
 # Everything `uv sync --no-editable` needs to build and install the project:
 # the manifest + lockfile, the package, and the trees the wheel force-includes
 # (artifacts/, the Alembic migrations that land under particles/_alembic, and
@@ -61,7 +114,7 @@ WORKDIR /src
 # land under particles/_artifacts/design), plus the metadata files pyproject
 # references. Only the one design file: the rest of design/ (previews, the
 # card build tool) is not an SDK resource.
-COPY pyproject.toml uv.lock README.md LICENSE NOTICE CHANGELOG.md constraints.txt alembic.ini ./
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE constraints.txt alembic.ini ./
 COPY particles ./particles
 COPY artifacts ./artifacts
 COPY alembic ./alembic
@@ -72,32 +125,32 @@ COPY design/tokens.css ./design/tokens.css
 COPY tests/fixtures/trip_vs_move/session-04.md tests/fixtures/trip_vs_move/session-11.md tests/fixtures/trip_vs_move/session-12-moved.md tests/fixtures/trip_vs_move/reader-01.md tests/fixtures/trip_vs_move/reader-02-moved.md ./tests/fixtures/trip_vs_move/
 COPY tests/fixtures/update_probe/gate_pairs.json tests/fixtures/update_probe/gate_pairs_heldout.json tests/fixtures/update_probe/past_value_pairs.json tests/fixtures/update_probe/past_marker_heldout.json ./tests/fixtures/update_probe/
 
-# --frozen: install exactly the locked closure, never re-resolve. --no-dev:
-# the dev group (pytest, mypy, mkdocs) has no business in a runtime image.
-# --no-editable: build and install the real wheel, so the image carries the
-# same artifact a `pip install` would. --extra otel on both calls:
-# the image carries the OpenTelemetry SDK, exporter and instrumentation, and
-# the baked config keeps observability off, so an operator turns telemetry on
-# with a config change instead of a rebuild. Both calls, so the cached
-# closure layer already holds the extra's packages.
-RUN uv sync --frozen --no-dev --no-editable --extra otel --no-install-project \
-    && uv sync --frozen --no-dev --no-editable --extra otel
+# The project itself, over the closure above: --no-editable builds and installs
+# the real wheel, so the image carries the same artifact a `pip install` would.
+# The project's version is read from the release tag (D1), and the
+# build context has no git metadata, so the version comes in as VERSION and
+# reaches hatch-vcs as SETUPTOOLS_SCM_PRETEND_VERSION; the build refuses to
+# guess one. Declared here, after the cached layers, so a new version
+# invalidates only the layers from this point on.
+#
+# --reinstall-package rebuilds the project's wheel on every build. uv keys its
+# cached build of a local project on pyproject.toml and the git commit and tags
+# (`[tool.uv] cache-keys`), and this context has no git metadata, so a release
+# that leaves pyproject.toml alone would otherwise get the previous release's
+# wheel from the shared cache mount: its code and its version. The builder's
+# version check caught exactly that on v1.280.0.
+ARG VERSION=""
+RUN --mount=type=cache,id=particles-uv,target=/root/.cache/uv,sharing=locked \
+    test -n "$VERSION" || { echo "builder-tree requires --build-arg VERSION=<the release version>" >&2; exit 1; }; \
+    SETUPTOOLS_SCM_PRETEND_VERSION="$VERSION" uv sync --frozen --no-dev --no-editable --extra otel \
+      --reinstall-package linkedparticles
 
-# Bake the embedding encoder (the bake-vs-download question,
-# routed here in favour of bake): predictable cold start, air-gap friendly, and
-# the image is pulled far less often than the daemon restarts. There is no
-# slim/no-encoder variant in v1 — rejected until a measured need exists; the
-# size cost is disclosed in docs/operator-guide/container-deployment.md.
-# The download authenticates when the builder passes `--secret id=hf_token`
-# (scripts/build_engine_image.py does when HF_TOKEN is set): a secret mount is
-# never written to a layer or the image history, unlike a build argument.
-# Without it the download is anonymous, as before.
-RUN --mount=type=secret,id=hf_token \
-    if [ -s /run/secrets/hf_token ]; then export HF_TOKEN="$(cat /run/secrets/hf_token)"; fi; \
-    /opt/venv/bin/python -c "\
+# The baked encoder is the one the package pins: loaded offline, as the engine
+# loads it, so a revision the bake above did not fetch fails here.
+RUN HF_HUB_OFFLINE=1 /opt/venv/bin/python -c "\
 from particles.embeddings import get_embedding_model, EMBEDDING_MODEL_ID; \
 m = get_embedding_model(); \
-assert m is not None, 'embedding encoder failed to load at build time'; \
+assert m is not None, 'the baked encoder is not the revision particles/embeddings.py pins'; \
 print('baked encoder:', EMBEDDING_MODEL_ID)"
 
 # The otel extra is present: a lock or layout change that drops it
@@ -112,7 +165,7 @@ print('otel SDK present')"
 # encoder bake as builder-tree, but the code comes from the index — so the
 # published image carries exactly the artifacts a `pip install` user gets.
 # ---------------------------------------------------------------------------
-FROM python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535 AS builder-pypi
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS builder-pypi
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -166,7 +219,7 @@ FROM builder-${SOURCE} AS builder
 # ---------------------------------------------------------------------------
 # Stage 2 — runtime.
 # ---------------------------------------------------------------------------
-FROM python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535 AS runtime
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS runtime
 
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
@@ -245,9 +298,10 @@ CMD ["engine", "serve", "0.0.0.0:8000", "--daemon"]
 # metadata layer; anywhere above the encoder bake it would cost a full rebuild.
 #
 # The build context is a strict allowlist that does not admit `.git`, so the
-# revision cannot be discovered inside the build — it has to be passed in. All
-# three default to empty, so a bare `docker build` still succeeds; it just
-# produces an image that declines to say what it is. See
+# revision cannot be discovered inside the build — it has to be passed in.
+# BUILD_DATE and VCS_REF default to empty, and an image built without them
+# declines to say when and from what; VERSION is required by the builder-tree
+# stage above, and here it only stamps the label. See
 # docs/operator-guide/container-deployment.md for the stamping build command.
 ARG BUILD_DATE=""
 ARG VCS_REF=""

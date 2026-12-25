@@ -38,6 +38,7 @@ from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
 from particles.config import get_config, register_reset_hook, sqlite_file_path
+from particles.db import close_to_others
 
 log = logging.getLogger(__name__)
 
@@ -137,8 +138,10 @@ def _write_state(path: Path, tokens: float, now: float) -> None:
 
 def _admit_shared(path: Path, cost: int, rate: int) -> bool:
     """Spend from the bucket file under its lock; ``True`` when the spend went through."""
+    lock = f"{path}.lock"
+    close_to_others(lock)
     try:
-        with FileLock(str(path) + ".lock", timeout=_LOCK_TIMEOUT_SECONDS):
+        with FileLock(lock, timeout=_LOCK_TIMEOUT_SECONDS, mode=0o600):
             now = time.time()
             tokens, ok = _spend(_read_state(path), cost, rate, now)
             _write_state(path, tokens - cost if ok else tokens, now)

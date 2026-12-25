@@ -28,7 +28,6 @@ from __future__ import annotations
 import hashlib
 import re
 import uuid
-from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -55,20 +54,25 @@ from particles.core.schema import (
 )
 from particles.core.scoring.confidence import CalibrationSource
 from particles.core.status import Status, StatusReason
+from particles.extraction.components import assemble_prompt
 from particles.extraction.general import CandidateParticle, ExtractionResult
 from particles.ingest.duplicate_suppression import JUDGMENT_RETIREMENTS
 from particles.ingest.pipeline import _has_update_signal as _real_update_signal
 from particles.ingest.pipeline import update_decided_by
 from particles.ingest.update_supersession import (
+    SourceInterval,
     SubjectIndex,
     candidate_subject_names,
     is_extractor_asserted,
     is_reconcilable,
+    observation_interval,
     own_assertion_order,
     particle_subject_ids,
+    source_interval,
     update_order,
 )
 from particles.llm.breaker import PROBE_MAX_TOKENS
+from tests._session_capture import SESSION_LENGTH, harvested_after_start
 
 T0 = datetime(2026, 6, 1, tzinfo=UTC)
 
@@ -253,8 +257,18 @@ def _entry(
     contributors: list[ContributorRef] | None = None,
     tags: list[str] | None = None,
     deposited_by: str = "test",
+    captured: datetime | None = None,
 ) -> tuple[CorpusEntry, str]:
-    snap = Snapshot(content_hash="0" * 64, content_published_at=published, author_id=author)
+    # A session harvested an hour after it began, unless a test says otherwise:
+    # a harness claim is dated by that span.
+    if captured is None:
+        captured = (published or T0) + timedelta(hours=1)
+    snap = Snapshot(
+        content_hash="0" * 64,
+        content_published_at=published,
+        captured_at=captured,
+        author_id=author,
+    )
     entry = CorpusEntry(
         uri_r=uri,
         source_type=source_type,
@@ -325,6 +339,139 @@ class TestUpdateOrder:
             update={"contributors": [ContributorRef(id="github:alice", role="author", at=T0)]}
         )
         assert self._order(newer, {}, old=other) == 1
+
+
+class TestUpdateProbeTier:
+    """the probe tier of one qualifying pair, a pure rule."""
+
+    def test_a_restatement_is_last_whatever_its_dates(self) -> None:
+        from particles.operations.reconcile import update_probe_tier
+
+        for gap in (None, 0.0, 1000.0):
+            assert update_probe_tier(0.95, gap, restatement_ceiling=0.95, min_gap_hours=24) == 2
+        assert update_probe_tier(0.97, None, restatement_ceiling=0.95, min_gap_hours=0) == 2
+
+    def test_the_gap_tier_demotes_only_when_on_and_the_gap_is_known(self) -> None:
+        from particles.operations.reconcile import update_probe_tier
+
+        assert update_probe_tier(0.8, 2.0, restatement_ceiling=0.95, min_gap_hours=24) == 1
+        assert update_probe_tier(0.8, 24.0, restatement_ceiling=0.95, min_gap_hours=24) == 0
+        assert update_probe_tier(0.8, 2.0, restatement_ceiling=0.95, min_gap_hours=0) == 0
+        assert update_probe_tier(0.8, None, restatement_ceiling=0.95, min_gap_hours=24) == 0
+
+
+class TestSessionIntervals:
+    """a session claim is dated by a span, and only spans that are apart are ordered."""
+
+    A, B = "claude-code://session/a", "claude-code://session/b"
+
+    def _order(self, new_kw: dict[str, Any], old_kw: dict[str, Any]) -> Any:
+        ne, ns = _entry(uri=self.B, **new_kw)
+        oe, os_ = _entry(uri=self.A, **old_kw)
+        return update_order(_p(), ne, ns, _p(), oe, os_)
+
+    def test_overlapping_sessions_are_not_ordered_either_way(self) -> None:
+        # B starts 18 seconds after A; both run for hours. The start says
+        # nothing about which claim was said later.
+        a = {"published": T0, "captured": T0 + timedelta(hours=10)}
+        b = {"published": T0 + timedelta(seconds=18), "captured": T0 + timedelta(hours=10)}
+        assert self._order(b, a) is None
+        assert self._order(a, b) is None
+
+    def test_a_long_session_overlaps_one_begun_days_later(self) -> None:
+        resumed = {"published": T0, "captured": T0 + timedelta(days=9)}
+        later = {"published": T0 + timedelta(days=4), "captured": T0 + timedelta(days=4, hours=2)}
+        assert self._order(later, resumed) is None
+        assert self._order(resumed, later) is None
+
+    def test_sessions_that_are_apart_are_ordered_by_the_later_one(self) -> None:
+        first = {"published": T0, "captured": T0 + timedelta(hours=2)}
+        second = {"published": T0 + timedelta(hours=3), "captured": T0 + timedelta(hours=5)}
+        assert self._order(second, first) == 1
+        assert self._order(first, second) == -1
+
+    def test_a_session_that_begins_as_the_other_is_captured_is_not_ordered(self) -> None:
+        first = {"published": T0, "captured": T0 + timedelta(hours=2)}
+        second = {"published": T0 + timedelta(hours=2), "captured": T0 + timedelta(hours=5)}
+        assert self._order(second, first) is None
+        assert self._order(first, second) is None
+
+    def test_a_start_of_day_date_can_only_refuse(self) -> None:
+        # `memory redate` wrote midnight on older snapshots: earlier than the
+        # true start, so the span is wider, never narrower.
+        day = T0 + timedelta(days=3)
+        exact = {"published": day + timedelta(hours=20), "captured": day + timedelta(hours=22)}
+        midnight = {"published": day, "captured": day + timedelta(hours=22)}
+        earlier = {"published": day + timedelta(hours=1), "captured": day + timedelta(hours=3)}
+        assert self._order(exact, earlier) == 1
+        assert self._order(midnight, earlier) is None
+
+    def test_a_content_date_after_the_capture_is_undated(self) -> None:
+        forged = {"published": T0 + timedelta(days=30), "captured": T0 + timedelta(days=1)}
+        honest = {"published": T0, "captured": T0 + timedelta(hours=1)}
+        assert observation_interval(*_first(_entry(uri=self.B, **forged))) is None
+        assert self._order(forged, honest) is None
+        assert self._order(honest, forged) is None
+
+    def test_any_other_source_is_an_instant_whenever_it_was_captured(self) -> None:
+        # Two pages of one site, both fetched today: the content dates decide.
+        page = {
+            "source_type": "WEB_PAGE",
+            "captured": T0 + timedelta(days=400),
+            "author": "site:writer",
+        }
+        ne, ns = _entry(uri="https://example.org/b", published=T0 + timedelta(days=1), **page)
+        oe, os_ = _entry(uri="https://example.org/a", published=T0, **page)
+        assert update_order(_p(), ne, ns, _p(), oe, os_) == 1
+        assert update_order(_p(), oe, os_, _p(), ne, ns) == -1
+        at = observation_interval(*_first((ne, ns)))
+        assert at is not None and at.begins == at.ends == T0 + timedelta(days=1)
+
+    def test_a_restated_claim_is_dated_by_its_latest_beginning_and_end(self) -> None:
+        old, old_snap = _entry(uri=self.A, published=T0, captured=T0 + timedelta(hours=2))
+        again, again_snap = _entry(
+            uri="claude-code://session/c",
+            published=T0 + timedelta(days=5),
+            captured=T0 + timedelta(days=5, hours=1),
+        )
+        claim = _p().model_copy(
+            update={
+                "provenance": [
+                    ProvenanceRef(
+                        type=ProvenanceRefType.SOURCE,
+                        corpus_entry_id=e.entry_id,
+                        snapshot_id=snap,
+                    )
+                    for e, snap in ((old, old_snap), (again, again_snap))
+                ]
+            }
+        )
+        entries: dict[str, CorpusEntry | None] = {old.entry_id: old, again.entry_id: again}
+        latest = source_interval(claim, entries)
+        assert latest == SourceInterval(T0 + timedelta(days=5), T0 + timedelta(days=5, hours=1))
+        # A ref whose entry is not at hand is skipped; none dated is no date.
+        assert source_interval(claim, {old.entry_id: old}) == SourceInterval(
+            T0, T0 + timedelta(hours=2)
+        )
+        assert source_interval(claim, {}) is None
+
+        # A session between the two observations: older than the restatement,
+        # though it began after the claim's first observation.
+        between, between_snap = _entry(
+            uri=self.B, published=T0 + timedelta(days=2), captured=T0 + timedelta(days=2, hours=1)
+        )
+        assert update_order(_p(), between, between_snap, claim, old, old_snap) == 1
+        assert (
+            update_order(
+                _p(), between, between_snap, claim, old, old_snap, existing_interval=latest
+            )
+            == -1
+        )
+
+
+def _first(pair: tuple[CorpusEntry, str]) -> tuple[CorpusEntry, Snapshot]:
+    entry, _ = pair
+    return entry, entry.snapshots[0]
 
 
 class TestRuleFileLineage:
@@ -484,11 +631,10 @@ class TestProjectLineage:
         )
         assert update_order(_p(), new, ns, _p(), old, os_) == 1
 
-    def test_a_web_authority_is_left_alone(self) -> None:
-        old, os_ = _entry(uri="https://example.org/a", source_type="WEB_PAGE", tags=[])
-        new, ns = _entry(
-            uri="https://example.org/b", source_type="WEB_PAGE", published=self.LATER, tags=[]
-        )
+    def test_one_authors_web_pages_need_no_project(self) -> None:
+        page = {"source_type": "WEB_PAGE", "tags": [], "author": "site:writer"}
+        old, os_ = _entry(uri="https://example.org/a", **page)
+        new, ns = _entry(uri="https://example.org/b", published=self.LATER, **page)
         assert update_order(_p(), new, ns, _p(), old, os_) == 1
 
 
@@ -740,24 +886,25 @@ def _asked_on_passages(probe: AsyncMock, earlier: str, later: str) -> None:
 
 
 @pytest.fixture
-def bow() -> Generator[AsyncMock, None, None]:
-    """A bag-of-words encoder, and both probes scripted; yields the update probe."""
-    from particles import embeddings as ep
+def bow(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """A bag-of-words encoder, and both probes scripted; returns the update probe.
 
-    original = ep._embedding_model
-    ep.set_embedding_model(_BagOfWords())  # type: ignore[arg-type]
+    Every patch goes through ``monkeypatch``, never ``unittest.mock.patch``
+    around a ``yield``. Tests using this fixture re-patch the same seams with
+    ``monkeypatch``, and an autouse fixture creates ``monkeypatch`` before this
+    one, so a ``patch`` context here would exit first and ``monkeypatch`` would
+    then restore the scripted mock it had saved, leaving it installed for every
+    later test on the worker. One undo stack restores in order.
+    """
+    from particles import embeddings as ep
+    from particles.ingest import pipeline
+
+    monkeypatch.setattr(ep, "_embedding_model", _BagOfWords())
+    monkeypatch.setattr(ep, "_offline_load_failed", False)
     update_probe = AsyncMock(side_effect=_updates)
-    try:
-        with (
-            patch(
-                "particles.ingest.pipeline._has_contradiction_signal",
-                AsyncMock(side_effect=_contradicts),
-            ),
-            patch("particles.ingest.pipeline._has_update_signal", update_probe),
-        ):
-            yield update_probe
-    finally:
-        ep.set_embedding_model(original)
+    monkeypatch.setattr(pipeline, "_has_contradiction_signal", AsyncMock(side_effect=_contradicts))
+    monkeypatch.setattr(pipeline, "_has_update_signal", update_probe)
+    return update_probe
 
 
 async def _say(
@@ -771,6 +918,7 @@ async def _say(
     author: str | None = None,
     tags: list[str] | None = None,
     deposited_by: str = "operator",
+    length: timedelta = SESSION_LENGTH,
 ) -> list[Particle]:
     from particles.corpus.deposit import deposit_text_versioned
     from particles.ingest.pipeline import extract_snapshot
@@ -788,6 +936,7 @@ async def _say(
         tags=[PROJECT] if tags is None else tags,
         deposited_by=deposited_by,
     )
+    await harvested_after_start(session, snapshot_id, after=length)
     if author is not None:
         # No deposit path stamps a snapshot author for a harvest (
         # a harvest's principal is read from its depositor), so the test writes
@@ -835,6 +984,28 @@ class TestPipeline:
         assert old.status is Status.PROVENANCE_STALE
         assert old.status_reason is StatusReason.SUPERSEDED_BY_UPDATE
         assert new.status is Status.ACTIVE and new.supersedes == old.id
+
+    async def test_overlapping_sessions_are_not_settled_by_their_starts(
+        self, db_session: Any, bow: AsyncMock
+    ) -> None:
+        """the session that started later can hold the earlier statement.
+
+        Two sessions a day apart at their starts, both still open a week on.
+        Rung 2.5 cannot order them, so the update question is not asked and
+        neither claim is retired as replaced; the pair is left to the
+        contradiction reading and rung 3.
+        """
+        ex = _OneClaim()
+        await _say(db_session, ex, BOSTON, day=1, length=timedelta(days=8))
+        [record] = await _say(db_session, ex, DENVER, day=2, length=timedelta(days=7))
+        [old] = await _by_content(db_session, BOSTON)
+        [new] = await _by_content(db_session, DENVER)
+        bow.assert_not_awaited()
+        assert old.status is Status.ACTIVE
+        assert new.supersedes is None
+        assert new.status_reason is not StatusReason.SUPERSEDED_BY_UPDATE
+        # The scripted contradiction probe confirms the pair, so it is held for review.
+        assert record.status is Status.INCONSISTENCY
 
     async def test_an_out_of_order_older_claim_is_stored_demoted(
         self, db_session: Any, bow: None
@@ -1496,7 +1667,7 @@ class TestToolTurns:
         assert mark_tool_turns(text) == (text, 0)
 
     def test_the_rule_rides_only_a_source_that_has_one(self) -> None:
-        from particles.extraction.general import _build_extract_prompt
+        from particles.extraction.general import extract_prompt_components
         from particles.extraction.tool_turns import TOOL_TURN_RULE
 
         flags: dict[str, bool] = {
@@ -1504,8 +1675,10 @@ class TestToolTurns:
             "modality_enabled": False,
             "polarity_enabled": False,
         }
-        assert TOOL_TURN_RULE not in _build_extract_prompt(**flags)
-        assert TOOL_TURN_RULE in _build_extract_prompt(**flags, tool_turns_present=True)
+        assert TOOL_TURN_RULE not in assemble_prompt(extract_prompt_components(**flags))
+        assert TOOL_TURN_RULE in assemble_prompt(
+            extract_prompt_components(**flags, tool_turns_present=True)
+        )
 
 
 class TestPersonaFolding:
@@ -1895,6 +2068,66 @@ class TestSweep:
         assert uncapped["cap_reached"] is False
         assert uncapped["not_reached"] == 0
 
+    async def test_a_same_day_pair_waits_behind_dated_apart_pairs_when_the_gap_tier_is_on(
+        self, db_session: Any, bow: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """with the gap tier on, the pair observed closest goes after the rest.
+
+        Boston (day 1), Denver (day 9) and Lisbon (day 20) give three pairs at
+        one cosine. A 10-day gap puts Boston-Denver in tier 1, so a cap of two
+        asks the two pairs dated further apart and leaves it, and the run says
+        which tier each count belongs to.
+        """
+        from particles.config import get_config
+        from particles.operations import reconcile as reconcile_mod
+
+        monkeypatch.setattr(get_config().reconciliation.update_supersession, "enabled", False)
+        ex = _OneClaim()
+        await _say(db_session, ex, BOSTON, day=1)
+        await _say(db_session, ex, DENVER, day=9)
+        await _say(db_session, ex, LISBON, day=20)
+        monkeypatch.setattr(get_config().reconciliation.update_supersession, "enabled", True)
+        monkeypatch.setattr(get_config().consolidation, "max_update_probes", 2)
+        monkeypatch.setattr(get_config().consolidation, "update_probe_min_gap_hours", 240.0)
+        asked: list[frozenset[str]] = []
+
+        async def record(earlier: str, later: str, contexts: Any = None) -> SlotVerdict:
+            asked.append(frozenset((earlier, later)))
+            return await _updates(earlier, later)
+
+        _stub_sweep_slot(monkeypatch, reconcile_mod, record)
+
+        summary = await reconcile_mod.reconcile_updates(db_session, dry_run=True)
+        assert set(asked) == {frozenset((BOSTON, LISBON)), frozenset((DENVER, LISBON))}
+        assert summary["tier_pairs"] == {"0": 2, "1": 1, "2": 0}
+        assert summary["tier_probed"] == {"0": 2, "1": 0, "2": 0}
+        assert summary["tier_not_reached"] == {"0": 0, "1": 1, "2": 0}
+        assert summary["ordering"] == reconcile_mod.UPDATE_PROBE_ORDER
+
+    async def test_the_gap_tier_is_off_by_default_and_the_ceiling_puts_restatements_last(
+        self, db_session: Any, bow: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Off by default, no pair is tier 1; at a ceiling of 0 every pair is a restatement."""
+        from particles.config import get_config
+        from particles.operations import reconcile as reconcile_mod
+
+        assert get_config().consolidation.update_probe_min_gap_hours == 0
+        assert get_config().consolidation.update_probe_restatement_ceiling == 0.95
+        monkeypatch.setattr(get_config().reconciliation.update_supersession, "enabled", False)
+        ex = _OneClaim()
+        await _say(db_session, ex, BOSTON, day=1)
+        await _say(db_session, ex, DENVER, day=9)
+        await _say(db_session, ex, LISBON, day=20)
+        monkeypatch.setattr(get_config().reconciliation.update_supersession, "enabled", True)
+
+        default = await reconcile_mod.reconcile_updates(db_session, dry_run=True)
+        assert default["tier_pairs"]["1"] == 0
+        assert sum(default["tier_pairs"].values()) == default["candidate_pairs"] == 3
+
+        monkeypatch.setattr(get_config().consolidation, "update_probe_restatement_ceiling", 0.0)
+        restated = await reconcile_mod.reconcile_updates(db_session, dry_run=True)
+        assert restated["tier_pairs"] == {"0": 0, "1": 0, "2": 3}
+
     async def test_a_restated_value_is_dated_by_its_latest_observation(
         self, db_session: Any, bow: None
     ) -> None:
@@ -1955,6 +2188,64 @@ class TestSweep:
         for claim in (generic, instance):
             [p] = await _by_content(db_session, claim)
             assert p.status is Status.ACTIVE
+
+    async def test_the_gather_counts_what_attribution_declined(
+        self, db_session: Any, bow: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """a pair only the regime clause refuses is counted, not dropped silently.
+
+        The owner's store probed nothing for 13 nights once every cross-entry
+        pair failed the ``multi`` attribution clause, and the run record held
+        a zero that read as a quiet night.
+        """
+        from particles.config import get_config
+        from particles.operations import reconcile as reconcile_mod
+
+        monkeypatch.setattr(get_config().reconciliation.update_supersession, "enabled", False)
+        ex = _OneClaim()
+        await _say(db_session, ex, BOSTON, day=1)
+        await _say(db_session, ex, DENVER, day=9)
+        monkeypatch.setattr(get_config().reconciliation.update_supersession, "enabled", True)
+
+        single = await reconcile_mod.reconcile_updates(db_session, dry_run=True)
+        assert single["gathered_pairs"] == 1
+        assert single["order_declined"] == 0
+        assert single["attribution_declined"] == 0
+        assert single["candidate_pairs"] == 1
+
+        monkeypatch.setattr(get_config().reconciliation, "store_mode", "multi")
+        multi = await reconcile_mod.reconcile_updates(db_session, dry_run=True)
+        assert multi["gathered_pairs"] == 1
+        assert multi["order_declined"] == 1
+        assert multi["attribution_declined"] == 1
+        assert multi["candidate_pairs"] == 0
+        assert multi["probed"] == 0
+
+    async def test_a_lineage_refusal_is_not_counted_as_attribution(
+        self, db_session: Any, bow: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A pair the lineage check refuses in either regime is ``order_declined`` only."""
+        from particles.config import get_config
+        from particles.operations import reconcile as reconcile_mod
+
+        monkeypatch.setattr(get_config().reconciliation.update_supersession, "enabled", False)
+        ex = _OneClaim()
+        await _say(db_session, ex, BOSTON, day=1)
+        await _say(
+            db_session,
+            ex,
+            DENVER,
+            day=9,
+            uri="https://people.example/profile",
+            source_type=SourceType.WEB_PAGE,
+        )
+        monkeypatch.setattr(get_config().reconciliation.update_supersession, "enabled", True)
+        monkeypatch.setattr(get_config().reconciliation, "store_mode", "multi")
+
+        summary = await reconcile_mod.reconcile_updates(db_session, dry_run=True)
+        assert summary["gathered_pairs"] == 1
+        assert summary["order_declined"] == 1
+        assert summary["attribution_declined"] == 0
 
 
 LISBON = "The user's home city is Lisbon."
@@ -2984,4 +3275,21 @@ def test_a_session_never_joins_a_web_publisher_named_session():
     webpage, ws = _entry(uri="http://session/new", tags=[PROJECT], published=T0 + timedelta(days=1))
     assert update_order(_p(), webpage, ws, _p(), old, os_) is None
     prior_web, ps = _entry(uri="http://session/prior", tags=[PROJECT])
-    assert update_order(_p(), webpage, ws, _p(), prior_web, ps) == 1
+    assert update_order(_p(), webpage, ws, _p(), prior_web, ps) is None
+
+
+@pytest.mark.parametrize("source_type", ["WEB_PAGE", "LOCAL_MARKDOWN", "CONVERSATION", "RSS_ITEM"])
+@pytest.mark.parametrize(
+    "root", ["https://example.org", "http://example.org:8080", "file:///notes", "urn:x", "ftp://h"]
+)
+def test_two_entries_that_name_nobody_are_never_ordered(root: str, source_type: str) -> None:
+    """RC18: whatever the scheme, a location is no principal; a recorded author is one."""
+    older, os_ = _entry(uri=f"{root}/a", source_type=source_type)
+    later = T0 + timedelta(days=1)
+    newer, ns = _entry(uri=f"{root}/b", source_type=source_type, published=later)
+    assert update_order(_p(), newer, ns, _p(), older, os_) is None
+    assert update_order(_p(), older, os_, _p(), newer, ns) is None
+
+    older, os_ = _entry(uri=f"{root}/a", source_type=source_type, author="site:one")
+    newer, ns = _entry(uri=f"{root}/b", source_type=source_type, published=later, author="site:one")
+    assert update_order(_p(), newer, ns, _p(), older, os_) == 1

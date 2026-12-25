@@ -960,6 +960,7 @@ async def _benchmark_rot(  # noqa: PLR0913 — mirrors the CLI options
         run_rot_benchmark,
     )
     from particles.config import get_config
+    from particles.llm import render_usage_line, track_usage
     from particles.operations.curation import rulings_path
 
     cfg = get_config().benchmark_rot
@@ -1006,25 +1007,32 @@ async def _benchmark_rot(  # noqa: PLR0913 — mirrors the CLI options
     elif arm == "probe":
         _refuse_without_key(purposes=("semantic_lint",))
 
-    try:
-        report = await run_rot_benchmark(
-            arm=arm,
-            seeds=effective_seeds,
-            days=effective_days,
-            checkpoints=checkpoints,
-            top_k=top_k,
-            trust_policy=trust_policy,
-            work_dir=store_dir,
-            keep_stores=store_dir is not None,
-            cache_dir=cache_dir,
-            attribute=attribute,
-            progress=_progress_line,
-            real_pairs=rulings_file,
-            profile=profile,
-        )
-    except RotArmError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(1) from exc
+    # Measured usage: what the providers reported, printed on
+    # stderr however the run ends (a paid run that fails part-way has still
+    # spent) and recorded on the report beside the estimate above.
+    with track_usage() as usage:
+        try:
+            report = await run_rot_benchmark(
+                arm=arm,
+                seeds=effective_seeds,
+                days=effective_days,
+                checkpoints=checkpoints,
+                top_k=top_k,
+                trust_policy=trust_policy,
+                work_dir=store_dir,
+                keep_stores=store_dir is not None,
+                cache_dir=cache_dir,
+                attribute=attribute,
+                progress=_progress_line,
+                real_pairs=rulings_file,
+                profile=profile,
+            )
+        except RotArmError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(1) from exc
+        finally:
+            _progress_line(render_usage_line(usage.snapshot()))
+    report.llm_usage = usage.snapshot()
 
     rendered = (
         report.model_dump_json(indent=2) if output_format is _Format.json else render_report(report)

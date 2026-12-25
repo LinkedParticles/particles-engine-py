@@ -326,9 +326,9 @@ def test_every_retract_route_holds_the_store_writer_lock(
     real = db.write_lock
 
     @asynccontextmanager
-    async def _recording(store: str = "default") -> AsyncIterator[None]:
+    async def _recording(store: str = "default", *, bounded: bool = False) -> AsyncIterator[None]:
         taken.append(store)
-        async with real(store):
+        async with real(store, bounded=bounded):
             yield
 
     monkeypatch.setattr(db, "write_lock", _recording)

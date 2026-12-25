@@ -61,7 +61,7 @@ _CLAIMS = {
 }
 
 
-async def _no_aliases(qid: str) -> list[str]:
+async def _no_aliases(qid: str, **_: object) -> list[str]:
     # A fresh list per call: the authority appends the extracted name to it.
     return []
 

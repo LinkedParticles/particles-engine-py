@@ -35,13 +35,13 @@ from particles.db import session_scope
 from particles.ingest.conflict_plan import source_entry_id
 from particles.ingest.retirement_cap import WINNER_ENTRY_KEY
 from particles.ingest.second_reading import source_name
+from particles.operations.lineage import successor_particle
 from particles.operations.query.observer_scope import filter_visible
 from particles.render.markdown import RetirementSource, render_retirement_notice
 from particles.store.event_store import OperatorEventRow, OperatorEventType
 from particles.store.particle_store import (
     REPLACEMENT_DEMOTIONS,
     get_particles_by_ids,
-    get_superseding_particle,
 )
 
 #: The command the section points at for the sources it does not list.
@@ -161,7 +161,7 @@ async def gather_retirement_sources(
         record = latest[claim.id]
         winner = particles.get(record.winner_id) if record.winner_id else None
         if winner is None:
-            winner = await get_superseding_particle(session, claim.id)
+            winner = await successor_particle(session, claim.id)
         entry_id = record.winner_entry_id or (
             source_entry_id(winner) if winner is not None else None
         )

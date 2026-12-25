@@ -437,10 +437,15 @@ process. Configure them under `daemon` in `config.yaml`:
 | Consolidation tick | always in daemon mode | `daemon.consolidation_tick_minutes` (default 60) |
 | Inbox watcher | `inbox.file_path` is set | `inbox.poll_interval_seconds` (default 30) |
 | Web-clipper watcher | `daemon.web_clipper_dir` is set | `daemon.web_clipper_poll_minutes` (default 5) |
+| Store metrics | `observability.enabled` is true | `daemon.store_metrics_minutes` (default 15; 0 turns it off) |
 
 The tick calls the consolidation operation with `--if-due` semantics, so
 `consolidation.min_interval_hours` (default 20) remains the real cadence and
-ticking hourly is harmless. **Pending extraction rides consolidation pass 1**,
+ticking hourly is harmless. That interval counts from the last run's
+completion, so the start moves earlier each day; set `consolidation.run_at`
+and `consolidation.time_zone` to run at a set time instead, with a catch-up
+soon after the host wakes when it slept through it (see
+[A set time of day](scheduled-consolidation.md#a-set-time-of-day-with-catch-up)). **Pending extraction rides consolidation pass 1**,
 exactly as it does under cron; there is deliberately no second extract-drain
 loop, because a second periodic writer is the shape daemon mode exists to
 remove.

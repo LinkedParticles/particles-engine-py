@@ -21,8 +21,17 @@ import { openDepositSheet } from "./deposit";
 import { CurationFeed } from "./feed";
 import { renderGraphView } from "./graphView";
 import { renderQueryView } from "./queryView";
-import { Route, RouteName, currentRoute, navigate, onRouteChange, routeHash } from "./router";
-import { loadReviewerId, loadSettings } from "./settings";
+import {
+  Route,
+  RouteName,
+  currentRoute,
+  navigate,
+  onRouteChange,
+  parseHash,
+  routeHash,
+  takeAsked,
+} from "./router";
+import { loadReviewerId, loadSettings, requestPersistentStorage } from "./settings";
 import { renderSettings } from "./settingsView";
 import { applyTheme } from "./theme";
 
@@ -146,6 +155,7 @@ class WebUiApp {
 
   private renderRoute(route?: Route): void {
     let r = route ?? currentRoute();
+    const asked = takeAsked();
     if (r.name !== "settings" && !this.client.isConfigured()) {
       // Fail-closed: no credential, no calls — settings is the app until one
       // is saved. replaceState rather than a push: every route
@@ -163,13 +173,13 @@ class WebUiApp {
     const view = this.freshView();
     switch (r.name) {
       case "curate":
-        this.showFeed(view);
+        this.showFeed(view, r.params.get("card") ?? undefined);
         break;
       case "query":
         renderQueryView(view, this.viewDeps(), r.params);
         break;
       case "browse":
-        renderGraphView(view, this.viewDeps(), r.params);
+        renderGraphView(view, { ...this.viewDeps(), asked }, r.params);
         break;
       case "settings":
         this.showSettings(view);
@@ -184,23 +194,37 @@ class WebUiApp {
     };
   }
 
-  private showFeed(view: HTMLElement): void {
+  /**
+   * `cardKey` is the `card` param of `#/curate?card=<key>`: the one card a
+   * link from another view (a conflict in Browse) asks the feed to open.
+   */
+  private showFeed(view: HTMLElement, cardKey?: string): void {
     // The feed persists across route switches so a slow queue build survives
     // navigating away (it re-attaches to each fresh view container).
+    const deps = {
+      client: this.client,
+      reviewerId: this.reviewerId,
+      onNeedsSettings: () => this.goto(routeHash("settings")),
+      // The linked card is handled (or is not open): the address goes back to
+      // the plain feed, so the tab and a reload do not ask for it again.
+      // replaceState fires no hashchange, and none is wanted.
+      onLinkedDone: () => {
+        this.lastHash.curate = routeHash("curate");
+        if (this.returnTo && parseHash(this.returnTo).name === "curate") {
+          this.returnTo = routeHash("curate");
+        }
+        if (currentRoute().name === "curate") {
+          window.history.replaceState(null, "", routeHash("curate"));
+          this.renderNav("curate");
+        }
+      },
+    };
     if (!this.feed) {
-      this.feed = new CurationFeed(view, {
-        client: this.client,
-        reviewerId: this.reviewerId,
-        onNeedsSettings: () => this.goto(routeHash("settings")),
-      });
+      this.feed = new CurationFeed(view, deps);
     } else {
-      this.feed.updateDeps({
-        client: this.client,
-        reviewerId: this.reviewerId,
-        onNeedsSettings: () => this.goto(routeHash("settings")),
-      });
+      this.feed.updateDeps(deps);
     }
-    this.feed.attach(view);
+    this.feed.attach(view, cardKey);
   }
 
   // --- Settings (the #/settings route) ------------------------
@@ -314,6 +338,9 @@ function bootstrap(): void {
   if (!window.location.hash) navigate("curate");
   new WebUiApp(root).start();
   showBuildInfo();
+  // A key saved before saving asked for persistent storage asks at each
+  // start instead: the browser answers once and remembers.
+  if (loadSettings().bearerToken) void requestPersistentStorage();
 
   // Register the app-shell service worker (cache shell only, never API — see
   // public/service-worker.js). Best-effort: a failure here never blocks the app.

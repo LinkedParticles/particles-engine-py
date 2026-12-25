@@ -34,12 +34,14 @@ import logging
 from collections import deque
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
-from sqlalchemy import DateTime, Float, Index, String, UniqueConstraint, delete, or_, select
+from sqlalchemy import DateTime, Float, Index, String, UniqueConstraint, delete, func, or_, select
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
+from particles.core.open_enum import is_unrecognised, known_values
 from particles.core.schema import ParticleRelation, RelationCreatedBy, RelationType
 from particles.core.stance import STANCE_KINDS
 from particles.db import Base
@@ -164,6 +166,10 @@ def is_verdict_link(created_by: str | None) -> bool:
         kind = RelationCreatedBy(created_by)
     except ValueError:
         return False
+    if is_unrecognised(kind):
+        # The least-credited creator: an edge this SDK cannot attribute adds no
+        # corroboration and counts as no one's gesture.
+        return True
     return RELATION_EVENT_SITE[kind] is RelationEventSite.CREATE_RELATION_VERDICT
 
 
@@ -400,8 +406,92 @@ async def get_co_evidential_group(
     return visited
 
 
+async def get_co_evidential_parts(
+    session: AsyncSession, particle_id: str, min_confidence: float = 0.0
+) -> list[frozenset[str]]:
+    """``particle_id``'s CO_EVIDENTIAL group, split where only a verdict link joins it.
+
+    The group is :func:`get_co_evidential_group`'s, under the same
+    ``min_confidence`` gate. It is cut into the parts that links an operator
+    or an extractor made (any ``created_by`` that is not a model verdict,
+    :func:`is_verdict_link`) hold together; a member joined to the rest only
+    by a verdict link is a part of its own. A group with no verdict link is
+    one part. A query merges confidence within each part and never across a
+    verdict link, until decides how a judge-made link may count as
+    corroboration.
+    """
+    from particles.core.equivalence import effective_equivalence
+
+    visited: set[str] = {particle_id}
+    queue: deque[str] = deque([particle_id])
+    held: list[tuple[str, str]] = []
+    while queue:
+        current = queue.popleft()
+        result = await session.execute(
+            select(ParticleRelationRow).where(
+                or_(
+                    ParticleRelationRow.particle_a == current,
+                    ParticleRelationRow.particle_b == current,
+                ),
+                ParticleRelationRow.relation_type == RelationType.CO_EVIDENTIAL.value,
+            )
+        )
+        for row in result.scalars():
+            if effective_equivalence(row.confidence) < min_confidence:
+                continue
+            neighbour = row.particle_b if row.particle_a == current else row.particle_a
+            if not is_verdict_link(row.created_by):
+                held.append((row.particle_a, row.particle_b))
+            if neighbour not in visited:
+                visited.add(neighbour)
+                queue.append(neighbour)
+    return split_parts(visited, held)
+
+
+def split_parts(members: set[str], held: list[tuple[str, str]]) -> list[frozenset[str]]:
+    """The connected parts of ``members`` under the ``held`` edges, in id order."""
+    parent = {m: m for m in members}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in held:
+        if a in parent and b in parent:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)
+    parts: dict[str, set[str]] = {}
+    for m in members:
+        parts.setdefault(find(m), set()).add(m)
+    return sorted((frozenset(p) for p in parts.values()), key=min)
+
+
+async def count_unrecognised_relation_members(session: AsyncSession) -> dict[tuple[str, str], int]:
+    """``{(field, value): count}`` for relation kinds and creators this SDK does not know.
+
+    The relation half of lint's ``UNRECOGNISED_ENUM_MEMBER`` census.
+    """
+    out: dict[tuple[str, str], int] = {}
+    columns: list[tuple[str, Any, type[StrEnum]]] = [
+        ("relation_type", ParticleRelationRow.relation_type, RelationType),
+        ("created_by", ParticleRelationRow.created_by, RelationCreatedBy),
+    ]
+    for name, column, enum in columns:
+        result = await session.execute(
+            select(column, func.count()).where(column.not_in(known_values(enum))).group_by(column)
+        )
+        for value, count in result.all():
+            out[(name, str(value))] = int(count)
+    return out
+
+
 async def remove_particle_from_relations(session: AsyncSession, particle_id: str) -> int:
-    """Delete every *non-stance* relation incident to ``particle_id``.
+    """Delete every relation of a known *non-stance* kind incident to ``particle_id``.
+
+    An edge of a kind this SDK does not know is kept, like a stance edge.
 
     Returns the deletion count.
 
@@ -418,14 +508,16 @@ async def remove_particle_from_relations(session: AsyncSession, particle_id: str
     with no lint signal. The dangling edge is excluded from the distribution
     (an endpoint is no longer ACTIVE) but remains inspectable for stance-lint.
     """
-    stance_kind_values = [k.value for k in STANCE_KINDS]
+    # Named positively: an edge of a kind this SDK does not know may be a role
+    # marker like a stance's, so it is kept rather than deleted.
+    deletable = [k.value for k in RelationType if k not in STANCE_KINDS]
     result: CursorResult[None] = await session.execute(  # type: ignore[assignment]
         delete(ParticleRelationRow).where(
             or_(
                 ParticleRelationRow.particle_a == particle_id,
                 ParticleRelationRow.particle_b == particle_id,
             ),
-            ParticleRelationRow.relation_type.not_in(stance_kind_values),
+            ParticleRelationRow.relation_type.in_(deletable),
         )
     )
     await session.flush()

@@ -35,6 +35,7 @@ from particles.core.provisional import (
     choose_local,
     mints_provisional,
 )
+from particles.core.record_id import is_record_id_name
 from particles.core.schema import ExternalRef, Subject
 from particles.extraction.registry import infer_domain
 from particles.ingest.authorities import (
@@ -75,6 +76,23 @@ from particles.store.subject_store import (
 )
 
 log = logging.getLogger(__name__)
+
+
+class RecordIdSubjectError(ValueError):
+    """A subject name that is a record id or short commit hash, never a Subject.
+
+    Raised by :func:`resolve_subject` for a deliberately named subject (an
+    operator assignment, a subject change, a split's new name). The list
+    resolvers skip such a name instead, keeping the belief.
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"{name!r} is an id (a record id or a short commit hash), not a subject "
+            "name. To relate two beliefs, link them (particles links add)."
+        )
+        self.name = name
+
 
 #: Actor on the ``SUBJECT_ALIASED`` event a recorded persona form carries.
 PERSONA_FOLD_ACTOR = "persona-fold"
@@ -463,7 +481,13 @@ async def resolve_subject(
     ``answers`` replays a :func:`prefetch_subjects` lookup instead of asking
     the live authorities; the ledger answers that prefetch kept are written
     first.
+
+    Raises:
+        RecordIdSubjectError: ``name`` is a particle or corpus-entry id
+            (:func:`~particles.core.record_id.is_record_id_name`).
     """
+    if is_record_id_name(name):
+        raise RecordIdSubjectError(name.strip())
     if answers is not None and answers.ledger:
         await record_deferred(session, answers.ledger)
     persona = _persona_fold(name, source_type, source_tags)
@@ -817,6 +841,15 @@ def _recognize_qualified(
     return None
 
 
+def recognizes_qualified(name: str, context: RecognizeContext) -> bool:
+    """Whether a contextual authority recognizes a qualified name. Pure, no store read.
+
+    A name none recognizes resolves to no Subject, so a caller that only shows
+    what a resolution would link leaves it out.
+    """
+    return _recognize_qualified(name, context) is not None
+
+
 async def find_existing_qualified(
     session: AsyncSession, name: str, context: RecognizeContext
 ) -> Subject | None:
@@ -868,8 +901,12 @@ async def resolve_qualified_subject(
             source_type=None,
         )
         return existing
+    # a work identity is minted under its canonical spelling
+    # (``Owner/repo#N``), whichever spelling first reached it.
+    canonical_name_in = getattr(auth, "canonical_name_in", None)
+    canonical = canonical_name_in(name, context) if callable(canonical_name_in) else name.strip()
     subject = Subject(
-        canonical_name=name.strip(),
+        canonical_name=str(canonical),
         external_ids=[ref],
         subject_class=auth.subject_class_for(context),
         created_at=datetime.now(UTC),
@@ -907,10 +944,18 @@ async def resolve_subjects(
 
     ``answers`` (from :func:`prefetch_subjects`) replaces the live lookups, so
     a caller holding the store's writer lock makes no network or model call.
+
+    A name that is a particle or corpus-entry id is skipped, like a blank one:
+    the belief keeps its other subjects. The Extract pipeline strips such names
+    from the candidate first (``strip_record_id_subjects``), so its positional
+    zip with ``names`` stays aligned.
     """
     ids: list[str] = []
     for name in names:
         if not name.strip():
+            continue
+        if is_record_id_name(name):
+            log.debug("Skipped record-id subject name %r", name)
             continue
         context = (qualified or {}).get(name)
         if context is not None:
@@ -965,7 +1010,7 @@ async def prefetch_subjects(
     answers = LiveAnswers() if answers is None else answers
     known: list[str] = []
     for name in names:
-        if not name.strip():
+        if not name.strip() or is_record_id_name(name):
             continue
         persona = _persona_fold(name, source_type, source_tags)
         folded = name.strip() if persona is None else persona
@@ -1062,6 +1107,8 @@ async def split_subject_resolving(
         ValueError: ``new_external_id`` is malformed, neither identity field was
             given, or the resolver returned the source Subject (nothing to split).
     """
+    if new_name is not None and is_record_id_name(new_name):
+        raise RecordIdSubjectError(new_name.strip())
     if gathered is None:
         gathered = await gather_split_target(
             session, new_name=new_name, new_external_id=new_external_id

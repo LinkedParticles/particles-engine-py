@@ -58,7 +58,7 @@ from particles.core.conflict_resolution import (
 from particles.core.observer_scope import PairPrecondition
 from particles.core.past_value import records_past_value
 from particles.core.schema import CorpusEntry, Particle, ProvenanceRefType
-from particles.ingest.update_supersession import update_order
+from particles.ingest.update_supersession import source_interval, update_order
 
 
 class PairRole(Enum):
@@ -340,10 +340,16 @@ def write_order(selections: Sequence[PairSelection]) -> list[int]:
     return first + rest
 
 
-def first_source_ref_entry_id(particle: Particle) -> str | None:
-    """The corpus entry of ``particle``'s first SOURCE ref, the one rung 2.5 dates it by."""
-    ref = next((r for r in particle.provenance if r.type is ProvenanceRefType.SOURCE), None)
-    return ref.corpus_entry_id if ref is not None else None
+def source_ref_entry_ids(particle: Particle) -> list[str]:
+    """The corpus entries of ``particle``'s SOURCE refs, in order, each once.
+
+    Rung 2.5 dates a claim by its latest observation, so it reads them all.
+    """
+    seen: dict[str, None] = {}
+    for ref in particle.provenance:
+        if ref.type is ProvenanceRefType.SOURCE and ref.corpus_entry_id:
+            seen.setdefault(ref.corpus_entry_id)
+    return list(seen)
 
 
 def plan_update_extras(
@@ -407,6 +413,8 @@ def plan_update_extras(
             other,
             entries.get(ref.corpus_entry_id),
             ref.snapshot_id,
+            # The extra's latest observation, as on every other route.
+            existing_interval=source_interval(other, entries),
         )
         if order is not None and other.id in revision:
             order = 1

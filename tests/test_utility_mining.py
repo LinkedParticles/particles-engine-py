@@ -25,10 +25,12 @@ from particles.operations.utility_mining import (
     _credit_matched,
     extract_action_lines,
     head_and_tail,
+    judge_sessions,
     literal_evidence,
     literal_tokens,
     match_literal,
-    mine_session,
+    plan_session_mine,
+    record_session_mine,
     session_id_from_uri,
 )
 
@@ -53,6 +55,21 @@ def _belief(pid: str, content: str) -> Particle:
             ProvenanceRef(type=ProvenanceRefType.SOURCE, corpus_entry_id="e1", snapshot_id="s1")
         ],
     )
+
+
+async def _mine_one(
+    session: Any,
+    session_id: str,
+    transcript: str,
+    shown: list[Particle],
+    *,
+    latency_tolerant: bool = False,
+    **plan: Any,
+) -> Any:
+    """Plan, judge and record one session's mine, the steps consolidation pools."""
+    mine = await plan_session_mine(session, session_id, transcript, shown, **plan)
+    (replies,) = await judge_sessions([mine], latency_tolerant=latency_tolerant)
+    return await record_session_mine(session, mine, replies)
 
 
 class TestLiteralMatching:
@@ -133,7 +150,7 @@ async def test_behavioural_matcher_degrades_on_provider_error(db_session: object
         get_config().utility.mining.behavioural_matching = True
         actives = [_belief("p-soft", "Prefer general mechanisms over per-genre defaults")]
         # A guideline with no literal token → only the behavioural tier could match it.
-        result = await mine_session(db_session, "sess-e", _TRANSCRIPT, actives)  # type: ignore[arg-type]
+        result = await _mine_one(db_session, "sess-e", _TRANSCRIPT, actives)  # type: ignore[arg-type]
         assert result.literal == 0
         assert result.behavioural == 0
         assert result.behavioural_calls == 0  # the failed call is not counted
@@ -152,7 +169,7 @@ async def test_with_the_judge_off_a_literal_match_records_nothing(db_session: ob
         _belief("p-commit", "Every commit needs `git commit -s`"),
         _belief("p-none", "Unrelated trivia about `xyzzy-plugh`"),
     ]
-    result = await mine_session(db_session, "sess-1", _TRANSCRIPT, actives)  # type: ignore[arg-type]
+    result = await _mine_one(db_session, "sess-1", _TRANSCRIPT, actives)  # type: ignore[arg-type]
     assert (result.literal, result.behavioural, result.behavioural_calls) == (0, 0, 0)
     assert result.literal_nominated == 1
     assert result.candidates == 2
@@ -204,7 +221,7 @@ class TestTheRuling:
         """Unit test 3."""
         prompts = self._judge(monkeypatch, reply)
         actives = [_belief("p-commit", "Every commit needs `git commit -s`")]
-        result = await mine_session(db_session, "sess-r", _TRANSCRIPT, actives)  # type: ignore[arg-type]
+        result = await _mine_one(db_session, "sess-r", _TRANSCRIPT, actives)  # type: ignore[arg-type]
         assert len(prompts) == 1
         assert "only touch the topic" in prompts[0]
         assert result.literal_nominated == 1
@@ -223,7 +240,7 @@ class TestTheRuling:
         assert transcript.index("git commit -s") > 6000
 
         actives = [_belief("p-commit", "Every commit needs `git commit -s`")]
-        await mine_session(db_session, "sess-late", transcript, actives)  # type: ignore[arg-type]
+        await _mine_one(db_session, "sess-late", transcript, actives)  # type: ignore[arg-type]
 
         (prompt,) = prompts
         assert "git commit -s -m x" in prompt
@@ -249,7 +266,7 @@ class TestTheRuling:
         lines = [f"[tool: Read — /repo/src/module_{i:04d}.py]" for i in range(300)]
         transcript = "\n".join(lines) + "\n"
         actives = [_belief("p-soft", "Prefer general mechanisms over per-genre defaults")]
-        await mine_session(db_session, "sess-ht", transcript, actives)  # type: ignore[arg-type]
+        await _mine_one(db_session, "sess-ht", transcript, actives)  # type: ignore[arg-type]
 
         (prompt,) = prompts
         assert "module_0000" in prompt  # the head
@@ -278,7 +295,7 @@ async def test_behavioural_matcher_threads_response_schema(db_session: object) -
     try:
         get_config().utility.mining.behavioural_matching = True
         actives = [_belief("p-soft", "Prefer general mechanisms over per-genre defaults")]
-        result = await mine_session(db_session, "sess-s", _TRANSCRIPT, actives)  # type: ignore[arg-type]
+        result = await _mine_one(db_session, "sess-s", _TRANSCRIPT, actives)  # type: ignore[arg-type]
         assert result.behavioural == 1
         assert captured["response_schema"] == {"type": "array", "items": {"type": "integer"}}
     finally:
@@ -310,7 +327,7 @@ async def test_budget_override_caps_calls_and_reports_truncation(db_session: obj
             _belief("p-soft1", "Prefer general mechanisms over per-genre defaults"),
             _belief("p-soft2", "Keep the surface thin over the operation"),
         ]
-        result = await mine_session(
+        result = await _mine_one(
             db_session,  # type: ignore[arg-type]
             "sess-budget",
             _TRANSCRIPT,
@@ -344,7 +361,7 @@ async def test_zero_budget_makes_no_calls_and_credits_nothing(
             _belief("p-commit", "Every commit needs `git commit -s`"),
             _belief("p-soft", "Prefer general mechanisms over per-genre defaults"),
         ]
-        result = await mine_session(
+        result = await _mine_one(
             db_session,  # type: ignore[arg-type]
             "sess-zero",
             _TRANSCRIPT,
@@ -374,7 +391,7 @@ async def test_behavioural_matching_override_forces_literal_only(db_session: obj
     try:
         get_config().utility.mining.behavioural_matching = True
         actives = [_belief("p-soft", "Prefer general mechanisms over per-genre defaults")]
-        result = await mine_session(
+        result = await _mine_one(
             db_session,  # type: ignore[arg-type]
             "sess-o",
             _TRANSCRIPT,
@@ -555,7 +572,7 @@ class TestBehaviouralPrefilter:
             _belief("p-near", "Keep the surface thin over the operation"),
         ]
         with caplog.at_level("INFO", logger="particles.operations.utility_mining"):
-            result = await mine_session(
+            result = await _mine_one(
                 db_session,  # type: ignore[arg-type]
                 "sess-nomodel",
                 _TRANSCRIPT,
@@ -568,7 +585,7 @@ class TestBehaviouralPrefilter:
         assert "arbitrary order" in caplog.text
 
     @pytest.mark.asyncio
-    async def test_mine_session_discloses_prefiltered_count(
+    async def test_a_mine_discloses_prefiltered_count(
         self, db_session: object, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import numpy as np
@@ -594,7 +611,7 @@ class TestBehaviouralPrefilter:
         get_config().utility.mining.behavioural_matching = True
         get_config().utility.mining.behavioural_candidate_limit = 1
 
-        result = await mine_session(
+        result = await _mine_one(
             db_session,  # type: ignore[arg-type]
             "sess-pf",
             _TRANSCRIPT,
@@ -638,7 +655,7 @@ async def test_behavioural_matcher_batches_when_latency_tolerant(db_session: obj
         actives = [
             _belief(f"p-soft-{i}", f"Prefer general mechanism number {i}") for i in range(32)
         ]
-        result = await mine_session(
+        result = await _mine_one(
             db_session,  # type: ignore[arg-type]
             "sess-batch",
             _TRANSCRIPT,
@@ -670,7 +687,7 @@ async def test_behavioural_batch_dead_request_does_not_spend_budget(db_session: 
         actives = [
             _belief(f"p-soft-{i}", f"Prefer general mechanism number {i}") for i in range(32)
         ]
-        result = await mine_session(
+        result = await _mine_one(
             db_session,  # type: ignore[arg-type]
             "sess-batch-partial",
             _TRANSCRIPT,
@@ -717,7 +734,7 @@ async def test_behavioural_matcher_goes_sequential_under_a_spent_batch_wait_budg
             _belief(f"p-soft-{i}", f"Prefer general mechanism number {i}") for i in range(32)
         ]
         with batch_wait_budget(budget):
-            result = await mine_session(
+            result = await _mine_one(
                 db_session,  # type: ignore[arg-type]
                 "sess-budget-spent",
                 _TRANSCRIPT,

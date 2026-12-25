@@ -57,10 +57,16 @@ def mcp_serve_cmd(
     from particles.egress import UncoveredEventLoop
 
     # One import edge into `particles.mcp`, the one the acyclic contract pins.
-    from particles.mcp import bind_project
+    from particles.mcp import bind_project, bind_session
     from particles.mcp import main as serve_main
 
     _check_codex_mcp_pin(codex_store, codex_destination)
+    if codex_destination is None:
+        # Served rows carry Claude Code's session id; a Codex registration
+        # supplies none, so no exposure follows from its rows.
+        from particles.api.cli._claude_code import harness_session_id
+
+        bind_session(harness_session_id())
     if project_observer is not None:
         if project_observer != "cwd":
             typer.echo("Error: --project-observer accepts only `cwd`.", err=True)

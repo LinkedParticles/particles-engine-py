@@ -400,6 +400,11 @@ async def test_resolve_links_postgres_to_postgresql() -> None:
             "particles.ingest.authorities.wikidata.find_by_external_ref",
             AsyncMock(return_value=None),
         ),
+        patch(
+            "particles.ingest.authorities.wikidata.get_class_entries",
+            AsyncMock(return_value={}),
+        ),
+        patch("particles.ingest.authorities.wikidata.put_class_entry", AsyncMock()),
     ):
         resolution = await wikidata.WikidataAuthority().resolve(
             MagicMock(), "Postgres", particle_content=None, domain=None
@@ -511,9 +516,74 @@ async def test_aliases_puts_label_first_then_unique_aliases() -> None:
         "action": "wbgetentities",
         "ids": "Q28865",
         "props": "labels|aliases",
-        "languages": "en",
+        "languages": "en|mul",
         "format": "json",
     }
+
+
+async def test_aliases_falls_back_to_the_mul_label() -> None:
+    # Q1574163 (2026-12-15): Wikidata holds the item's label under the
+    # language-neutral "mul" code only, and its one English alias is
+    # "2004 Mario vs. Donkey Kong". The English-only read made that alias the
+    # canonical name.
+    client = _mock_client(
+        _json_response(
+            {
+                "entities": {
+                    "Q1574163": {
+                        "labels": {"mul": {"value": "Mario vs. Donkey Kong"}},
+                        "aliases": {
+                            "en": [{"value": "2004 Mario vs. Donkey Kong"}],
+                            "mul": [
+                                {"value": "Mario vs Donkey Kong"},
+                                {"value": "Mario vs. Donkey Kong"},  # repeats the label
+                            ],
+                        },
+                    }
+                }
+            }
+        )
+    )
+
+    with patch("particles.ingest.authorities.wikidata.particles_client", return_value=client):
+        aliases = await wikidata._wikidata_aliases("Q1574163")
+
+    assert aliases == [
+        "Mario vs. Donkey Kong",
+        "2004 Mario vs. Donkey Kong",
+        "Mario vs Donkey Kong",
+    ]
+
+
+async def test_english_label_wins_over_mul() -> None:
+    client = _mock_client(
+        _json_response(
+            {
+                "entities": {
+                    "Q2": {
+                        "labels": {"mul": {"value": "Erde"}, "en": {"value": "Earth"}},
+                        "aliases": {},
+                    }
+                }
+            }
+        )
+    )
+
+    with patch("particles.ingest.authorities.wikidata.particles_client", return_value=client):
+        assert await wikidata._wikidata_aliases("Q2") == ["Earth", "Erde"]
+
+
+async def test_unlabelled_item_puts_the_given_name_first() -> None:
+    client = _mock_client(
+        _json_response(
+            {"entities": {"Q1": {"labels": {}, "aliases": {"en": [{"value": "universe"}]}}}}
+        )
+    )
+
+    with patch("particles.ingest.authorities.wikidata.particles_client", return_value=client):
+        aliases = await wikidata._wikidata_aliases("Q1", unlabelled_name="the cosmos")
+
+    assert aliases == ["the cosmos", "universe"]
 
 
 async def test_aliases_without_english_label_keeps_aliases() -> None:
@@ -580,6 +650,11 @@ async def test_resolve_builds_resolution_from_search_and_aliases() -> None:
             "particles.ingest.authorities.wikidata.find_by_external_ref",
             AsyncMock(return_value=None),
         ),
+        patch(
+            "particles.ingest.authorities.wikidata.get_class_entries",
+            AsyncMock(return_value={}),
+        ),
+        patch("particles.ingest.authorities.wikidata.put_class_entry", AsyncMock()) as put,
     ):
         resolution = await wikidata.WikidataAuthority().resolve(
             MagicMock(), "python3", particle_content=None, domain=None
@@ -594,6 +669,11 @@ async def test_resolve_builds_resolution_from_search_and_aliases() -> None:
     assert resolution.external_ref.id == "Q28865"
     assert resolution.external_ref.uri == "https://www.wikidata.org/wiki/Q28865"
     assert client.stream.call_count == 2
+    # The alias call also asked for the item's statements, and the adoption
+    # wrote its class-cache row: no instance-of here, so none.
+    assert "claims" in client.stream.call_args_list[1].kwargs["params"]["props"]
+    entry = put.await_args.args[1]
+    assert (entry.qid, entry.classes) == ("Q28865", ())
 
 
 # ---------------------------------------------------------------------------

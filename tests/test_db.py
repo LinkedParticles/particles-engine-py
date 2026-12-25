@@ -332,6 +332,91 @@ def test_write_lock_serializes_concurrent_writers(
     ), order
 
 
+def test_write_lock_bounds_the_in_process_wait(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A bounded writer queued behind a long in-process holder times out.
+
+    The in-process ``asyncio.Lock`` wait had no bound, so an operator write
+    queued behind a consolidation pass that held the lock for minutes waited
+    until the pass let go, and the client saw a hang. The holder keeps the lock,
+    and it is free for the next writer once the holder leaves.
+    """
+    import asyncio
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/t.db")
+    monkeypatch.setenv("PARTICLES_WRITE_LOCK_TIMEOUT_SECONDS", "0.05")
+    reset_config()
+
+    async def main() -> None:
+        entered = asyncio.Event()
+        leave = asyncio.Event()
+
+        async def holder() -> None:
+            async with db.write_lock():
+                entered.set()
+                await leave.wait()
+
+        task = asyncio.create_task(holder())
+        await entered.wait()
+        with pytest.raises(db.WriteLockTimeout, match="in this process"):
+            async with db.write_lock(bounded=True):
+                pass
+        # A write session, the operator verbs' shape, is bounded too.
+        with pytest.raises(db.WriteLockTimeout, match="in this process"):
+            async with db.session_scope(write=True):
+                pass
+        assert db.write_lock_held()  # the timed-out waiters took nothing from the holder
+        leave.set()
+        await task
+        async with db.write_lock(bounded=True):  # and left nothing behind
+            assert db._file_write_locks["default"].is_locked
+
+    asyncio.run(main())
+    assert not db.write_lock_held()
+
+
+@pytest.mark.parametrize(
+    ("timeout", "bounded"),
+    [("0.05", False), ("-1", True)],
+    ids=["unbounded-writer", "negative-timeout"],
+)
+def test_write_lock_queues_past_the_timeout_when_not_bounded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, timeout: str, bounded: bool
+) -> None:
+    """A background writer, or any writer under a negative timeout, waits its turn.
+
+    A background writer must not drop work it already paid for (an
+    extraction's LLM calls) because another in-process writer held the lock
+    past the timeout; and a negative timeout means no limit, as filelock reads
+    it.
+    """
+    import asyncio
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/t.db")
+    monkeypatch.setenv("PARTICLES_WRITE_LOCK_TIMEOUT_SECONDS", timeout)
+    reset_config()
+    order: list[str] = []
+
+    async def main() -> None:
+        entered = asyncio.Event()
+
+        async def holder() -> None:
+            async with db.write_lock():
+                entered.set()
+                await asyncio.sleep(0.15)  # longer than the 0.05 s timeout
+                order.append("holder")
+
+        task = asyncio.create_task(holder())
+        await entered.wait()
+        async with db.write_lock(bounded=bounded):
+            order.append("waiter")
+        await task
+
+    asyncio.run(main())
+    assert order == ["holder", "waiter"]
+
+
 def test_write_lock_translates_filelock_timeout(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

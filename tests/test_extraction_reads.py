@@ -85,6 +85,8 @@ async def test_an_append_only_snapshot_is_planned_as_its_tail(db_session: AsyncS
     # A transcript writes less per character than the documents the rate was
     # fitted on (audit.estimate_output_scale_by_source_type).
     assert call.density == get_config().audit.estimate_output_scale_by_source_type["CONVERSATION"]
+    # A transcript never asks Wikidata, so no call of it reaches the judge.
+    assert not call.resolves_subjects
 
 
 @pytest.mark.asyncio
@@ -127,6 +129,7 @@ async def test_carried_chunks_and_the_call_cap_make_no_call(db_session: AsyncSes
     assert len(capped.calls) == 1
     assert capped.capped == len(uncapped.calls) - 1
     assert capped.calls[0].density == 1.0
+    assert all(call.resolves_subjects for call in uncapped.calls)
 
 
 @pytest.mark.asyncio

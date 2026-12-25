@@ -343,12 +343,12 @@ _SECRET = "audit8-log-secret-7f3e2a"
 
 def test_the_logs_signal_carries_no_exception_text_when_a_logger_provider_exports() -> None:
     """With an exporting LoggerProvider, a logged exception ships no message or stacktrace."""
-    pytest.importorskip("opentelemetry.sdk._logs")
+    pytest.importorskip("opentelemetry.sdk.logs")
     pytest.importorskip("opentelemetry.instrumentation.logging")
-    from opentelemetry._logs import set_logger_provider
     from opentelemetry.instrumentation.logging import LoggingInstrumentor
-    from opentelemetry.sdk._logs import LoggerProvider
-    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    from opentelemetry.logs import set_logger_provider
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
     from particles.observability import setup as setup_mod
 

@@ -394,12 +394,15 @@ async def _lens_adopt(name: str) -> None:
 
     async with session_scope() as session:
         try:
-            await adopt_lens(session, name)
+            lens = await adopt_lens(session, name)
         except ValueError as exc:
             terminal_echo(str(exc), err=True)
             raise typer.Exit(code=1) from exc
         await session.commit()
-    terminal_echo(f"Adopted lens {name!r}. Local trust rules still override it per key.")
+    terminal_echo(
+        f"Adopted lens {name!r} v{lens.version} (publisher: {lens.publisher or 'none'}, corpus "
+        f"entry {lens.corpus_entry_id or 'none'}). Local trust rules still override it per key."
+    )
 
 
 @lens_app.command("unadopt")

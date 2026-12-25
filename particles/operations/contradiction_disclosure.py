@@ -74,9 +74,10 @@ from particles.core.contradiction_disclosure import (
     select_under_cap,
 )
 from particles.core.observer_scope import GLOBAL_SCOPE, BeliefScope, share_an_observer
+from particles.core.open_enum import is_unrecognised
 from particles.core.schema import Particle, ProvenanceRefType
 from particles.core.status import Status, StatusReason, validate_transition
-from particles.corpus.store import get_entry, get_entry_currency, get_snapshot
+from particles.corpus.store import get_entry, get_entry_currency, get_ref_snapshot
 from particles.db import store_of
 from particles.extraction.registry import infer_domain
 from particles.ingest.second_reading import (
@@ -92,6 +93,7 @@ from particles.operations._quarantine import (
     conflict_under_lock,
     gather_held_search,
     hold_behind,
+    probe_held_search,
     restore_held_claim,
 )
 from particles.operations.lint.contradictions import RereadOutcome, reread_stale_pairs
@@ -144,6 +146,9 @@ class DisclosureReport(BaseModel):
     cap: int = 0
     #: Open census records after the pass.
     open_records: int = 0
+    #: Open records the lapse sweep left alone because a member was retired
+    #: for a reason this SDK does not know.
+    held_unrecognised: int = 0
     #: The re-reading of pairs confirmed under an earlier instruction:
     #: ``read``, ``confirmed``, ``withdrawn``, ``failed``, ``deferred``.
     reread: dict[str, int] = Field(default_factory=dict)
@@ -359,7 +364,7 @@ async def _origins(session: AsyncSession, particles: Iterable[Particle]) -> dict
             out[p.id] = _Origin(NoteLabel("agent assertion", "unknown"), None, None, None, None)
             continue
         entry = await get_entry(session, ref.corpus_entry_id)
-        snapshot = await get_snapshot(session, ref.snapshot_id) if ref.snapshot_id else None
+        snapshot = await get_ref_snapshot(session, ref)
         when = (snapshot.content_published_at or snapshot.captured_at) if snapshot else None
         name = "unknown"
         if entry is not None and entry.uri_r:
@@ -537,7 +542,10 @@ async def _reread_open_records(session: AsyncSession, budget: int) -> RereadOutc
     ids = sorted({pid for p in pairs for pid in (p.a, p.b)})
     loaded = await get_particles_by_ids(session, ids) if ids else {}
     live = {pid: p for pid, p in loaded.items() if p.status is Status.ACTIVE}
-    outcome = await reread_stale_pairs(session, pairs, live, budget=budget)
+    # Pass 3b runs only inside a consolidation run, whose census already sends
+    # its probes as a batch: nobody waits on these readings either, so they
+    # go as one set at the batch rate.
+    outcome = await reread_stale_pairs(session, pairs, live, budget=budget, latency_tolerant=True)
     if outcome.read:
         log.info(
             "contradiction disclosure: re-read %d pair(s) under a revised instruction; "
@@ -577,6 +585,9 @@ class ExtractRereadOutcome:
     withdrawn: int = 0
     failed: int = 0
     deferred: int = 0
+    #: Contradiction probes asked about the claim nearest a withdrawn record's
+    #: newcomer: model calls beside the readings, outside their budget.
+    neighbour_probes: int = 0
 
     def payload(self) -> dict[str, int]:
         return {
@@ -585,6 +596,7 @@ class ExtractRereadOutcome:
             "withdrawn": self.withdrawn,
             "failed": self.failed,
             "deferred": self.deferred,
+            "neighbour_probes": self.neighbour_probes,
         }
 
 
@@ -664,6 +676,12 @@ async def _reread_extract_records(session: AsyncSession, budget: int) -> Extract
             out.confirmed += 1
         else:
             out.withdrawn += 1
+            if search is not None and search.nearest is not None:
+                # The withdrawal returns B only past the claim the search chose
+                # next; ask the probe about it here, before the lock, or B is held
+                # behind that claim unasked and the next night's reading moves it on.
+                reading.search = await probe_held_search(b, search)
+                out.neighbour_probes += int(reading.search.asked)
         out.readings.append(reading)
     if out.read or out.deferred:
         log.info(
@@ -695,7 +713,10 @@ async def _apply_extract_reading(
     reconciled it while it was held. So before it is restored, the §6.6
     search runs again under the lock; a claim it chooses keeps the newcomer
     quarantined behind a new record naming that claim, and the payload names
-    the record as ``held_behind`` (security review 2026-10-31-3, AF1).
+    the record as ``held_behind`` (security review 2026-10-31-3, AF1). The
+    one exception is the claim the probe was asked about before the lock,
+    when it found no contradiction (``_quarantine.probe_held_search``); the
+    payload's ``neighbour_probe`` names that claim and the answer.
     """
     record = await get_particle(session, r.record.id)
     if record is None or record.status is not Status.INCONSISTENCY:
@@ -711,14 +732,23 @@ async def _apply_extract_reading(
         search = r.search or await gather_held_search(
             session, newcomer, exclude=(r.a.id, record.id)
         )
+        if search.nearest is not None and search.asked:
+            restored["neighbour_probe"] = {
+                "id": search.nearest.id,
+                "contradicts": search.probe,
+                "decided_by": search.decided_by,
+            }
         conflict = await conflict_under_lock(session, newcomer, search)
         if conflict is not None:
             held_behind = await hold_behind(session, newcomer, conflict)
-            restored = {"held_behind": held_behind.id}
+            restored["held_behind"] = held_behind.id
+            # The claim it is held behind, which may not be the one the probe was
+            # asked about: a claim committed during the pass can be nearer now.
+            restored["held_behind_partner"] = conflict.id
             refs.extend((conflict.id, held_behind.id))
         else:
             key, landed = await restore_held_claim(session, newcomer)
-            restored = {key: landed}
+            restored[key] = landed
             refs.append(landed)
     payload: dict[str, Any] = {
         "record_id": record.id,
@@ -793,15 +823,22 @@ async def run_disclosure(
             for p in pairs
         ]
 
-    async with db.write_lock(store_of(session)):
-        # -- 0b. extract-time records the re-reading settled --
-        for reading in extract_rereads.readings:
+    # -- 0b. extract-time records the re-reading settled ------
+    # One short write transaction per reading, never one lock over them all:
+    # each reading re-runs the held-claim search under the lock, which takes
+    # seconds on a large store, and a run that settles hundreds of readings
+    # held the writer lock for minutes while every operator write waited
+    # behind it. Each reading re-reads its record first, so applying them one
+    # commit at a time is the same as applying them together.
+    for reading in extract_rereads.readings:
+        async with db.write_transaction(session):
             closed = await _apply_extract_reading(session, reading)
-            if closed is not None:
-                report.closed.append(closed)
-                touched |= {reading.a.id, reading.b.id}
-                touched |= {closed[k] for k in ("successor", "folded_into") if k in closed}
+        if closed is not None:
+            report.closed.append(closed)
+            touched |= {reading.a.id, reading.b.id}
+            touched |= {closed[k] for k in ("successor", "folded_into") if k in closed}
 
+    async with db.write_lock(store_of(session)):
         open_records, states = await _record_states(session)
 
         # -- 1. lapse sweep ------------------------------------------------
@@ -832,6 +869,15 @@ async def run_disclosure(
         for record, sides in open_records:
             pairs = census_pairs(record)
             member_states = {pid: member_state(pid) for p in pairs for pid in (p.a, p.b)}
+            if any(
+                (m := view.particles.get(pid)) is not None and is_unrecognised(m.status_reason)
+                for pid in member_states
+            ):
+                # A reason this SDK cannot read never closes a disclosure: the
+                # record stays open for an SDK that knows it.
+                report.held_unrecognised += 1
+                still_open.append((record, sides))
+                continue
             decision = decide_lapse(pairs, member_states, survivors, rereads.verdicts)
             match decision.action:
                 case LapseAction.KEEP:
@@ -926,7 +972,13 @@ async def run_disclosure(
                     origin_of[pair.key] = record.id
                     existing.append(pair)
         new_pairs = [p for p in kept if p.key not in origin_of]
-        groups = group_pairs([*existing, *new_pairs])
+        # a group holding a confirmed contradiction goes first; a
+        # group of changes the update question settled follows, oldest first,
+        # so a disclosed change never displaces a contradiction under the cap.
+        groups = sorted(
+            group_pairs([*existing, *new_pairs]),
+            key=lambda group: all(p.is_update for p in group),
+        )
         is_new = [not any(p.key in origin_of for p in group) for group in groups]
         opened_idx, waiting_idx = select_under_cap(is_new, cap=cfg.max_per_run)
         for index in waiting_idx:

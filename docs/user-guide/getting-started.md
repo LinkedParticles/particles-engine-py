@@ -151,6 +151,58 @@ particles export logseq ./my-graph
 See [Exporting](exporting.md) for the dry-run / cache / synthesis
 options each exporter supports.
 
+## Environment variables
+
+Settings live in `config.yaml`: the file `PARTICLES_CONFIG` names, else
+`~/.particles/config.yaml`, else the compiled-in defaults. Secrets never go in
+that file. They come from the environment:
+
+| Variable | Set it where | What it holds |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | Where extraction runs (the engine, when you use one) | The model provider's key |
+| `PARTICLES_CONFIG` | Anywhere | The path of the `config.yaml` to read |
+| `PARTICLES_API_KEY` | The engine | The operator key the engine expects. Unset, the engine serves reads only |
+| `PARTICLES_ENGINE_TOKEN` | A client | The key a client sends to an engine, as the value itself |
+| `PARTICLES_ENGINE_TOKEN_FILE` | A client | The path of a file holding that key |
+
+A client is anything that talks to an engine over HTTP: the CLI with
+`engine.base_url` set, the Claude Code hooks and MCP server, and the
+[git remote helper](git-remote.md). The [operator guide](../operator-guide/configuration.md)
+lists the rest of the secrets.
+
+### The engine token: a value or a file
+
+A client needs a token when the engine asks for one. A keyed engine refuses
+every write without one, and also every read when
+`api.require_auth_for_reads` is set (answered with `401`). An engine on your own
+machine with no key set serves reads without a token.
+
+Set one of the two variables, never both. Both set is an error, and the client
+stops rather than send no key.
+
+- **`PARTICLES_ENGINE_TOKEN_FILE`** for anything long-lived: your shell profile,
+  a hook, a server. The key stays out of the environment, so child processes,
+  process listings and shell history never see it. The file is checked on every
+  read: it must be an absolute path to a regular file (not a link), owned by
+  you and readable by you alone (mode `0600`), in a directory you own that no
+  one else can write, and hold the key on one line of at most 4 KiB. Windows
+  cannot check file modes, so use `PARTICLES_ENGINE_TOKEN` there.
+- **`PARTICLES_ENGINE_TOKEN`** for a single command, or where a secret store
+  already injects environment variables (a CI job, a container secret).
+
+An empty variable counts as unset. Give each client a key of its own, minted on
+the engine's host, so you can revoke one without the others:
+
+```bash
+particles engine keys create --role reader --principal git-remote --output ~/git-remote.key
+```
+
+`--role reader` reads only, `agent` also writes as itself, and `operator` acts
+with the operator's authority. Copy the file to the client, keep it at mode
+`0600`, and point `PARTICLES_ENGINE_TOKEN_FILE` at it. Against an engine in a
+container, run the command with `docker compose exec`, as
+[Running in a container](../operator-guide/container-deployment.md) shows.
+
 ## What next
 
 - [Concepts](concepts.md): particle, subject, status, confidence,

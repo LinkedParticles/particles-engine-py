@@ -104,6 +104,14 @@ class OperatorEventType(StrEnum):
     # records each link's recovery tier and gate class. No particle is
     # superseded, so this event is the only trace of the change.
     SUBJECTS_RELINKED = "SUBJECTS_RELINKED"
+    # one subject link of one belief swapped or removed in place, or
+    # an Undo of such a write or of a per-belief relink. A PARTICLE ref for the
+    # belief and a SUBJECT ref per Subject removed or added; the payload carries
+    # the ordered link lists ``before`` / ``after``, ``removed`` / ``added``,
+    # the canonical ``names`` at the time, the structured subject before and
+    # after, and ``undoes`` (the event an Undo inverted). Not SUBJECT_LINK_REMOVED,
+    # which removes a Subject's external reference, not a belief's link.
+    PARTICLE_SUBJECT_CHANGED = "PARTICLE_SUBJECT_CHANGED"
     # a provisional Subject an agent principal minted widened to
     # every agent principal by a second principal's use (``principal``,
     # ``shared_by``), or accepted for everyone (``via``: ``OPERATOR`` for an
@@ -137,6 +145,12 @@ class OperatorEventType(StrEnum):
     # DEPOSIT_SUGGESTION_DISMISSED path instead.
     BELIEF_AFFIRMED = "BELIEF_AFFIRMED"
     CURATION_CARD_SNOOZED = "CURATION_CARD_SNOOZED"
+    # the owner retired a page of an ``unexamined_reliance``
+    # card's members: beliefs sessions kept being shown, none acted on and
+    # nobody had ruled on. Each member is RETRACTED (EXPLICIT_RETRACTION) and
+    # rides as a PARTICLE ref; the payload carries ``card_key``, the owner's
+    # ``reason`` and each member's exposure count (``exposure_sessions``).
+    UNEXAMINED_BELIEFS_RETIRED = "UNEXAMINED_BELIEFS_RETIRED"
     # one event per completed consolidation cycle (or interactive
     # audit — same payload shape, ``actor`` distinguishes ``memory-consolidate``
     # from ``audit``). System-emitted like CONFLICT_CANDIDATE_DROPPED; the
@@ -253,6 +267,14 @@ class OperatorEventType(StrEnum):
     # and ``snapshot_id``. Refs: each retired claim, then the corpus entry.
     # System-emitted, like ABSTRACTION_RETIRED; ``actor`` names the verb.
     CLAIMS_RETIRED = "CLAIMS_RETIRED"
+    # one event per pass that kept at least one claim the
+    # generation cascade would have retired, because the new text still
+    # states it. ``batch: true``; payload ``route`` (``still_stated``),
+    # ``carried_ids``, ``reasked_ids`` (the carried claims an earlier
+    # generation was already kept for), ``decided_by``, ``entry_id`` and
+    # ``snapshot_id``. Refs: each carried claim, then the corpus entry.
+    # System-emitted, like CLAIMS_RETIRED; ``actor`` names the verb.
+    CLAIMS_CARRIED = "CLAIMS_CARRIED"
     # one event per auto-merged exact-duplicate group. Carries the
     # survivor id, every superseded id, the content hash, and the config values in
     # force — this is both the audit trail and the input to the revert path (§5),
@@ -359,6 +381,11 @@ class OperatorEventType(StrEnum):
     # the count and the model in the payload (``filled``, ``model_id``); the
     # run record carries the other counts.
     EMBEDDING_BACKFILLED = "EMBEDDING_BACKFILLED"
+    # ``particles memory purge-questions`` removed the question
+    # text of served results older than a date. One event per run, no refs,
+    # the date and the count in the payload (``before``, ``removed``). The
+    # served rows themselves are never removed by it.
+    SERVED_QUESTIONS_PURGED = "SERVED_QUESTIONS_PURGED"
     # Retired with agent-side extraction (deprecated): nothing writes
     # these any more. They stay so the events already stored remain readable;
     # never reuse the names. ASKED recorded a Stop hook's ask, CONTINUED where
@@ -615,6 +642,63 @@ async def record_claims_retired(
     )
 
 
+async def record_claims_carried(
+    session: AsyncSession,
+    *,
+    actor: str,
+    route: str,
+    carried_ids: Sequence[str],
+    reasked_ids: Sequence[str],
+    decided_by: str,
+    reason: str,
+    entry_id: str,
+    snapshot_id: str,
+) -> OperatorEvent | None:
+    """Name the claims one pass kept that the generation cascade would have retired.
+
+    One ``CLAIMS_CARRIED`` event per pass, flushed with the refs it records,
+    so the caller commits both together. Writes nothing when the pass kept
+    nothing.
+
+    Args:
+        session: The session that appended the refs.
+        actor: The verb that ran the pass (``extract``, ...).
+        route: Which carrying path ran (``still_stated``).
+        carried_ids: The claims kept, in the order the pass kept them.
+        reasked_ids: The kept claims an earlier generation was already kept
+            for: asked again, of a text edited since.
+        decided_by: The stamp of the rung whose verdict kept them.
+        reason: A short sentence saying why the pass kept them.
+        entry_id: The corpus entry the pass worked on.
+        snapshot_id: The snapshot whose text states the claims.
+
+    Returns:
+        The persisted event, or ``None`` when ``carried_ids`` is empty.
+    """
+    ids = list(dict.fromkeys(carried_ids))
+    if not ids:
+        return None
+    kept = set(ids)
+    refs: list[tuple[EventRefKind, str]] = [(EventRefKind.PARTICLE, pid) for pid in ids]
+    refs.append((EventRefKind.CORPUS_ENTRY, entry_id))
+    return await record_event(
+        session,
+        actor=actor,
+        event_type=OperatorEventType.CLAIMS_CARRIED,
+        reason=reason,
+        refs=refs,
+        payload={
+            "batch": True,
+            "route": route,
+            "carried_ids": ids,
+            "reasked_ids": [pid for pid in dict.fromkeys(reasked_ids) if pid in kept],
+            "decided_by": decided_by,
+            "entry_id": entry_id,
+            "snapshot_id": snapshot_id,
+        },
+    )
+
+
 # ---------------------------------------------------------------------------
 # Read seam — shared by the CLI, HTTP, and MCP front-ends.
 # ---------------------------------------------------------------------------
@@ -781,6 +865,45 @@ async def list_events_since(
     result = await session.execute(stmt)
     rows = result.scalars().unique().all()
     return [_to_model(row, await _refs_for(session, row.event_id)) for row in rows]
+
+
+#: The events that record an owner's explicit retraction of a claim: a single
+#: retract, and a page of retired unexamined beliefs.
+EXPLICIT_RETRACTION_EVENTS: tuple[str, ...] = (
+    OperatorEventType.PARTICLE_RETRACTED.value,
+    OperatorEventType.UNEXAMINED_BELIEFS_RETIRED.value,
+)
+
+
+async def latest_retractions(
+    session: AsyncSession, particle_ids: Collection[str]
+) -> dict[str, tuple[datetime, str | None]]:
+    """When each named particle was last retracted, and the reason the event recorded.
+
+    Reads the explicit-retraction events that name the particles
+    (:data:`EXPLICIT_RETRACTION_EVENTS`); a particle no such event names is
+    absent.
+    """
+    ids = sorted(set(particle_ids))
+    out: dict[str, tuple[datetime, str | None]] = {}
+    # Read in chunks, so a large anchor cap never exceeds SQLite's limit on
+    # bound parameters.
+    for start in range(0, len(ids), 500):
+        stmt = (
+            select(
+                OperatorEventRefRow.ref_id, OperatorEventRow.occurred_at, OperatorEventRow.reason
+            )
+            .join(OperatorEventRefRow, OperatorEventRefRow.event_id == OperatorEventRow.event_id)
+            .where(
+                OperatorEventRow.event_type.in_(EXPLICIT_RETRACTION_EVENTS),
+                OperatorEventRefRow.ref_kind == EventRefKind.PARTICLE.value,
+                OperatorEventRefRow.ref_id.in_(ids[start : start + 500]),
+            )
+            .order_by(OperatorEventRow.occurred_at, OperatorEventRow.event_id)
+        )
+        for row in (await session.execute(stmt)).all():
+            out[row[0]] = (row[1], row[2])
+    return out
 
 
 async def list_particle_events(

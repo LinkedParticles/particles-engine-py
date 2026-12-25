@@ -49,6 +49,7 @@ READ_ONLY_POSTS = {
     ("POST", "/corpus/links/suggest"),
     ("POST", "/particles/contested-badges"),
     ("POST", "/memory/projection/{store}"),
+    ("POST", "/digest/{store}/loaded-status"),
 }
 
 #: Routes that write on one branch only, with a body that takes the write branch.
@@ -153,11 +154,25 @@ def test_no_read_or_branch_writer_takes_a_write_session() -> None:
     assert offenders == []
 
 
+def test_a_get_handler_writes_inline_only_for_a_key_that_can_write() -> None:
+    """A handler can open a write session itself, which the dependency walk cannot see (RC6)."""
+    offenders = []
+    for method, path, route in _routes():
+        source = inspect.getsource(route.endpoint)
+        if (
+            method == "GET"
+            and re.search(r"write=True|write_lock\(|write_transaction", source)
+            and "_records_served_read(principal)" not in source
+        ):
+            offenders.append(path)
+    assert offenders == []
+
+
 @pytest.mark.parametrize("key", sorted(READ_ONLY_POSTS))
 def test_a_read_post_handler_writes_nothing(key: tuple[str, str]) -> None:
     route = next(r for m, p, r in _routes() if (m, p) == key)
     source = inspect.getsource(route.endpoint)
-    assert not re.search(r"commit\(|write_transaction", source), key
+    assert not re.search(r"commit\(|write_transaction|write=True", source), key
 
 
 # --- behaviour on a keyless engine ----------------------------------------------
@@ -296,6 +311,10 @@ _READ_POST_BODIES: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {
     ("POST", "/query"): ("/query", {"question": "When does the deploy run?"}),
     ("POST", "/corpus/links/suggest"): ("/corpus/links/suggest", {}),
     ("POST", "/particles/contested-badges"): ("/particles/contested-badges", {"particle_ids": []}),
+    ("POST", "/digest/{store}/loaded-status"): (
+        "/digest/default/loaded-status",
+        {"particle_ids": ["abcd1234"]},
+    ),
     ("POST", "/memory/projection/{store}"): (
         "/memory/projection/default",
         {
@@ -329,6 +348,96 @@ def test_a_read_post_changes_no_table(
         assert _row_counts(cli_db) == before
     finally:
         embeddings.set_embedding_model(original)
+
+
+def _get_paths(particle_id: str) -> list[str]:
+    """Every gated ``GET`` route, with its path parameters filled in."""
+    return sorted(
+        _fill(path.replace("{particle_id}", particle_id).replace("{store}", "default"))
+        for method, path, route in _routes()
+        if method == "GET" and _first_gate(route) is not None
+    )
+
+
+@pytest.mark.parametrize("caller", ["keyless", "no-key", "reader"])
+def test_no_get_route_changes_a_table_for_a_caller_that_cannot_write(
+    cli_db: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lock_calls: list[str],
+    caller: str,
+) -> None:
+    """Every GET, called without a key that can write, leaves the store as it was (RC6)."""
+    from particles.api import _keys
+    from particles.config import reset_config
+
+    monkeypatch.setenv("PARTICLES_API_KEY", "dev-key" if caller == "keyless" else "a-real-secret")
+    monkeypatch.setenv("PARTICLES_API_KEYS_FILE", str(tmp_path / "engine-keys.json"))
+    reset_config()
+    _keys.reset_key_cache()
+    asyncio.run(_seed_particle())
+    headers = {}
+    if caller == "reader":
+        secret, _ = _keys.mint(_keys.Role.READER, "reader:test")
+        headers = {"Authorization": f"Bearer {secret}"}
+    client = TestClient(app, base_url=_ENGINE, client=("127.0.0.1", 50000), headers=headers)
+    with sqlite3.connect(cli_db) as conn:
+        particle_id = conn.execute("SELECT id FROM particles").fetchone()[0]
+    lock_calls.clear()
+    changed, served = [], 0
+    try:
+        for path in _get_paths(particle_id):
+            before = _row_counts(cli_db)
+            served += client.get(path).status_code == 200
+            if _row_counts(cli_db) != before or lock_calls:
+                changed.append(path)
+                lock_calls.clear()
+    finally:
+        _keys.reset_key_cache()
+        _keys.forget_key_files()
+    assert changed == []
+    assert served >= 10, "too few routes answered for the walk to mean anything"
+
+
+async def _seed_event() -> tuple[str, str]:
+    from particles.db import get_engine, session_scope
+    from particles.store.event_store import EventRefKind, OperatorEventType, record_event
+
+    actor = "operator:audit-log-probe"
+    try:
+        async with session_scope() as session:
+            event = await record_event(
+                session,
+                actor=actor,
+                event_type=OperatorEventType.PARTICLE_RETRACTED,
+                refs=[(EventRefKind.PARTICLE, "p-probe")],
+            )
+            await session.commit()
+            return event.event_id, actor
+    finally:
+        await get_engine().dispose()
+
+
+def test_no_open_read_serves_an_audit_event_without_a_key(
+    cli_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What ``GET /events`` keeps behind a key is behind one on every GET (RC7)."""
+    monkeypatch.setenv("PARTICLES_API_KEY", "a-real-secret")
+    asyncio.run(_seed_particle())
+    event_id, actor = asyncio.run(_seed_event())
+    with sqlite3.connect(cli_db) as conn:
+        particle_id = conn.execute("SELECT id FROM particles").fetchone()[0]
+    client = TestClient(app, base_url=_ENGINE, client=("127.0.0.1", 50000))
+    leaks = []
+    for path in _get_paths(particle_id):
+        text = client.get(path).text
+        if event_id in text or actor in text:
+            leaks.append(path)
+    assert leaks == []
+    for path in ("/events", "/history", "/history/records"):
+        assert client.get(path).status_code == 401, path
+    keyed = client.get("/history", headers={"Authorization": "Bearer a-real-secret"})
+    assert event_id in keyed.text, "control: the feed holds the event the walk looks for"
 
 
 # --- semantic reports on a keyless engine (security review 2026-10-25-2, R5) ----

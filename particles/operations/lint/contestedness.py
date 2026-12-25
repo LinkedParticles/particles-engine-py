@@ -57,6 +57,7 @@ from particles.core.schema import (
     Particle,
     RelationType,
 )
+from particles.core.scoring.source_key import co_evidential_source_key
 from particles.core.stance import stance_holder
 from particles.core.status import Status
 from particles.extraction.polarity import is_non_asserted
@@ -68,7 +69,6 @@ from particles.operations.query.contestedness import (
     load_member_policies,
     spread_for_group,
 )
-from particles.operations.query.rank import _first_source_key
 from particles.operations.query.source_info import load_source_rows
 from particles.store.particle_store import (
     get_active_particles,
@@ -186,7 +186,7 @@ async def compute_store_contested(
         )
         for p in measurable:
             reading = spread_for_group(
-                members, [(m, _first_source_key(m)) for m in groups[p.id]], source_rows
+                members, [(m, co_evidential_source_key(m)) for m in groups[p.id]], source_rows
             )
             if reading is not None:
                 readings[p.id] = reading
@@ -363,13 +363,3 @@ def _report_distribution(census: ContestedCensus) -> list[LintFinding]:
             ),
         )
     ]
-
-
-async def _report_contestedness_distribution(session: AsyncSession) -> list[LintFinding]:
-    """Back-compat seam: the store-level finding alone.
-
-    ``_check_contested`` is the orchestrator's entry point and emits this
-    finding as part of the shared pass; this wrapper keeps the surface
-    callable on its own.
-    """
-    return _report_distribution(await compute_store_contested(session))

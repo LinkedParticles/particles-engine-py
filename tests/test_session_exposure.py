@@ -246,8 +246,9 @@ class TestProjection:
 
         (row,) = _rows()
         assert row.action == "diff"
-        assert [x.particle_id for x in row.beliefs] == [a, b, c]
-        assert all(x.shown_as == "projection" for x in row.beliefs)
+        assert [x.particle_id for x in row.beliefs if x.shown_as == "projection"] == [a, b, c]
+        # The retracted loaded line is also named at the top.
+        assert [x.particle_id for x in row.beliefs if x.shown_as == "retired"] == [a]
 
     def test_diff_lines_cut_by_the_budget_are_not_recorded(
         self, runner: CliRunner, cli_db: Path, projection_state: Path, tmp_path: Path
@@ -287,11 +288,13 @@ class TestProjection:
         transcript = _rendered(runner, tmp_path, "-shrink")
         _retract(a)  # the selection only shrank
 
-        assert _start(runner, transcript).stdout == ""
+        # No digest is pushed; the retracted line is named.
+        assert f"p-{a[:8]}" in _context(_start(runner, transcript))
 
         (row,) = _rows()
         assert row.action == "skip"
-        assert [x.particle_id for x in row.beliefs] == [a, b]
+        assert [x.particle_id for x in row.beliefs if x.shown_as == "projection"] == [a, b]
+        assert [x.particle_id for x in row.beliefs if x.shown_as == "retired"] == [a]
 
 
 # ---------------------------------------------------------------------------

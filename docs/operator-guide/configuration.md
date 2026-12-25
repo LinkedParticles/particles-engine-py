@@ -137,8 +137,10 @@ The `llm` section picks the `(provider, model)` pairing per
 `benchmark_answer`, `abstraction`, `verification` (the memory audit's
 second reading of each contradiction the `semantic_lint` probe flags; routing
 `semantic_lint` to a small model for cost leaves that reading on the
-default), and `subject_resolution` (the judge that picks among an ambiguous
-name's Wikidata candidates during extraction):
+default), `subject_resolution` (the judge that picks among an ambiguous
+name's Wikidata candidates during extraction), and `group_title` (the written
+titles of a graph overview's groups, which a small or a local model can take
+without moving any other purpose):
 
 ```yaml
 llm:
@@ -254,6 +256,16 @@ The adapter logs a WARNING naming the pairing and the budget whenever a
 reply comes back truncated, so the two are not confused; a truncated reply
 with *no* text at all fails with a budget-shaped error rather than a
 generic empty-response one.
+
+A model can also return a valid but empty claim list for a full document,
+which some models do when the reply schema is enforced. When the text is at
+least `extraction.empty_reply_recheck_min_chars` characters (default 1000),
+extraction asks once more without the schema and keeps any claims it finds. A
+second empty list is accepted, because a text can hold no claims, and is
+recorded as an `EMPTY_REPLY` quality note. If the second request gets no
+answer, the snapshot stays `PENDING` for a later run. If a provider triggers this often,
+set `structured_output: "off"` on its entry. Set the option to 0 to disable
+the second request.
 
 Give these models headroom (`extraction.max_tokens: 16384` cleared the
 parse failures in the 2026-08 trial with DeepSeek-V4 flash/pro and Kimi K3), and
@@ -414,6 +426,55 @@ none, so imported beliefs read as global).
 **What it costs.** One batched join per scoped read. On a 28,000-belief store
 the join took 0.2–0.4 s and the scoped digest rendered in about 1.9 s against
 1.6 s store-wide, inside the 10 s `claude_code.hook_deadline_seconds`.
+
+## The served-results record
+
+The store keeps a record of what its read surfaces handed to a reader.
+When the MCP `query` or `particle_show` tool, `particles query`
+or `particles particle show` returns beliefs, that surface writes one row:
+the beliefs it listed, in order, the time, the reader's project, and the
+Claude Code session id when the read was made inside a session. A row holds
+what the surface returned after its own cut, which for an MCP query is the
+listed hits and not everything the answer read. Rows are append-only, no
+rebuild clears them, and no CLI verb, HTTP route or MCP tool returns them.
+They are not part of an interchange export. A store backup holds them.
+
+```yaml
+served_results:
+  enabled: true          # record served results
+  questions: none        # none | text
+  max_question_chars: 2000
+```
+
+These settings belong to the engine. On a thin client they have no effect:
+set them in the engine's config.
+
+**What a row reveals.** A row shows which beliefs a reader was served and
+when, and therefore something of what the reader asked about, even with no
+question text kept. On a store that harvests Claude Code transcripts the
+transcript already holds the same call. On an engine that serves agents whose
+sessions are not harvested, the rows are the only record of what each key
+read. Set `enabled: false` to keep none.
+
+**Question text is off unless you turn it on.** With `questions: none` a row
+keeps the length of the question and nothing else of it. With
+`questions: text` the question and the request's filters are kept in a table
+of their own, with credentials masked and the text cut at
+`max_question_chars`. The mask covers credentials only. Names of people or
+clients in a question are kept as typed. Remove kept question text with
+`particles memory purge-questions --before DATE`, which deletes the text of
+every result served before that date, leaves the rows themselves whole, and
+records one `SERVED_QUESTIONS_PURGED` event with the date and the count.
+
+**The write never delays a result.** The MCP tools return first and write
+afterwards, and the CLI writes before it exits, each inside a two-second
+limit. A write that fails or is refused is logged and dropped. On a remote
+engine the write needs a key that may write as an agent and a store listed in
+`mcp.write.enabled_stores`; `particles hook doctor` reports a key or a store
+that the engine refuses.
+
+Nothing ranks, credits or filters differently because of these rows. Use
+credit does not read them.
 
 ## Agent-memory projection
 

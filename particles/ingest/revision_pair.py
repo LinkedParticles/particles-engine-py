@@ -31,7 +31,8 @@ existing claim ids, fixed before the write loop. On a revision pair the
 pipeline writes an ``INCONSISTENT`` verdict as ``CORROBORATES`` (c is
 inserted ``ACTIVE`` and the cascade retires x), and rung 2.5 takes its
 direction from the generation (c is the newer claim). Gather is
-:func:`load_revision_claims`; the decisions are pure.
+:func:`load_generation_claims`, which the pipeline reads once per pass and
+narrows with :func:`revision_from`; the decisions are pure.
 """
 
 from __future__ import annotations
@@ -178,25 +179,6 @@ def revision_from(
         existing, carry_forward_ids=carried, candidate_contents=candidate_contents
     )
     return frozenset(generation) - restated
-
-
-async def load_revision_claims(
-    session: AsyncSession,
-    existing: Sequence[Particle],
-    *,
-    entry: CorpusEntry,
-    snapshot: Snapshot,
-    carry_forward_ids: Collection[str],
-    candidate_contents: Sequence[str],
-) -> frozenset[str]:
-    """Gather and decide :func:`revision_claims` for one pass, in one batched read.
-
-    ``existing`` is every claim the pass's pairs name.
-    """
-    generation = await load_generation_claims(
-        session, existing, entry=entry, snapshot=snapshot, carry_forward_ids=carry_forward_ids
-    )
-    return revision_from(generation, existing, candidate_contents=candidate_contents)
 
 
 def settle_by_generation(outcome: LadderOutcome) -> LadderOutcome | None:

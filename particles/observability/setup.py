@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any
 from particles import egress
 from particles.config import get_config
 from particles.secrets import get_otel_exporter_headers_optional
-from particles.url_safety import is_cleartext_remote, url_without_userinfo
+from particles.url_safety import is_cleartext_remote, shown_url
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -606,14 +606,14 @@ def _otlp_kwargs(cfg: ObservabilityConfig, signal: str) -> dict[str, Any] | None
                 "Refusing to send the OTLP exporter headers to %s over unencrypted "
                 "http://; no OTLP exporter is installed. Use https://, or a loopback "
                 "collector, or set observability.allow_plaintext_headers: true.",
-                url_without_userinfo(endpoint),
+                shown_url(endpoint),
             )
             return None
         _warn_otlp_once(
             f"plaintext:{endpoint}",
             "The OTLP exporter headers are being sent over an unencrypted "
             "connection to %s (observability.allow_plaintext_headers is set).",
-            url_without_userinfo(endpoint),
+            shown_url(endpoint),
         )
     kwargs: dict[str, Any] = {"endpoint": endpoint}
     if headers:

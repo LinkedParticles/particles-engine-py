@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from particles.api.cli import app, run
 from particles.api.cli._progress import confirm
 from particles.api.cli._terminal import terminal_echo
+from particles.core.open_enum import decode_known
 from particles.core.schema import RelationType
 from particles.db import session_scope
 from particles.sql_safety import LIKE_ESCAPE, escape_like_pattern
@@ -87,12 +88,12 @@ def links_suggest_cmd(
     subject: str | None = typer.Option(
         None,
         "--subject",
-        help="Restrict to one Subject (ID, ID prefix, or name).",
+        help="Keep the pairs with a claim linked to this Subject (ID, ID prefix, or name).",
     ),
     all_subjects: bool = typer.Option(
         False,
         "--all",
-        help="Scan every Subject. Mutually exclusive with --subject.",
+        help="Scan the whole store. Mutually exclusive with --subject.",
     ),
     threshold: float | None = typer.Option(
         None,
@@ -104,12 +105,15 @@ def links_suggest_cmd(
     llm_judge: bool = typer.Option(
         False,
         "--llm-judge",
-        help="Send each Subject's candidate cluster to the LLM for per-pair verdicts.",
+        help="Send the candidate pairs to the LLM for per-pair verdicts.",
     ),
     apply: bool = typer.Option(
         False,
         "--apply",
-        help="Implies --llm-judge; auto-link PARAPHRASE pairs (needs --yes past the cap).",
+        help=(
+            "Implies --llm-judge; auto-link PARAPHRASE pairs that share a Subject "
+            "(needs --yes past the cap)."
+        ),
     ),
     yes: bool = typer.Option(
         False,
@@ -267,7 +271,7 @@ def links_unmerge_cmd(
 def _parse_relation_type(rt: str) -> RelationType:
     norm = rt.strip().lower().replace("-", "_").upper()
     try:
-        return RelationType(norm)
+        return decode_known(RelationType, norm)
     except ValueError:
         valid = ", ".join(t.value for t in RelationType)
         terminal_echo(f"Unknown relation type {rt!r}. Valid: {valid}.", err=True)
@@ -440,7 +444,10 @@ async def _links_suggest(
     from particles.api.client import get_backend
     from particles.api.client.http import EngineHttpError
     from particles.core.schema import SuggestMode
-    from particles.operations.links_suggest import ApplyConfirmationRequired
+    from particles.operations.links_suggest import (
+        ApplyConfirmationRequired,
+        ThresholdOutOfRange,
+    )
 
     backend = get_backend()
     mode = (
@@ -461,7 +468,7 @@ async def _links_suggest(
         report = await backend.links_suggest(
             subject_id=subject_id, threshold=threshold, mode=mode, confirmed=yes
         )
-    except ApplyConfirmationRequired as exc:
+    except (ApplyConfirmationRequired, ThresholdOutOfRange) as exc:
         terminal_echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     except EngineHttpError as exc:
@@ -866,9 +873,11 @@ def _render_suggest_markdown(report: SuggestReport) -> str:
         f"{report.run_at.strftime('%Y-%m-%d %H:%M')} UTC"
     )
     lines.append(head)
-    lines.append(
-        f"  {report.total_candidates} candidate pair(s) across {len(report.clusters)} subject(s)"
-    )
+    under = sum(c.subject_id is not None for c in report.clusters)
+    crossed = sum(len(c.candidates) for c in report.clusters if c.subject_id is None)
+    lines.append(f"  {report.total_candidates} candidate pair(s) across {under} subject(s)")
+    if crossed:
+        lines.append(f"  {crossed} pair(s) join claims that share no subject")
     if report.judged_pairs:
         lines.append(f"  {report.judged_pairs} pair(s) LLM-judged")
     if report.applied_pairs:
@@ -877,7 +886,8 @@ def _render_suggest_markdown(report: SuggestReport) -> str:
         lines.append(f"  ⚠ {warning}")
     for cluster in report.clusters:
         lines.append("")
-        lines.append(f"▸ {cluster.subject_name or cluster.subject_id}")
+        label = cluster.subject_name or cluster.subject_id or "(sharing no subject)"
+        lines.append(f"▸ {label}")
         for c in cluster.candidates:
             verdict = f"  [{c.verdict.value}]" if c.verdict is not None else ""
             applied = "  ✓ linked" if c.applied else ""

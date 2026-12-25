@@ -13,11 +13,14 @@ CLI's ``particle show`` documents.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from particles.core.schema import ContestedBadge
 from particles.core.status import Status
-from particles.mcp.observer import observer_for, scope_disclosure
+from particles.db import DEFAULT_STORE
+from particles.mcp.observer import bound_project, bound_session, observer_for, scope_disclosure
+from particles.store.session_exposure_store import ServedBelief, ServedResult
 
 
 async def particle_show(particle_id: str) -> dict[str, Any]:
@@ -32,8 +35,10 @@ async def particle_show(particle_id: str) -> dict[str, Any]:
         ``{type, corpus_entry_id, uri_r, source_type, snapshot_id}``).
         When the source now states the claim in other words, ``restated_as``
         holds that wording and its snapshot; the claim's
-        ``content`` keeps its first wording. Raises if the prefix matches zero
-        or multiple particles.
+        ``content`` keeps its first wording. When a rule kept the claim because
+        its source's text still states it, ``still_stated`` holds the snapshot
+        and the rule. Raises if the prefix matches zero or multiple
+        particles.
     """
     from particles.api.client import get_backend
 
@@ -46,7 +51,34 @@ async def particle_show(particle_id: str) -> dict[str, Any]:
     restated = (detail.particle.properties or {}).get("restated_as")
     if isinstance(restated, dict):
         out["restated_as"] = restated
+    still = (detail.particle.properties or {}).get("still_stated")
+    if isinstance(still, dict):
+        out["still_stated"] = still
+    _record_opened(detail.particle.id, out)
     return out
+
+
+def _record_opened(particle_id: str, out: dict[str, Any]) -> None:
+    """Report the one belief this call opened, and return at once.
+
+    A read by id is addressing, so no observer scope applied to it. Fail-open:
+    nothing here can change ``out``.
+    """
+    # Deferred: the api↔mcp seam, as for ``get_backend`` above.
+    from particles.api.client.served import report_later
+
+    def _build() -> ServedResult:
+        return ServedResult(
+            surface="mcp:particle_show",
+            session_id=bound_session(),
+            project_key=bound_project() or "",
+            observer_scope_applied=False,
+            beliefs=[ServedBelief(particle_id=particle_id, shown_as="opened")],
+            retrieved=1,
+            result_chars=len(json.dumps(out, ensure_ascii=False, default=str)),
+        )
+
+    report_later(DEFAULT_STORE, _build)
 
 
 async def particles_list(

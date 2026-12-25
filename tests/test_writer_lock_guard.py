@@ -657,6 +657,33 @@ def _http_review_prefer_b() -> None:
     _post(f"/review/{record_id}", {"action": "PREFER_B", "reviewer_id": "guard"}, _OPERATOR)
 
 
+def _local_review_prefer_b() -> None:
+    from particles.api.client.local import LocalBackend
+    from particles.core.schema import ResolutionAction
+
+    record_id, _b, _c = _seed_held()
+    _run(
+        LocalBackend().review_resolve(
+            record_id, ResolutionAction.PREFER_B, "guard", "general", None
+        )
+    )
+
+
+def _curate_apply_resolve() -> None:
+    from particles.api.cli import curate
+
+    record_id, _b, _c = _seed_held()
+    _run(
+        curate._apply(
+            gesture="resolve",
+            card_key=f"inconsistency:{record_id}",
+            reason=None,
+            days=None,
+            action="PREFER_B",
+        )
+    )
+
+
 def _trust_cascade() -> None:
     from particles.core.schema import (
         PolicyProvenance,
@@ -784,6 +811,27 @@ def _reanchor_restatement() -> None:
     assert calls, "the re-anchor pass wrote its restatement with no search under the lock"
 
 
+def _validity_pass() -> None:
+    from particles.db import session_scope, write_transaction
+    from particles.operations.validity import regenerate_validity
+    from particles.store.particle_store import insert_particle
+
+    dated = _claim("The guard probe refuted the claim on 2026-08-16.")
+    undated = _claim("The guard widget ships in blue.")
+
+    async def _go() -> Any:
+        async with session_scope() as session, write_transaction(session):
+            await insert_particle(session, dated, VECTOR)
+            await insert_particle(session, undated, VECTOR)
+        # The consolidation cycle's session holds no lock; the
+        # operation takes it per chunk of writes.
+        async with session_scope() as session:
+            return await regenerate_validity(session)
+
+    summary = _run(_go())
+    assert summary.set == 1, summary
+
+
 @dataclass(frozen=True)
 class Writer:
     name: str
@@ -850,7 +898,9 @@ WRITERS = [
     Writer("extraction write phase", _extraction, ALL),
     Writer("interchange import", _interchange_import, frozenset({"model", "embed"}), True),
     Writer("curate apply supersede", _curate_apply_supersede, ALL),
-    Writer("http review prefer_b", _http_review_prefer_b, frozenset()),
+    Writer("http review prefer_b", _http_review_prefer_b, frozenset({"model"})),
+    Writer("local review prefer_b", _local_review_prefer_b, frozenset({"model"})),
+    Writer("curate apply resolve", _curate_apply_resolve, frozenset({"model"})),
     Writer("trust cascade", _trust_cascade, frozenset()),
     Writer("consolidation release pass", _release_pass, frozenset({"model", "embed"})),
     Writer("consolidation disclosure withdrawal", _disclosure_withdrawal, frozenset()),
@@ -859,6 +909,7 @@ WRITERS = [
         _reanchor_restatement,
         frozenset({"authority", "embed"}),
     ),
+    Writer("validity prose default", _validity_pass, frozenset(), searches=False),
 ]
 
 

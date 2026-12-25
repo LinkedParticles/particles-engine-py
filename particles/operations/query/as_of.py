@@ -46,7 +46,7 @@ machine is untouched) — it is a pure read-time parameterization.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -55,6 +55,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.core.schema import AsOfNote, AsOfSuccessor, Particle
 from particles.core.status import Status, StatusReason
+from particles.operations.lineage import load_lineage_index
 from particles.store.event_store import EventRefKind, OperatorEventRefRow, OperatorEventRow
 from particles.store.particle_store import ParticleRow, load_born_retired_ids
 
@@ -155,6 +156,10 @@ class RetirementIndex:
     successor_by_predecessor: dict[str, SuccessorRef]
     event_retired_at: dict[str, datetime]
     never_believed: frozenset[str] = frozenset()
+    #: The successor the retiring event names, for a claim no pointer names.
+    #: It names what replaced the claim and never dates it: the
+    #: ladder's rung 1 reads ``successor_by_predecessor`` alone.
+    event_successor: dict[str, SuccessorRef] = field(default_factory=dict)
 
     def resolve(
         self,
@@ -191,7 +196,9 @@ class AsOfView:
     index: RetirementIndex
 
     def _successor_payload(self, particle_id: str) -> AsOfSuccessor | None:
-        successor = self.index.successor_by_predecessor.get(particle_id)
+        successor = self.index.successor_by_predecessor.get(
+            particle_id
+        ) or self.index.event_successor.get(particle_id)
         if successor is None:
             return None
         return AsOfSuccessor(
@@ -316,7 +323,33 @@ async def load_retirement_index(session: AsyncSession) -> RetirementIndex:
         successor_by_predecessor=successor_by_predecessor,
         event_retired_at=event_retired_at,
         never_believed=await load_born_retired_ids(session),
+        event_successor=await _event_successors(session, successor_by_predecessor),
     )
+
+
+async def _event_successors(
+    session: AsyncSession, by_pointer: dict[str, SuccessorRef]
+) -> dict[str, SuccessorRef]:
+    """The lineage lookup's successor for each claim no pointer names."""
+    lineage = await load_lineage_index(session, pointers=False)
+    wanted = {
+        pid: lin.first
+        for pid, lin in lineage.items()
+        if pid not in by_pointer and lin.first is not None
+    }
+    if not wanted:
+        return {}
+    refs: dict[str, SuccessorRef] = {}
+    ids = sorted(set(wanted.values()))
+    for i in range(0, len(ids), 500):
+        result = await session.execute(
+            select(ParticleRow.id, ParticleRow.content, ParticleRow.asserted_at).where(
+                ParticleRow.id.in_(ids[i : i + 500])
+            )
+        )
+        for sid, content, asserted_at in result.all():
+            refs[sid] = SuccessorRef(id=sid, content=content, asserted_at=asserted_at)
+    return {pid: refs[sid] for pid, sid in wanted.items() if sid in refs}
 
 
 async def load_as_of_view(session: AsyncSession, as_of: datetime) -> AsOfView:

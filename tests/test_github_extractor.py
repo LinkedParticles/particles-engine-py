@@ -577,6 +577,7 @@ class TestGitHubImporterRepo:
             return_value={
                 "name": "README.md",
                 "path": "README.md",
+                "html_url": "https://github.com/karpathy/nanoGPT/blob/master/README.md",
                 "sha": "deadbeef",
                 "encoding": "base64",
                 "content": base64.b64encode(readme_bytes).decode(),
@@ -600,8 +601,11 @@ class TestGitHubImporterRepo:
         mock_client = AsyncMock()
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=False)
-        # Two calls per deposit: contents, then commits
-        set_capped_responses(mock_client, side_effect=[contents_resp, commits_resp])
+        # Three calls: contents, commits, then whether the ref is the owner's branch
+        branch_resp = MagicMock()
+        branch_resp.status_code = 200
+        branch_resp.json = MagicMock(return_value={"name": "master"})
+        set_capped_responses(mock_client, side_effect=[contents_resp, commits_resp, branch_resp])
 
         with patch("particles.http.particles_client") as mock_ctx:
             mock_ctx.return_value = mock_client
@@ -626,6 +630,30 @@ class TestGitHubImporterRepo:
         assert published.replace(tzinfo=None) == datetime(2026, 3, 5, 12, 0)
         assert load_blob(snap.content_hash) == readme_bytes
 
+    @pytest.mark.parametrize(
+        ("author", "committer", "verified", "vouched"),
+        [
+            ("ada", "ada", True, "ada"),
+            ("ada", "web-flow", True, "ada"),
+            ("ada", "ada", False, None),
+            ("ada", "ada", None, None),
+            ("ada", "mallory", True, None),
+            (None, "mallory", True, None),
+        ],
+    )
+    def test_a_commit_author_counts_only_when_github_verified_it(
+        self, author: str | None, committer: str, verified: bool | None, vouched: str | None
+    ) -> None:
+        """Anyone can type another account's email as a commit's author (RC12)."""
+        from particles.ingest.importers.github import _vouched_commit_author
+
+        commit: dict[str, object] = {
+            "author": {"login": author} if author else None,
+            "committer": {"login": committer},
+            "commit": {"verification": {"verified": verified}} if verified is not None else {},
+        }
+        assert _vouched_commit_author(commit) == vouched
+
     @pytest.mark.asyncio
     async def test_repo_falls_back_to_owner_when_commit_author_missing(
         self, db_session: object
@@ -637,6 +665,7 @@ class TestGitHubImporterRepo:
             return_value={
                 "name": "README.md",
                 "path": "README.md",
+                "html_url": "https://github.com/anonymous-owner/somerepo/blob/main/README.md",
                 "encoding": "base64",
                 "content": base64.b64encode(readme_bytes).decode(),
             }
@@ -1502,12 +1531,13 @@ class TestGistGitFallback:
         snap = await get_snapshot(db_session, snapshot_id)  # type: ignore[arg-type]
         assert entry is not None and snap is not None
         assert entry.source_type == "GITHUB_GIST"
-        assert snap.author_id == "github:karpathy"
+        # The clone names no owner, so the login in the URL is nobody's word (RC12).
+        assert snap.author_id is None
 
         envelope = json.loads(load_blob(snap.content_hash))
         assert envelope["_fallback"] == "git-clone"
         assert envelope["files"] == {"big.md": {"content": "Lots of content."}}
-        assert envelope["owner"]["login"] == "karpathy"
+        assert envelope["owner"] is None
         # Comments still fetched via REST in the fallback path; an empty list
         # is acceptable when the API stays unreachable.
         assert envelope["comments"] == []
@@ -1898,7 +1928,9 @@ class TestGistCommentPaginationStaysOnTheApiHost:
 
         async def fake_get(_client: object, url: str, **_kw: object) -> MagicMock:
             fetched.append(url)
-            return pages.pop(0)
+            page = pages.pop(0)
+            page.url = url
+            return page
 
         monkeypatch.setattr(github, "_github_get", fake_get)
         comments = await github._fetch_gist_comments(MagicMock(), "abc123")
@@ -1914,7 +1946,9 @@ class TestGistCommentPaginationStaysOnTheApiHost:
 
         async def fake_get(_client: object, url: str, **_kw: object) -> MagicMock:
             fetched.append(url)
-            return pages.pop(0)
+            page = pages.pop(0)
+            page.url = url
+            return page
 
         monkeypatch.setattr(github, "_github_get", fake_get)
         comments = await github._fetch_gist_comments(MagicMock(), "abc123")

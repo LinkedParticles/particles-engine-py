@@ -134,6 +134,16 @@ class TestCardOption:
         assert result.exit_code == 2
         assert "--card takes no other option" in _plain(result.output)
 
+    def test_stitch_undo_of_an_unknown_event_fails_plainly(self, cli_db: Path) -> None:
+        result = runner.invoke(app, ["curate", "stitch-undo", "e-missing"])
+        assert result.exit_code == 1
+        assert "is not a stitch card's merge or link" in _plain(result.output)
+
+    def test_members_elsewhere_is_refused_naming_the_stitch_gestures(self, cli_db: Path) -> None:
+        refused = runner.invoke(app, ["curate", "apply", "affirm", "stale:p-1", "--members", "x"])
+        assert refused.exit_code == 1
+        assert "merge-subjects and link-subject" in _plain(refused.output)
+
     def test_unknown_card_fails_plainly(self, cli_db: Path) -> None:
         with patch(
             "particles.operations.curation.get_curation_card", new=AsyncMock(return_value=None)
@@ -176,6 +186,104 @@ class TestCardOption:
         assert "and 1 more: particles curate --card subjectless_source:e-1" in result.output
 
 
+class TestReachHeading:
+    """the queue names the awake count beside the open one."""
+
+    def _result(self, **reach: Any) -> CurationQueueResult:
+        from particles.operations.curation import QueueReach
+
+        return CurationQueueResult(
+            source="live",
+            cards=[_card()],
+            count=1,
+            open_count=6675,
+            reach=QueueReach(**reach),
+        )
+
+    def test_the_heading_counts_awake_and_open_and_accounts_for_the_rest(
+        self, cli_db: Path, queue: AsyncMock
+    ) -> None:
+        queue.return_value = self._result(applied=True, awake=89, dormant=6586, window_days=90)
+        result = runner.invoke(app, ["curate"], catch_exceptions=False)
+        assert result.exit_code == 0
+        assert "Curation queue: 89 awake of 6,675 open cards. Showing 1" in result.output
+        assert (
+            "6,586 cards remain dormant: no session was shown, served or used their "
+            "beliefs in the last 90 days. List them with `particles curate --dormant`."
+        ) in result.output
+        assert queue.await_args.kwargs["dormant"] is False
+
+    def test_the_session_ends_by_saying_how_many_are_dormant(
+        self, cli_db: Path, queue: AsyncMock
+    ) -> None:
+        queue.return_value = self._result(applied=True, awake=1, dormant=40, window_days=90)
+        result = runner.invoke(app, ["curate"], catch_exceptions=False)
+        assert "No more awake cards. 40 cards remain dormant" in result.output
+
+    def test_a_listing_shorter_than_its_limit_is_the_end_of_the_awake_cards(
+        self, cli_db: Path, queue: AsyncMock
+    ) -> None:
+        """The awake count is taken before the status walk, which can drop a card."""
+        queue.return_value = self._result(applied=True, awake=2, dormant=40, window_days=90)
+        result = runner.invoke(app, ["curate", "--limit", "5"], catch_exceptions=False)
+        assert "No more awake cards. 40 cards remain dormant" in result.output
+        # A full batch is not the end.
+        result = runner.invoke(app, ["curate", "--limit", "1"], catch_exceptions=False)
+        assert "No more awake cards" not in result.output
+
+        queue.return_value = CurationQueueResult(
+            source="live",
+            open_count=40,
+            reach=self._result(applied=True, awake=0, dormant=40).reach,
+        )
+        result = runner.invoke(app, ["curate"], catch_exceptions=False)
+        assert "No awake cards. 40 cards remain dormant" in result.output
+        assert "Curation queue empty" not in result.output
+
+    def test_dormant_lists_the_dormant_cards(self, cli_db: Path, queue: AsyncMock) -> None:
+        queue.return_value = self._result(applied=True, awake=89, dormant=6586, window_days=90)
+        result = runner.invoke(app, ["curate", "--dormant"], catch_exceptions=False)
+        assert result.exit_code == 0
+        assert queue.await_args.kwargs["dormant"] is True
+        assert "Dormant cards: 1 of 6,586 (6,675 open, 89 awake)" in result.output
+        assert "key: stale:p-aaa" in result.output
+        assert "No more awake cards" not in result.output
+
+    def test_dormant_lists_nothing_while_the_rule_is_not_applied(
+        self, cli_db: Path, queue: AsyncMock
+    ) -> None:
+        # An engine older than the rule sends awake cards and no reach block.
+        queue.return_value = self._result()
+        result = runner.invoke(app, ["curate", "--dormant"], catch_exceptions=False)
+        assert result.exit_code == 0
+        assert "No card is dormant: the reach rule is off." in result.output
+        assert "key: stale:p-aaa" not in result.output
+
+    def test_a_rule_that_could_not_run_says_why(self, cli_db: Path, queue: AsyncMock) -> None:
+        queue.return_value = self._result(applied=False, awake=6675, reason="no_evidence")
+        result = runner.invoke(app, ["curate"], catch_exceptions=False)
+        assert "Curation queue: 1 of 6,675 open cards, highest leverage first." in result.output
+        assert "Reach rule not applied: the store recorded no session exposure" in result.output
+
+        queue.return_value = self._result(
+            applied=False, awake=6675, reason="collection_predates_reach"
+        )
+        result = runner.invoke(app, ["curate"], catch_exceptions=False)
+        assert "`particles curate --refresh` rebuilds it" in result.output
+
+    def test_off_the_heading_is_the_one_it_was(self, cli_db: Path, queue: AsyncMock) -> None:
+        queue.return_value = self._result(applied=False, awake=6675, reason="disabled")
+        result = runner.invoke(app, ["curate"], catch_exceptions=False)
+        assert "Curation queue: 1 of 6,675 open cards, highest leverage first." in result.output
+        assert "dormant" not in result.output
+        assert "Reach rule" not in result.output
+
+    def test_dormant_does_not_combine_with_precision_or_card(self, cli_db: Path) -> None:
+        for extra in (["--precision"], ["--card", "stale:p-aaa"]):
+            result = runner.invoke(app, ["curate", "--dormant", *extra])
+            assert result.exit_code != 0
+
+
 class TestWithheldLine:
     def test_the_queue_prints_the_withheld_count(self, cli_db: Path, queue: AsyncMock) -> None:
         # one line under the freshness line, by rung stamp.
@@ -196,6 +304,62 @@ class TestWithheldLine:
             "identifier_cross@1 off: every duplicate candidate pair is on the queue"
         ]
         assert withheld_lines({}) == []
+
+
+class TestSessionBound:
+    """Claims no subject card asks about."""
+
+    def test_the_queue_says_how_many_were_left_out(self, cli_db: Path, queue: AsyncMock) -> None:
+        queue.return_value = CurationQueueResult(
+            source="live", open_count=1, cards=[_card()], session_bound=1651
+        )
+        result = runner.invoke(app, ["curate"], catch_exceptions=False)
+        assert (
+            "1,651 claims that report only their session's moment are not asked for a "
+            "subject. List them with `particles curate --session-bound`."
+        ) in result.output
+        queue.return_value = CurationQueueResult(source="live", session_bound=1)
+        result = runner.invoke(app, ["curate"], catch_exceptions=False)
+        assert "1 claim that reports only its session's moment is not asked" in result.output
+        queue.return_value = CurationQueueResult(source="live")
+        result = runner.invoke(app, ["curate"], catch_exceptions=False)
+        assert "session's moment" not in result.output
+
+    def test_the_flag_lists_them_by_key(self, cli_db: Path, queue: AsyncMock) -> None:
+        card = _card(CardKind.NO_SUBJECT, particle_ids=["p-bbb"], diagnostic="moment")
+        queue.return_value = CurationQueueResult(
+            source="live", cards=[card], count=1, open_count=4, session_bound=5
+        )
+        result = runner.invoke(
+            app, ["curate", "--kind", "no_subject", "--session-bound"], catch_exceptions=False
+        )
+        assert result.exit_code == 0
+        assert queue.await_args.kwargs["session_bound"] is True
+        assert "Claims that report only their session's moment: 1 of 4" in result.output
+        assert "key: no_subject:p-bbb" in result.output
+
+        queue.return_value = CurationQueueResult(source="live")
+        result = runner.invoke(app, ["curate", "--session-bound"], catch_exceptions=False)
+        assert "No claim is left out of the subject cards." in result.output
+
+    def test_the_flag_takes_no_other_listing(self, cli_db: Path) -> None:
+        for extra in (
+            ["--dormant"],
+            ["--kind", "stale"],
+            ["--precision"],
+            ["--card", "stale:p-aaa"],
+        ):
+            result = runner.invoke(app, ["curate", "--session-bound", *extra])
+            assert result.exit_code != 0, extra
+
+    def test_the_shadow_line_names_what_was_left_out(self) -> None:
+        from particles.api.cli.curate import _subjectless_episode_lines
+
+        block = {"members": 10, "asked": 9, "no_reading": 0, "suggested": 1}
+        [line] = _subjectless_episode_lines({"subjectless": {**block, "left_out": 1651}})
+        assert line.endswith("1,651 more were left out under an admitted stamp.")
+        [line] = _subjectless_episode_lines({"subjectless": block})
+        assert line.endswith("No member is left out.")
 
 
 class TestKindOption:
@@ -238,6 +402,81 @@ class TestQueueListing:
         result = runner.invoke(app, ["curate"], catch_exceptions=False)
         assert result.exit_code == 0
         assert "Curation queue empty" in result.output
+        assert "listed only on request" not in result.output
+
+    def test_the_heading_counts_the_cards_listed_only_on_request(
+        self, cli_db: Path, queue: AsyncMock
+    ) -> None:
+        # a retirement the engine made is left out of the queue, and
+        # the listing says how many there are and how to list them.
+        queue.return_value = CurationQueueResult(
+            source="live", cards=[_card()], count=1, open_count=1, on_request={"demotion": 320}
+        )
+        out = " ".join(
+            _plain(runner.invoke(app, ["curate"], catch_exceptions=False).output).split()
+        )
+        assert "320 “Retired as replaced” cards are listed only on request" in out
+        assert "particles curate --kind demotion" in out
+
+    def test_an_empty_queue_still_counts_them(self, cli_db: Path, queue: AsyncMock) -> None:
+        queue.return_value = CurationQueueResult(source="live", on_request={"demotion": 1})
+        out = " ".join(
+            _plain(runner.invoke(app, ["curate"], catch_exceptions=False).output).split()
+        )
+        assert "Curation queue empty" in out
+        assert "1 “Retired as replaced” card is listed only on request" in out
+
+    def test_on_request_lines_skip_an_empty_count_and_name_an_unknown_kind(self) -> None:
+        from particles.api.cli.curate import on_request_lines
+
+        assert on_request_lines({}) == []
+        assert on_request_lines({"demotion": 0}) == []
+        [line] = on_request_lines({"some_new_kind": 2})
+        assert line.startswith("2 “some new kind” cards are listed only on request")
+        assert "--kind some_new_kind" in line
+
+    def test_the_subjectless_kinds_share_one_on_request_line(self) -> None:
+        # a card of either kind is left out for the same reason.
+        from particles.api.cli.curate import on_request_lines
+
+        lines = on_request_lines({"demotion": 2, "no_subject": 150, "subjectless_source": 335})
+        assert len(lines) == 2
+        assert lines[0].startswith("2 “Retired as replaced” cards")
+        assert lines[1].startswith(
+            "485 cards of claims with no subject and no suggestion are listed only on request."
+        )
+        assert "--kind subjectless_source` or `--kind no_subject`" in lines[1]
+        [one] = on_request_lines({"no_subject": 1})
+        assert one.startswith("1 card of claims with no subject and no suggestion is listed")
+
+    def test_a_source_card_lists_its_suggested_beliefs_and_folds_the_others(self) -> None:
+        # the others open with the card.
+        from particles.api.cli.curate import _Related, _render_card, others_line
+        from particles.operations.curation.cards import SuggestedSubject
+
+        suggestion = SuggestedSubject(
+            name="codec.py", token_class="filename", class_label="file", project="app"
+        )
+        ids = [f"p-{i}" for i in range(14)]
+        suggested = {pid: [suggestion] for pid in ids[:12]}
+        briefs = [_brief(pid, f"`codec.py` does thing {pid}") for pid in ids[:10]]
+        for b in briefs:
+            b.suggested_subjects = [suggestion]
+        card = _card(
+            CardKind.SUBJECTLESS_SOURCE,
+            particle_ids=ids,
+            corpus_entry_id="e1",
+            suggested_subjects=suggested,
+            particles=briefs,
+            suggested_gestures=["snooze"],
+            diagnostic="12 suggestions to confirm; 2 others with no subject, from x",
+        )
+        text = "\n".join(_render_card(1, card, _Related(), snooze_days=7))
+        assert "Suggested subjects from one source" in text
+        assert "… and 2 more with a suggested subject: particles curate --card" in text
+        assert "2 others with no subject: particles curate --card subjectless_source:e1" in text
+        assert "dismiss" not in text.split("Gestures:")[1]
+        assert others_line(1) == "1 other with no subject"
 
     def test_cards_render_with_their_apply_key(self, cli_db: Path, queue: AsyncMock) -> None:
         queue.return_value = CurationQueueResult(
@@ -489,7 +728,7 @@ class TestApplyGesture:
             keep = runner.invoke(
                 app, ["curate", "apply", "split", "duplicate_group:p-aaa", "--keep", "x"]
             )
-        assert dismiss.exit_code == 1 and "apply only to merge and split" in dismiss.output
+        assert dismiss.exit_code == 1 and "applies only to merge and split" in dismiss.output
         assert keep.exit_code == 1 and "--keep applies only to merge" in keep.output
         gesture.assert_not_called()
 
@@ -554,6 +793,29 @@ class TestApplyGesture:
             )
         assert result.exit_code == 1
         assert "--action applies only to the resolve gesture" in result.output
+        gesture.assert_not_called()
+
+    def test_restore_passes_its_ruling(self, cli_db: Path) -> None:
+        ok = AsyncMock(return_value="Restored p-aaa as p-ccc.")
+        with patch("particles.operations.curation.apply_gesture", new=ok):
+            result = runner.invoke(
+                app,
+                ["curate", "apply", "restore", "demotion:p-aaa|p-bbb", "--replacement", "wrong"],
+                catch_exceptions=False,
+            )
+        assert result.exit_code == 0
+        assert ok.await_args.args[1].kind is CardKind.DEMOTION
+        assert ok.await_args.args[2] == "restore"
+        assert ok.await_args.kwargs["replacement"] == "wrong"
+
+    def test_replacement_on_another_gesture_is_refused(self, cli_db: Path) -> None:
+        with patch("particles.operations.curation.apply_gesture") as gesture:
+            result = runner.invoke(
+                app,
+                ["curate", "apply", "affirm", "demotion:p-aaa|p-bbb", "--replacement", "wrong"],
+            )
+        assert result.exit_code == 1
+        assert "--replacement applies only to the restore gesture" in result.output
         gesture.assert_not_called()
 
     def test_listing_quotes_pasted_inside_double_quotes_are_stripped(self, cli_db: Path) -> None:
@@ -701,6 +963,22 @@ class TestApplySupersede:
         assert result.exit_code == 1
         assert "takes one --subject" in result.output
         gesture.assert_not_called()
+
+    def test_accept_subject_takes_no_subject(self, cli_db: Path) -> None:
+        with patch("particles.operations.curation.apply_gesture") as gesture:
+            result = runner.invoke(
+                app,
+                [*("curate", "apply", "accept-subject", "no_subject:p-bbb"), "--subject", "A"],
+            )
+        assert result.exit_code == 1
+        assert "accept-subject takes no --subject" in result.output
+        gesture.assert_not_called()
+
+    def test_relink_names_the_batch_verb(self, cli_db: Path) -> None:
+        """the queue no longer links a batch."""
+        result = runner.invoke(app, ["curate", "apply", "relink", "gated_subjects"])
+        assert result.exit_code == 1
+        assert "particles subjects relink-gated" in " ".join(result.output.split())
 
     def test_help_lists_supersede_as_applied_with_an_example(self) -> None:
         # Rich colours help under CI, splitting option names with escape codes.

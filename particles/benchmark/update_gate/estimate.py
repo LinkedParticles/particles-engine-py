@@ -289,11 +289,22 @@ def _bound(
                 at("semantic_lint"),
                 {k: v * consolidation_probes for k, v in probe_row.items()},
             ),
+            # The subject-resolution calls extraction makes.
+            _price(
+                at("subject_resolution"),
+                {
+                    "input_tokens": est.resolution_input_tokens,
+                    "output_tokens": est.resolution_output_tokens,
+                },
+            )
+            if est.resolution_calls
+            else 0.0,
         ]
         usd[variant] = None if any(p is None for p in parts) else sum(p or 0.0 for p in parts)
         calls[variant] = (
             est.estimated_llm_calls
             + round(est.expected_retries)
+            + est.resolution_calls
             + (est.probe_cap + est.reconcile_probes + est.verify_cap) * audits
             + consolidation_probes
         )

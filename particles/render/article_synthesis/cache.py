@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -41,8 +42,12 @@ import yaml
 from particles.config import get_config
 from particles.core import bounded_yaml
 from particles.core.schema import Particle, Subject
-from particles.render.escape import synthesized_prose
-from particles.render.markdown import subject_slug
+from particles.render.escape import (
+    synthesized_prose,
+    with_line_feeds,
+    without_format_chars,
+)
+from particles.render.markdown import atomic_write_text, subject_slug
 
 log = logging.getLogger(__name__)
 
@@ -258,8 +263,11 @@ def demote_model_structure(text: str) -> str:
 
     Shared by the fresh body (``render.neutralize_model_body``) and the cached
     one (:func:`neutralize_article_prose`), so a body cached before a demotion
-    was added gets it when it is served. Idempotent.
+    was added gets it when it is served. Line endings become line feeds first,
+    since a carriage return starts a line to a CommonMark reader and not to the
+    patterns here (security review 2026-12-24-1, RE13). Idempotent.
     """
+    text = with_line_feeds(text)
     text = _MODEL_REFERENCES_HEADING.sub(lambda m: m.group(1) + "&#35;" * len(m.group(2)), text)
     text = _MODEL_REFERENCES_SETEXT.sub(
         lambda m: m.group(1) + _SETEXT_ENTITY[m.group(2)[0]] * len(m.group(2)), text
@@ -290,7 +298,7 @@ def neutralize_article_prose(rendered: str) -> str:
         start = h1_match.end()
     refs_idx = rendered.rfind(REFERENCES_HEADING, start)
     end = len(rendered) if refs_idx == -1 else refs_idx
-    prose = synthesized_prose(demote_model_structure(rendered[start:end]))
+    prose = synthesized_prose(demote_model_structure(without_format_chars(rendered[start:end])))
     return rendered[:start] + prose + rendered[end:]
 
 
@@ -353,6 +361,7 @@ def invalidate_stale_link_articles(
     hash_field: str = "input_hash",
     recursive: bool = False,
     only: set[Path] | None = None,
+    before_write: Callable[[Path, str], None] | None = None,
 ) -> list[Path]:
     """Strip the article-cache hash from any cached article whose ``[[X]]``
     wikilinks reference a page name not in ``known_names``.
@@ -369,7 +378,9 @@ def invalidate_stale_link_articles(
 
     ``only``, when given, restricts the scan to those resolved paths: the
     vault exporters pass the files they own, so a user's note that happens
-    to carry ``hash_field`` is never rewritten.
+    to carry ``hash_field`` is never rewritten. ``before_write``
+    is told each path and its new text first, so an exporter can record the
+    edit as its own.
 
     The file's body and non-``hash_field`` frontmatter fields are
     preserved (the operator inspecting the vault between invalidation
@@ -405,8 +416,10 @@ def invalidate_stale_link_articles(
             # The next export will treat the file as a fresh write
             # anyway.
             continue
+        if before_write is not None:
+            before_write(article_path, stripped)
         try:
-            article_path.write_text(stripped, encoding="utf-8")
+            atomic_write_text(article_path, stripped)
         except OSError as exc:  # pragma: no cover — defensive
             log.warning("Couldn't invalidate %s: %s", article_path, exc)
             continue

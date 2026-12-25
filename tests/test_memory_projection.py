@@ -96,9 +96,9 @@ def _clean_git_env(monkeypatch: pytest.MonkeyPatch) -> None:
     the outer repo, which would hijack the tmp-repo ``git -C`` calls. Harmless for
     the non-git tests in this module.
     """
-    from particles.api.cli._projection_git import _GIT_CONTEXT_VARS
+    from tests._client_fixtures import _GIT_REDIRECT_VARS
 
-    for var in _GIT_CONTEXT_VARS:
+    for var in _GIT_REDIRECT_VARS:
         monkeypatch.delenv(var, raising=False)
 
 

@@ -186,9 +186,11 @@ class TestBeliefWriteRefusalTakesNoLock:
         real = db.write_lock
 
         @asynccontextmanager
-        async def _recording(store: Any = db.DEFAULT_STORE) -> AsyncIterator[None]:
+        async def _recording(
+            store: Any = db.DEFAULT_STORE, *, bounded: bool = False
+        ) -> AsyncIterator[None]:
             taken.append(str(store))
-            async with real(store):
+            async with real(store, bounded=bounded):
                 yield
 
         monkeypatch.setattr(db, "write_lock", _recording)

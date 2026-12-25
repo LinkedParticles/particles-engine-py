@@ -25,6 +25,7 @@ from particles.store.subject_store import (
     insert_subject,
     list_all_subjects,
     list_particle_subject_pairs,
+    list_particles_joining_subjects,
     lookup_subject,
 )
 from tests._capped_http import set_capped_responses
@@ -250,6 +251,35 @@ class TestSubjectStore:
 
         pairs = await list_particle_subject_pairs(session)  # type: ignore[arg-type]
         assert set(pairs) == {(p_linked.id, s_a.id), (p_linked.id, s_b.id)}
+
+    @pytest.mark.asyncio
+    async def test_list_particles_joining_subjects(self, db_session: object) -> None:
+        """The graph view's link gather: particles naming two or more of a set.
+
+        A particle naming one of the subjects, or two subjects of which only
+        one is asked for, does not join them. Status is the caller's concern,
+        so nothing here filters on it. Sorted, and stable under duplicates and
+        the order of the ids.
+        """
+        session = db_session  # type: ignore[assignment]
+        subjects = [_make_subject(f"Subject {n}") for n in "ABCD"]
+        for s in subjects:
+            await insert_subject(session, s)  # type: ignore[arg-type]
+        a, b, c, d = (s.id for s in subjects)
+
+        joins_ab = _make_particle(subject_ids=[a, b])
+        joins_abc = _make_particle(subject_ids=[a, b, c])
+        only_a = _make_particle(subject_ids=[a])
+        reaches_out = _make_particle(subject_ids=[a, d])
+        for p in (joins_ab, joins_abc, only_a, reaches_out):
+            await insert_particle(session, p)  # type: ignore[arg-type]
+        await session.commit()  # type: ignore[union-attr]
+
+        joined = await list_particles_joining_subjects(session, [a, b, c])  # type: ignore[arg-type]
+        assert joined == sorted([joins_ab.id, joins_abc.id])
+        assert await list_particles_joining_subjects(session, [c, b, a, a]) == joined  # type: ignore[arg-type]
+        assert await list_particles_joining_subjects(session, [a]) == []  # type: ignore[arg-type]
+        assert await list_particles_joining_subjects(session, []) == []  # type: ignore[arg-type]
 
     @pytest.mark.asyncio
     async def test_remove_external_ref_drops_match(self, db_session: object) -> None:
@@ -1184,7 +1214,7 @@ class TestCacheInvalidationOnMutation:
     async def test_merge_subjects_invalidates_cache(self, db_session: object) -> None:
         from particles.ingest.subject_resolver import resolve_subject
         from particles.store import subject_cache
-        from particles.store.subject_store import merge_subjects
+        from particles.store.subject_store import merge_subjects_many
 
         session = db_session  # type: ignore[assignment]
         source = _make_subject("GDR")
@@ -1196,7 +1226,7 @@ class TestCacheInvalidationOnMutation:
         await resolve_subject(session, "GDR")  # type: ignore[arg-type]
         assert subject_cache.cache_get(self._cache_key(session, "GDR")) is not None
 
-        await merge_subjects(session, source.id, target.id)  # type: ignore[arg-type]
+        await merge_subjects_many(session, [source.id], target.id)  # type: ignore[arg-type]
         # The "GDR" entry pointed at the now-deleted source subject; it must
         # be evicted so the next resolve sees the merged target.
         assert subject_cache.cache_get(self._cache_key(session, "GDR")) is None

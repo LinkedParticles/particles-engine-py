@@ -47,11 +47,6 @@ def agent_deposit() -> Iterator[None]:
         _agent_scope.reset(token)
 
 
-def in_agent_deposit() -> bool:
-    """Whether the current scope is an agent route's deposit."""
-    return _agent_scope.get()
-
-
 def stamp_entry(row: CorpusEntryRow) -> None:
     """Record the agent stamp on ``row`` when the scope is an agent's; never clears it."""
     if _agent_scope.get():

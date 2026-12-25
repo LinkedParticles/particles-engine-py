@@ -13,17 +13,25 @@
  */
 import type { EngineInterface, Register } from "claude-code";
 import {
+  missingRequired,
+  requiredText,
   type ActionView,
   type Answer,
+  type FormField,
+  type AssignedMark,
   type BriefView,
+  type NearbySubject,
+  type SubjectSuggestionItem,
   type CardView,
   type ChoiceOption,
   type CurationCard,
   type Form,
+  type ReachView,
   type RefBlock,
   ApiError,
   CORE_VERSION,
   CurationClient,
+  DORMANT_LABEL,
   HELP_SUMMARY,
   KIND_FILTER,
   PAGE_NEXT_LABEL,
@@ -40,11 +48,23 @@ import {
   errorMessage,
   failureOf,
   kindFilterLabel,
+  particleLinkLabel,
+  acceptedNotice,
   afterMemberAction,
+  withSuggestion,
   memberCard,
-  openCountOf,
+  backlogOf,
+  dormantUnavailable,
   perform,
   queueHeader,
+  onRequestLines,
+  fetchNearby,
+  nearbyWanted,
+  needsFullCard,
+  withoutOthers,
+  reachNotAppliedText,
+  reachText,
+  reachView,
   readOnlyText,
   searchSubjects,
   subjectListing,
@@ -67,6 +87,8 @@ const ROUTES = [
   "/particles/{particle_id}/supersede",
   "/particles/{particle_id}/retract",
   "/particles/{particle_id}/subjects",
+  "/particles/{particle_id}/subjects/change",
+  "/particles/{particle_id}/subjects/undo",
   "/subjects/search",
   "/particles/{particle_id}/subject-suggestions",
 ];
@@ -101,6 +123,8 @@ interface PendingForm {
   picked: Record<string, { id: string; label: string } | null>;
   /** Counts searches, so an answer to an older one is dropped. */
   searches: number;
+  /** The required fields the last confirm found empty; the form stayed open. */
+  missing?: string[];
   resolve: (answer: Answer) => void;
   /**
    * Where the form is drawn: the key of the card (or session item) it belongs
@@ -121,7 +145,14 @@ const fresh = () => ({
   phase: "idle" as "idle" | "loading" | "ready" | "setup" | "error",
   message: "",
   cards: [] as CurationCard[],
+  /** The backlog the batch was cut from: the awake cards under the reach rule. */
   openCount: 0,
+  /** How the reach rule divided the open cards; null when it was not applied. */
+  reach: null as ReachView | null,
+  reachNotice: null as string | null,
+  onRequestLine: null as string | null,
+  /** List the dormant cards in place of the awake ones. */
+  dormant: false,
   semanticSkipped: false,
   /** The last queue answer's snapshot time; a card lookup needs one (§4). */
   builtAt: null as string | null,
@@ -133,10 +164,16 @@ const fresh = () => ({
   form: null as PendingForm | null,
   busy: false,
   helpOpen: new Set<string>(),
+  /** The cards whose folded record (a demotion's retirement trace) is open. */
+  detailsOpen: new Set<string>(),
   /** Per card key: the beliefs assigned a subject here, kept on the card, marked. */
-  assigned: new Map<string, Record<string, string>>(),
+  assigned: new Map<string, Record<string, AssignedMark>>(),
   /** Per card key: the first belief of the page drawn (§ paging, below). */
   pages: new Map<string, number>(),
+  /** The source cards whose beliefs with no suggestion are open. */
+  others: new Set<string>(),
+  /** Per belief: the nearby subjects its row offers, once fetched. */
+  nearby: {} as Record<string, SubjectSuggestionItem[]>,
   session: [] as SessionItem[],
   seen: new Set<string>(),
   windowStart: 0,
@@ -241,12 +278,23 @@ async function load($: $): Promise<void> {
   S.phase = "loading";
   redraw($);
   try {
-    const resp = await client($, CFG.conn as Connection).curation({
-      ...(S.kind ? { kind: S.kind } : {}),
-      ...(S.semantic ? { semantic: true } : {}),
-    });
+    const ask = () =>
+      client($, CFG.conn as Connection).curation({
+        ...(S.kind ? { kind: S.kind } : {}),
+        ...(S.semantic ? { semantic: true } : {}),
+        ...(S.dormant ? { dormant: true } : {}),
+      });
+    let resp = await ask();
+    if (dormantUnavailable(resp, S.dormant)) {
+      // No card is dormant without the rule, so the toggle goes with it.
+      S.dormant = false;
+      resp = await ask();
+    }
     S.cards = resp.cards ?? [];
-    S.openCount = openCountOf(resp.open_count, S.cards.length);
+    S.openCount = backlogOf(resp, S.cards.length, S.dormant);
+    S.reach = reachView(resp, S.dormant);
+    S.reachNotice = reachNotAppliedText(resp);
+    S.onRequestLine = onRequestLines(resp).join(" ") || null;
     S.semanticSkipped = resp.semantic_skipped ?? false;
     S.builtAt = resp.built_at ?? null;
     S.phase = "ready";
@@ -336,19 +384,66 @@ function answerOf(p: PendingForm): Record<string, string> {
 }
 
 /** Run one gesture; `member` is the belief of a source card it acts on. */
-async function act($: $, gesture: string, card: CurationCard, member?: BriefView, sessionItem?: SessionItem): Promise<void> {
+async function act(
+  $: $,
+  gesture: string,
+  card: CurationCard,
+  member?: BriefView,
+  sessionItem?: SessionItem,
+  pick?: { subjectId: string; name: string },
+): Promise<void> {
   if (!isConnection(CFG.conn) || S.busy) return;
   S.busy = true;
   redraw($);
   const brief = member ? (card.particles ?? []).find((p) => p.particle_id === member.particleId) : undefined;
   const target = brief ? memberCard(card, brief) : card;
+  // The belief's mark, for Change subject and Undo.
+  const mark = brief ? S.assigned.get(card.key)?.[brief.particle_id] : undefined;
   try {
     const result = await perform(gesture, target, {
       client: client($, CFG.conn as Connection),
       reviewerId: CFG.reviewerId,
       ask: ask($, brief ? `member:${brief.particle_id}` : card.key),
+      ...(mark ? { mark } : {}),
+      ...(pick ? { pick } : {}),
     });
     if (result.notice) note("info", result.notice);
+    if (result.dismissed && !sessionItem) {
+      // The beliefs with no suggestion were ruled on; the suggested ones stay.
+      const rest = withoutOthers(card, result.dismissed);
+      card.particle_ids = rest.particle_ids;
+      card.particles = rest.particles;
+      card.suggested_gestures = rest.suggested_gestures;
+      card.diagnostic = rest.diagnostic;
+      S.others.delete(card.key);
+      S.pages.set(card.key, 0);
+    }
+    if (result.card && !sessionItem) {
+      // Some of an unexamined card's members were ruled on; the rest stay.
+      Object.assign(card, result.card);
+      S.pages.set(card.key, 0);
+    }
+    if (!result.resolved && result.suggested !== undefined && !sessionItem) {
+      // The engine refused an accept: redraw with what it would link now.
+      if (brief) {
+        const after = afterMemberAction(card, brief.particle_id, result, S.assigned.get(card.key) ?? {});
+        card.particle_ids = after.card.particle_ids;
+        card.particles = after.card.particles;
+        S.assigned.set(card.key, after.assigned);
+        if (after.empty) advance(true);
+      } else if (result.suggested.length === 0) {
+        // No suggestion left (linked or retired elsewhere, most often): move on, unresolved.
+        advance(false);
+      } else {
+        const next = withSuggestion(card, (card.particle_ids ?? [])[0] ?? "", result.suggested);
+        card.particles = next.particles;
+        card.suggested_gestures = next.suggested_gestures;
+      }
+    }
+    // An accept, or a subject button, on a card of its own leaves no row to carry Undo: say how.
+    if (result.resolved && (gesture === "accept-subject" || pick) && !brief && !sessionItem && result.mark) {
+      note("info", acceptedNotice((card.particle_ids ?? [])[0] ?? "", result.mark));
+    }
     if (result.resolved) {
       if (sessionItem) {
         S.session = S.session.filter((s) => s !== sessionItem);
@@ -384,6 +479,7 @@ function advance(resolved: boolean): void {
   if (left) {
     S.assigned.delete(left.key);
     S.pages.delete(left.key);
+    S.others.delete(left.key);
   }
   if (resolved) S.openCount = Math.max(S.openCount - 1, S.cards.length);
 }
@@ -399,6 +495,56 @@ async function showAll($: $, card: CurationCard): Promise<void> {
     note("error", errorMessage(e));
   }
   redraw($);
+}
+
+/** Open or close a source card's beliefs with no suggestion, loading the whole card once. */
+async function toggleOthers($: $, card: CurationCard): Promise<void> {
+  // Like a gesture, it waits its turn: the read replaces the card's beliefs.
+  if (!isConnection(CFG.conn) || S.busy) return;
+  if (S.others.has(card.key)) {
+    S.others.delete(card.key);
+    S.pages.set(card.key, 0);
+    redraw($);
+    return;
+  }
+  S.busy = true;
+  try {
+    if (needsFullCard(card)) {
+      const full = await client($, CFG.conn as Connection).curationCard(card.key);
+      card.particle_ids = full.particle_ids;
+      card.particles = full.particles;
+      card.suggested_subjects = full.suggested_subjects;
+      card.suggested_gestures = full.suggested_gestures;
+    }
+    S.others.add(card.key);
+  } catch (e) {
+    note("error", errorMessage(e));
+  } finally {
+    S.busy = false;
+  }
+  redraw($);
+}
+
+/** The beliefs whose nearby subjects are being fetched, so a redraw asks once. */
+const nearbyAsked = new Set<string>();
+
+/**
+ * Fetch the nearby subjects of the rows a view drew. A failed
+ * fetch answers nothing, and the row keeps its own actions.
+ */
+function loadNearby($: $, ids: string[]): void {
+  if (!isConnection(CFG.conn)) return;
+  const wanted = ids.filter((id) => !nearbyAsked.has(id));
+  if (wanted.length === 0) return;
+  for (const id of wanted) nearbyAsked.add(id);
+  const c = client($, CFG.conn);
+  void Promise.all(wanted.map(async (id) => [id, await fetchNearby(c, id)] as const)).then((found) => {
+    for (const [id, items] of found) {
+      S.nearby[id] = items;
+      nearbyAsked.delete(id);
+    }
+    redraw($);
+  });
 }
 
 // A source card can name hundreds of beliefs, and the pane refuses a tree past
@@ -519,6 +665,12 @@ export const register: Register = (on, rawOptions) => {
 
     const link = (route: string, label: string) =>
       isConnection(conn) ? <Link href={`${linkBase(conn)}/app#/${route}`} label={label} /> : <Text>{label}</Text>;
+    // A belief's own page in the web UI (`GET /particles/{id}`). With no
+    // engine to open it on there is nothing to link, so nothing is drawn.
+    const particleLink = (particleId: string, label: string, key: string) =>
+      isConnection(conn) ? (
+        <Link key={key} href={`${linkBase(conn)}/app#/browse?particle_id=${encodeURIComponent(particleId)}`} label={label} />
+      ) : null;
 
     // --- A form, drawn in place of the actions of the card it belongs to.
     const drawForm = (p: PendingForm) => {
@@ -582,7 +734,21 @@ export const register: Register = (on, rawOptions) => {
           </Box>
         );
       };
+      // What a required field says once a confirm found it empty.
+      const missingNote = (f: FormField) =>
+        p.missing?.includes(f.name) ? (
+          <Text key={`missing:${f.name}`} size="caption" color="error">
+            {requiredText(f)}
+          </Text>
+        ) : null;
       const submit = () => {
+        // A required field left empty keeps the form open, with what was entered.
+        const missing = missingRequired(p.form, p.values);
+        if (missing.length) {
+          p.missing = missing;
+          redraw($);
+          return;
+        }
         S.form = null;
         p.resolve(answerOf(p));
         redraw($);
@@ -604,6 +770,7 @@ export const register: Register = (on, rawOptions) => {
                 <Text size="caption" dimColor>
                   {f.label}
                 </Text>
+                {missingNote(f)}
                 {(f.options ?? []).map((o) => {
                   const checked = (p.values[f.name] ?? "").split(",").includes(o.value);
                   return (
@@ -620,6 +787,7 @@ export const register: Register = (on, rawOptions) => {
                             .map((x) => x.value)
                             .filter((v) => now.has(v))
                             .join(",");
+                          if (p.values[f.name]) p.missing = p.missing?.filter((n) => n !== f.name);
                           redraw($);
                         }}
                       />
@@ -663,12 +831,17 @@ export const register: Register = (on, rawOptions) => {
                 <Text size="caption" dimColor>
                   {f.label}
                 </Text>
+                {missingNote(f)}
                 <Input
                   key={`input:${f.name}`}
                   value={p.values[f.name]}
                   rows={f.type === "textarea" ? 4 : 1}
                   onInput={(v: string) => {
                     p.values[f.name] = v;
+                    if (p.missing?.includes(f.name) && v.trim()) {
+                      p.missing = p.missing.filter((n) => n !== f.name);
+                      redraw($);
+                    }
                     if (f.type === "subject") {
                       if (p.picked[f.name] && p.picked[f.name]?.label !== v) p.picked[f.name] = null;
                       // Below the minimum the suggestions show again at once.
@@ -719,7 +892,14 @@ export const register: Register = (on, rawOptions) => {
       );
     };
 
-    const drawBrief = (b: BriefView, flagged: boolean, card: CurationCard, actions?: ActionView[], assigned?: string) => (
+    const drawBrief = (
+      b: BriefView,
+      flagged: boolean,
+      card: CurationCard,
+      actions?: ActionView[],
+      assigned?: string,
+      subjects?: NearbySubject[],
+    ) => (
       <Box
         key={`brief:${card.key}:${b.particleId}`}
         flexDirection="column"
@@ -746,6 +926,12 @@ export const register: Register = (on, rawOptions) => {
             <Text size="caption" dimColor>{`source: ${b.source.text}`}</Text>
           )
         ) : null}
+        {(b.suggested ?? []).map((line) => (
+          <Text key={`suggested:${b.particleId}:${line}`} size="caption">
+            {line}
+          </Text>
+        ))}
+        {particleLink(b.particleId, b.linkLabel, `open:${card.key}:${b.particleId}`)}
         {assigned ? (
           <Text key={`assigned:${b.particleId}`} color="success" weight="semibold">
             {`✓ ${assigned}`}
@@ -753,9 +939,21 @@ export const register: Register = (on, rawOptions) => {
         ) : null}
         {S.form && S.form.owner === `member:${b.particleId}` ? (
           drawForm(S.form)
-        ) : actions && !S.form ? (
+        ) : (actions || subjects?.length) && !S.form ? (
           <Box flexDirection="row" flexWrap="wrap" gap="sm">
-            {actions.map((a) => (
+            {(subjects ?? []).map((n) => (
+              <Button
+                key={`nearby:${b.particleId}:${n.subjectId}`}
+                label={n.label}
+                onPress={() =>
+                  void act($, "assign-subject", card, card.kind === "subjectless_source" ? b : undefined, undefined, {
+                    subjectId: n.subjectId,
+                    name: n.name,
+                  })
+                }
+              />
+            ))}
+            {(actions ?? []).map((a) => (
               <Button
                 key={`member:${b.particleId}:${a.gesture}`}
                 label={a.label}
@@ -776,7 +974,16 @@ export const register: Register = (on, rawOptions) => {
             </Text>
           );
         case "brief":
-          return drawBrief(r.brief, r.flagged, card, r.actions, r.assigned);
+          return drawBrief(r.brief, r.flagged, card, r.actions, r.assigned, r.subjects);
+        case "others":
+          return S.form ? null : (
+            <Button
+              key={`others:${card.key}`}
+              label={`${r.open ? "▾" : "▸"} ${r.label}`}
+              plain
+              onPress={() => void toggleOthers($, card)}
+            />
+          );
         // Like every other control, these wait while a form is open: a form is
         // drawn inside its belief's box, so moving that belief off the page
         // would hide the form with nothing left to press.
@@ -810,6 +1017,35 @@ export const register: Register = (on, rawOptions) => {
           ) : (
             <Text key={`ref:${i}`}>{r.url.text}</Text>
           );
+        case "details": {
+          // Rarely needed, so folded: one line until the operator opens it.
+          // An id the record names is listed under it as a link to that
+          // claim's page, since a line of text cannot hold one.
+          const open = S.detailsOpen.has(card.key);
+          const ids = [...new Set(r.lines.flatMap((line) => line.flatMap((p) => (p.particleId ? [p.particleId] : []))))];
+          return (
+            <Box key={`details:${card.key}`} flexDirection="column" gap="xs">
+              <Button
+                key={`details:${card.key}:toggle`}
+                label={`${open ? "▾" : "▸"} ${r.summary}`}
+                plain
+                onPress={() => {
+                  if (open) S.detailsOpen.delete(card.key);
+                  else S.detailsOpen.add(card.key);
+                  redraw($);
+                }}
+              />
+              {open
+                ? r.lines.map((line, n) => (
+                    <Text key={`details:${card.key}:${n}`} size="caption" dimColor>
+                      {line.map((p) => p.text).join("")}
+                    </Text>
+                  ))
+                : null}
+              {open ? ids.map((id) => particleLink(id, particleLinkLabel(id), `details:${card.key}:open:${id}`)) : null}
+            </Box>
+          );
+        }
         case "break":
           return null;
         default:
@@ -826,7 +1062,10 @@ export const register: Register = (on, rawOptions) => {
         readOnly: S.readOnly,
         assigned: S.assigned.get(card.key),
         page: { start: S.pages.get(card.key) ?? 0, size: PAGE_SIZE },
+        others: S.others.has(card.key),
+        nearby: S.nearby,
       });
+      loadNearby($, nearbyWanted(view, S.nearby));
       const helpOpen = S.helpOpen.has(card.key);
       return (
         <Box
@@ -904,8 +1143,25 @@ export const register: Register = (on, rawOptions) => {
     } else {
       body.push(
         <Text key="count" size="caption" dimColor>
-          {queueHeader(S.cards.length, S.openCount)}
+          {queueHeader(S.cards.length, S.openCount, S.reach)}
         </Text>,
+      );
+      const reachLine = reachText(S.reach);
+      if (reachLine) {
+        body.push(
+          <Text key="reach" size="caption" dimColor>
+            {reachLine}
+          </Text>,
+        );
+      }
+      if (S.onRequestLine) {
+        body.push(
+          <Text key="on-request" size="caption" dimColor>
+            {S.onRequestLine}
+          </Text>,
+        );
+      }
+      body.push(
         <Box key="filters" flexDirection="row" flexWrap="wrap" gap="sm" alignItems="center">
           <Select
             key="kind"
@@ -925,8 +1181,20 @@ export const register: Register = (on, rawOptions) => {
               void load($);
             }}
           />
+          {S.reach ? (
+            <Button
+              key="dormant"
+              label={`${S.dormant ? "☑" : "☐"} ${DORMANT_LABEL}`}
+              plain
+              onPress={() => {
+                S.dormant = !S.dormant;
+                void load($);
+              }}
+            />
+          ) : null}
         </Box>,
       );
+      if (S.reachNotice) body.push(<Text key="reach-notice" dimColor>{S.reachNotice}</Text>);
       if (S.readOnly) body.push(<Text key="readonly" color="warning">{readOnlyText(S.readOnlyReason)}</Text>);
       if (S.semanticSkipped) body.push(<Text key="semantic-skipped" dimColor>{SEMANTIC_SKIPPED_TEXT}</Text>);
       for (const [i, n] of S.notices.entries()) {
@@ -963,7 +1231,7 @@ export const register: Register = (on, rawOptions) => {
       } else {
         body.push(
           <Text key="empty" dimColor>
-            {`✓ ${emptyText(S.openCount)}`}
+            {`✓ ${emptyText(S.openCount, S.reach)}`}
           </Text>,
         );
       }

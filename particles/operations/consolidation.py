@@ -54,22 +54,42 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import time as wall_time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from particles import db
+from particles import db, egress
 from particles.config import get_config
-from particles.core.consolidation_cadence import CensusDecision, decide_census, is_due
+from particles.core.consolidation_cadence import (
+    CensusDecision,
+    decide_census,
+    is_due,
+    is_due_at_slot,
+    next_due_slot,
+    next_slot,
+    parse_run_at,
+    schedule_warnings,
+    served_slot,
+)
 from particles.core.contradiction_disclosure import ConfirmedPair, census_sides
 from particles.core.progress import ProgressCallback, ProgressEvent
 from particles.core.schema import SuggestMode
-from particles.core.spend_budget import ClassRate, RoundCandidate, admit_round, decide_spend
+from particles.core.spend_budget import (
+    ClassRate,
+    RoundCandidate,
+    admit_round,
+    decide_spend,
+)
 from particles.core.status import Status
+from particles.core.update_starvation import PAYLOAD_KEY as UPDATE_STARVED_PAYLOAD_KEY
+from particles.core.update_starvation import StarvedStreak
 from particles.db import store_of, write_transaction
+from particles.egress import EgressRefused
 from particles.ingest.absence import absences_last
 from particles.ingest.ladder_shell import rung_tally
 from particles.ingest.retirement_cap import count_capped
@@ -91,6 +111,7 @@ from particles.llm.usage import (
 )
 from particles.operations._llm import llm_circuit_open
 from particles.operations.abstraction import AbstractionReport, run_abstraction_pass
+from particles.operations.census_changes import CensusChangeReport, put_census_changes
 from particles.operations.closure_measure import (
     PAYLOAD_KEY as CLOSURE_PAYLOAD_KEY,
 )
@@ -107,8 +128,15 @@ from particles.operations.contradiction_disclosure import (
     covered_pair_set,
     run_disclosure,
 )
-from particles.operations.curation.cards import CardKind, CurationCard
+from particles.operations.curation.cards import (
+    CardKind,
+    CurationCard,
+    is_on_request,
+    session_bound_line,
+)
 from particles.operations.curation.collect import cards_from_findings, collect_cards
+from particles.operations.curation.duplicate_groups import cross_subject_counts
+from particles.operations.curation.reach import census_reached_ids
 from particles.operations.curation.session import _suppressed_keys, build_curation_queue
 from particles.operations.curation.snapshot import QueueSource, collect_and_persist
 from particles.operations.embed_backfill import (
@@ -125,6 +153,13 @@ from particles.operations.extract_budget import (
     render_budget_clause,
 )
 from particles.operations.extraction_reads import ReadSummary, plan_reads
+from particles.operations.graph_titles import PAYLOAD_KEY as GROUP_TITLES_PAYLOAD_KEY
+from particles.operations.graph_titles import (
+    GroupTitlesRun,
+    render_cycle_line,
+    run_cycle_pass,
+)
+from particles.operations.graph_titles import unavailable_reason as group_titles_unavailable
 from particles.operations.held_release import ReleaseReport, run_release
 from particles.operations.lint import ContradictionProbeControl
 from particles.operations.lint.contestedness import contested_findings_for
@@ -135,7 +170,19 @@ from particles.operations.lint.contradictions import (
 )
 from particles.operations.lint.open_inconsistency import open_inconsistency_findings
 from particles.operations.modality import reclassified_particle_ids_since
+from particles.operations.owner_labels import bar_lines
 from particles.operations.paraphrases import ParaphraseReport, run_paraphrases
+from particles.operations.pass_one_order import (
+    BacklogFloor,
+    ExtractClassesSummary,
+    OrderPolicy,
+    held_slots,
+    order_pass_one,
+    queue_class,
+    round_window,
+    summarise_classes,
+    transcript_hold,
+)
 from particles.operations.rank_lift_monitor import (
     PAYLOAD_KEY as RANK_LIFT_PAYLOAD_KEY,
 )
@@ -154,6 +201,11 @@ from particles.operations.reconcile import (
     reconcile_supersession,
     reconcile_updates,
 )
+from particles.operations.restated_links import (
+    RestatedLinksReport,
+    link_restated_claims,
+    render_restated_line,
+)
 from particles.operations.spend_estimate import (
     PassEstimate,
     context_call_estimate,
@@ -161,6 +213,21 @@ from particles.operations.spend_estimate import (
     planned_extraction_estimate,
     probe_estimate,
 )
+from particles.operations.subject_classes import (
+    SUBJECT_CLASSES_PAYLOAD_KEY,
+    ClassFillRun,
+    fill_subject_classes,
+    render_class_fill_line,
+)
+from particles.operations.subject_graph import (
+    GRAPH_PAYLOAD_KEY,
+    GraphMeasure,
+    StitchRun,
+    measure_graph,
+    render_stitch_line,
+    run_structural,
+)
+from particles.operations.update_starvation import render_starved_line, streak_for_run
 from particles.operations.utility_exposure import ExposureReader
 from particles.operations.utility_mining import (
     SessionMine,
@@ -170,6 +237,7 @@ from particles.operations.utility_mining import (
     plan_harvested_session,
     record_session_mine,
 )
+from particles.operations.validity import RegenerateSummary, regenerate_validity
 from particles.secrets import redact_known_secrets
 from particles.store.curation_snapshot_store import CollectionScope, latest_snapshot
 from particles.store.event_store import (
@@ -185,7 +253,12 @@ from particles.store.particle_store import (
     get_particles_by_ids,
     get_particles_by_status,
 )
-from particles.store.probe_verdict_store import ShadowStanding, shadow_standings
+from particles.store.probe_verdict_store import (
+    OwnerStanding,
+    ShadowStanding,
+    owner_standings,
+    shadow_standings,
+)
 
 if sys.platform != "win32":
     import fcntl
@@ -206,6 +279,13 @@ RUN_PAYLOAD_FORMAT = 1
 #: change is visible in the audit trail.
 _RUN_PURPOSES: tuple[str, ...] = ("extraction", "semantic_lint", "abstraction", "use_judge")
 
+#: The purposes a run record names beside those. ``group_title`` is recorded
+#: and never decides whether the cycle's other LLM passes run: it falls back to
+#: ``llm.default``, so counting it in the key check would switch every semantic
+#: pass off on an engine that routes the four above to a keyless provider. The
+#: titles pass asks for its own key.
+_RECORDED_PURPOSES: tuple[str, ...] = (*_RUN_PURPOSES, "group_title")
+
 ProjectionRunner = Callable[[], Awaitable[dict[str, Any]]]
 
 #: The actor every scheduled run records under; the cadence, the watermark and
@@ -217,19 +297,24 @@ PASS_ORDER: tuple[str, ...] = (
     "refresh",
     "extract",
     "embed",
+    "validity",
     "reconcile",
     "reconcile_updates",
     "paraphrases",
     "reanchor",
     "release",
+    "restated_links",
+    "subject_classes",
     "census",
     "disclose",
+    "stitch",
     "curation",
     "utility",
     "abstraction",
     "projection",
     "rank_lift",
     "measure",
+    "group_titles",
 )
 
 
@@ -373,12 +458,17 @@ class CycleLock:
 
     ``fd`` is the descriptor holding the kernel lock, or ``None`` for a
     pid-and-age fallback lock. ``info`` is the holder description written into
-    the lock file.
+    the lock file. ``died`` is the description a holder left behind when its
+    process ended without releasing the lock, or ``None``. ``defer`` names the
+    passes this cycle leaves out because a run was killed in them (see
+    :func:`_killed_in`); the cycle sets it, the lock only carries it.
     """
 
     path: Path
     fd: int | None = None
     info: dict[str, Any] = field(default_factory=dict)
+    died: dict[str, Any] | None = None
+    defer: frozenset[str] = frozenset()
     _mutex: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _stop: threading.Event = field(default_factory=threading.Event, repr=False)
     _thread: threading.Thread | None = field(default=None, repr=False)
@@ -398,7 +488,7 @@ class CycleLock:
             if self.fd is not None:
                 _overwrite_description(self.fd, data)
                 return
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o644)
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600)
             try:
                 _overwrite_description(fd, data)
             finally:
@@ -633,15 +723,40 @@ def _format_held(data: dict[str, Any] | None, timeout_minutes: int) -> LockHeld:
     return LockHeld(f"{reason} — skipped", warning)
 
 
-def _new_description(mark: str) -> dict[str, Any]:
+def _killed_in(died: dict[str, Any] | None) -> list[str]:
+    """The passes an unbroken run of killed cycles died in, oldest first.
+
+    A cycle that ends normally empties the lock file, so a description still
+    there when the kernel lock is free belongs to a process that was killed
+    (out of memory, ``SIGKILL``, power loss). Its ``pass`` is where it died,
+    and its own ``killed_in`` is the list it inherited the same way. A killed
+    cycle writes no run record, so without this list a scheduled run is
+    retried from the top after every restart and dies at the same pass again.
+    The list ends with the first cycle that releases the lock.
+    """
+    if died is None:
+        return []
+    inherited = died.get("killed_in")
+    names = [n for n in inherited if isinstance(n, str)] if isinstance(inherited, list) else []
+    current = died.get("pass")
+    if isinstance(current, str) and current and current not in names:
+        names.append(current)
+    return names
+
+
+def _new_description(mark: str, died: dict[str, Any] | None = None) -> dict[str, Any]:
     now = _utcnow().isoformat()
-    return {
+    info: dict[str, Any] = {
         "pid": os.getpid(),
         "started_at": now,
         "host": _host(),
         "heartbeat_at": now,
         "lock": mark,
     }
+    killed = _killed_in(died)
+    if killed:
+        info["killed_in"] = killed
+    return info
 
 
 def _acquire_fallback(path: Path, timeout_minutes: int) -> CycleLock | LockHeld:
@@ -655,7 +770,7 @@ def _acquire_fallback(path: Path, timeout_minutes: int) -> CycleLock | LockHeld:
         )
     for attempt in range(2):
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             if attempt > 0 or not _reclaim_stale_lock(path, timeout_minutes):
                 return _format_held(_read_description(path), timeout_minutes)
@@ -694,12 +809,14 @@ def acquire_cycle_lock(
     kernel lock, confirm the descriptor still names the path, read the
     existing description, and only then write this holder's.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
+    db.make_private_directory(path.parent)
     if sys.platform == "win32":
         return _acquire_fallback(path, timeout_minutes)
     host = _host()
     for _attempt in range(2):
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        # Owner-only: whoever can open the file can hold its lock (RC4).
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        db.close_to_others(path)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -715,6 +832,7 @@ def acquire_cycle_lock(
             _unlock(fd)
             continue
         existing = _read_description(path)
+        died: dict[str, Any] | None = None
         if existing is not None:
             if existing.get("lock") is None:
                 # A pre-change holder takes no kernel lock.
@@ -736,7 +854,18 @@ def acquire_cycle_lock(
                     existing.get("pid"),
                     existing.get("host"),
                 )
-        lock = CycleLock(path, fd, _new_description(_KERNEL_MARK))
+            if existing.get("lock") is not None:
+                # The kernel lock is free and the description was never
+                # cleared: its holder was killed.
+                died = existing
+                log.warning(
+                    "consolidation: the run of pid %s started %s ended without releasing "
+                    "the cycle lock%s",
+                    existing.get("pid"),
+                    existing.get("started_at"),
+                    f", in pass {existing['pass']}" if existing.get("pass") else "",
+                )
+        lock = CycleLock(path, fd, _new_description(_KERNEL_MARK, died), died=died)
         lock.write_description()
         lock._start_heartbeat(heartbeat_seconds)
         return lock
@@ -880,6 +1009,12 @@ class ConsolidationReport(BaseModel):
     lock_warning: str | None = None
     started_at: datetime = Field(default_factory=_utcnow)
     completed_at: datetime | None = None
+    # with ``consolidation.run_at`` set, the slot this run serves
+    # (the set time nearest its start), how far from it the run started
+    # (negative before it), and the slot the next scheduled run is due at.
+    scheduled_slot: datetime | None = None
+    late_by_seconds: float | None = None
+    next_scheduled_slot: datetime | None = None
 
     # §4 scope. ``scope`` records what was asked for; ``effective_scope`` what
     # actually ran ("store" on a first run with no watermark). ``watermark``
@@ -946,6 +1081,19 @@ class ConsolidationReport(BaseModel):
     pending_restatement_shadow: int = 0
     #: Restatement pairs over ``generation.restatement.max_judged``, not asked.
     pending_restatement_unasked: int = 0
+    #: Earlier claims looked for in an edited source's new text before the
+    #: cascade retired them, and of those the re-asks.
+    pending_still_stated_asked: int = 0
+    pending_still_stated_reasked: int = 0
+    #: Claims the new text still states that would have been kept (shadow).
+    pending_still_stated_shadow: int = 0
+    #: Claims kept because the new text still states them.
+    pending_still_stated_kept: int = 0
+    #: Asked claims the rung abstained on: no anchor, and anchors or words missing.
+    pending_still_stated_no_anchor: int = 0
+    pending_still_stated_not_found: int = 0
+    #: Claims not asked: a candidate was near or a reading spoke against them.
+    pending_still_stated_not_asked: int = 0
     #: Snapshots with a failed LLM call: the pipeline handed them back PENDING.
     #: Not extracted; the next run retries them behind every snapshot not yet
     #: tried.
@@ -994,6 +1142,12 @@ class ConsolidationReport(BaseModel):
     # one. Local and model-free, so it runs on degraded nights too.
     embed: EmbedBackfillReport | None = None
 
+    # Pass 1c — the validity pass: the prose-date default on claims
+    # stored since the last run, and a regeneration after a cue-rule edit.
+    # Deterministic and model-free, so it runs on degraded
+    # nights too.
+    validity: RegenerateSummary | None = None
+
     # Pass 2 — reconcile sweep (probe-bearing: one semantic_lint call per
     # candidate pair, capped at consolidation.max_reconcile_probes).
     reconcile_demoted: int = 0
@@ -1009,13 +1163,34 @@ class ConsolidationReport(BaseModel):
     #: cosine first) and ``update_not_reached`` counts them.
     update_cap_reached: bool = False
     update_not_reached: int = 0
+    #: Per probe tier ("0", "1", "2"), the qualifying pairs after the ledger
+    #: skip, those asked, and those the cap left, the per-tier split of
+    #: ``update_not_reached``.
+    update_tier_pairs: dict[str, int] = Field(default_factory=dict)
+    update_tier_probed: dict[str, int] = Field(default_factory=dict)
+    update_tier_not_reached: dict[str, int] = Field(default_factory=dict)
     # qualifying pairs the probe-verdict ledger had already cleared.
     update_previously_cleared: int = 0
     # confirmed pairs that give a fixed slot two values, each opened
     # for review with both claims left ACTIVE instead of retired.
     update_fixed_slot: int = 0
+    # the gather's accounting. Pairs that reached the lineage-and-date
+    # check, those it refused, and those only the ``multi`` regime's
+    # attribution clause refused.
+    update_gathered_pairs: int = 0
+    update_order_declined: int = 0
+    update_attribution_declined: int = 0
+    # gathered pairs the lineage-and-date check qualified and the
+    # observer gate then declined; disjoint from the two above.
+    update_observer_declined: int = 0
+    # the streak this run recorded, when attribution has starved
+    # the sweep for ``consolidation.update_starved_days`` (carried forward by a
+    # run that skipped the pass).
+    update_starved: StarvedStreak | None = None
     # Pass 2b': the paraphrases pass, its own sub-report.
     paraphrases: ParaphraseReport | None = None
+    # Pass 2e: the restated-claim links, its own sub-report.
+    restated_links: RestatedLinksReport | None = None
     # Pass 2c: the re-anchor pass, its own sub-report.
     reanchor: ReanchorReport | None = None
     # Pass 2d: the held-claim release pass, its own sub-report.
@@ -1053,9 +1228,18 @@ class ConsolidationReport(BaseModel):
     contradiction_candidate_pairs: int = 0
     contradiction_intra_scope_pairs: int = 0
     contradiction_probes_run: int = 0
+    # The probe cap in force for this run (``audit.max_contradiction_probes``
+    # as the run read it), so a record says which bound stopped the census
+    # without the reader knowing the config of that night. ``None`` when the
+    # probe did not run.
+    contradiction_probe_cap: int | None = None
     # candidate pairs not probed because the probe-verdict ledger
     # already cleared them; outside ``contradiction_candidate_pairs``.
     contradiction_previously_cleared: int = 0
+    # of the candidate pairs, those with a side a session reached
+    # (tier R, after the ledger), and of the probes, those spent on them.
+    contradiction_reached_pairs: int = 0
+    contradiction_reached_probed: int = 0
     # the second reading of each flag, as in the interactive audit.
     # ``contradiction_verified`` False means every flag was counted.
     contradiction_verified: bool = False
@@ -1077,6 +1261,10 @@ class ConsolidationReport(BaseModel):
     # the candidate pairs each withholding rung kept out of the
     # duplicate groups, by stamp; None for a rung switched off.
     duplicate_withheld: dict[str, int | None] = Field(default_factory=dict)
+    # the carded duplicate pairs whose sides share no Subject,
+    # and the groups holding one.
+    duplicate_cross_subject_pairs: int = 0
+    duplicate_cross_subject_groups: int = 0
     # what the census's contradiction ladder did, None when the
     # census did not probe.
     contradiction_ladder: CensusLadder | None = None
@@ -1086,6 +1274,10 @@ class ConsolidationReport(BaseModel):
         default_factory=list, exclude=True
     )
     contradiction_confirmed_pairs: list[ConfirmedPair] = Field(default_factory=list, exclude=True)
+    # the census changes put to the update question this run, and the
+    # pairs among them handed to pass 3b to disclose.
+    census_changes: CensusChangeReport | None = None
+    census_change_pairs: list[ConfirmedPair] = Field(default_factory=list, exclude=True)
 
     # Pass 3b — the contradiction disclosure.
     disclosure: DisclosureReport | None = None
@@ -1103,6 +1295,13 @@ class ConsolidationReport(BaseModel):
     # below stay in the run record; the cards live in `curation_snapshots`.
     curation_queue: list[str] = Field(default_factory=list)
     curation_queue_total: int = 0
+    #: Subjectless claims the collection left out of the subject cards as
+    #: reporting only their session's moment. Not in
+    #: ``curation_queue_total``.
+    curation_session_bound: int = 0
+    #: Pass 3's left-out claims, handed to pass 4's persisted build. Working
+    #: state, not a run-record field.
+    curation_session_bound_ids: list[str] = Field(default_factory=list, exclude=True)
     # the collection this run wrote. A pointer, not the blob —
     # the audit trail says which snapshot the night produced without carrying
     # megabytes of derived cards in an append-only event.
@@ -1110,6 +1309,10 @@ class ConsolidationReport(BaseModel):
     #: When the served collection was built, on a night that skipped the census
     #: and served the last stored one. None when this run wrote it.
     curation_snapshot_built_at: datetime | None = None
+    #: How the reach rule divided the open cards this run queued, with the
+    #: awake and dormant counts per kind. None when pass 4 did
+    #: not run.
+    curation_reach: dict[str, Any] | None = None
 
     # Pass 5 — utility mining. ``utility_behavioural_exhausted_after`` is the
     # session count at which the shared per-run behavioural budget ran out
@@ -1139,6 +1342,23 @@ class ConsolidationReport(BaseModel):
     #: The previous run's measure, for the report's comparison. Not recorded.
     closure_previous: ClosureMeasure | None = Field(default=None, exclude=True)
 
+    # Pass 3c — the subject graph's structure: tonight's snapshot
+    # and first placements. The run record's ``graph`` key is pass 6b's.
+    stitch: StitchRun | None = None
+    #: The ``graph`` key: the snapshot's figures, the first-placement island
+    #: rate and what left the main body. Set by pass 6b.
+    graph: GraphMeasure | None = None
+
+    # Pass 6c — written group titles: the titles the overview
+    # groups of the most-connected subjects lacked, written off the read path.
+    # Recorded under the run record's ``group_titles`` key.
+    group_titles: GroupTitlesRun | None = None
+
+    # Pass 2f — the Wikidata class fill: missing and expired
+    # class-cache rows and missing class labels, under the per-run cap.
+    # Recorded under the run record's ``subject_classes`` key.
+    subject_classes: ClassFillRun | None = None
+
     # The run-level batch-wait budget's account; None for a run
     # recorded without one (the interactive audit).
     batch_wait: BatchWaitSummary | None = None
@@ -1149,6 +1369,9 @@ class ConsolidationReport(BaseModel):
     # Pass 1's nightly extraction budget and what it did; None when
     # no extraction budget applied.
     extract_budget: ExtractBudgetSummary | None = None
+    # Pass 1's queue classes and the backlog floor; None when
+    # pass 1 did not reach its listing.
+    extract_classes: ExtractClassesSummary | None = None
     #: Why the census ran without its contradiction probe this run, when the
     #: budget skipped it; the headline then reads "not probed".
     census_probe_skipped: str | None = None
@@ -1169,12 +1392,22 @@ class ConsolidationReport(BaseModel):
     rung_counts: dict[str, Any] = Field(default_factory=dict)
     #: Pairs the per-entry update bound held back this run.
     capped_updates: int = 0
-    #: Each shadow rung's running precision, read from the probe
-    #: ledger for the report. Not recorded: the ledger is the record.
+    #: Each shadow rung's agreement with the model probe (ADR
+    #: 0433 §4), read from the probe ledger for the report. Not recorded: the
+    #: ledger is the record.
     shadow_standings: list[ShadowStanding] = Field(default_factory=list, exclude=True)
+    #: Each label set's tally of the owner's labels, which its admission bar
+    #: reads (§5). Not recorded, for the same reason.
+    owner_standings: list[OwnerStanding] = Field(default_factory=list, exclude=True)
 
     #: Event id of the written run record.
     event_id: str | None = None
+
+    @property
+    def update_tier_left(self) -> str:
+        """The cap disclosure's per-tier split of the pairs left, or ``""``."""
+        left = [f"tier {t}: {n:,}" for t, n in sorted(self.update_tier_not_reached.items()) if n]
+        return f"; left by tier: {', '.join(left)}" if left else ""
 
     def count(self, kind: CardKind) -> int:
         """The census count for one card class (0 when absent)."""
@@ -1231,6 +1464,66 @@ def _event_started_at(event: OperatorEvent) -> datetime:
         with contextlib.suppress(ValueError):
             return _as_utc(datetime.fromisoformat(raw))
     return _as_utc(event.occurred_at)
+
+
+def _event_scheduled_slot(event: OperatorEvent) -> datetime | None:
+    """The set time the run served, or ``None`` when it recorded none."""
+    raw = (event.payload or {}).get("scheduled_slot")
+    if isinstance(raw, str):
+        with contextlib.suppress(ValueError):
+            return _as_utc(datetime.fromisoformat(raw))
+    return None
+
+
+def _census_basis(event: OperatorEvent | None, *, by_slot: bool) -> datetime | None:
+    """When the last census counts as having run, for the census cadence.
+
+    With ``consolidation.run_at`` set, the slot its run served when the run
+    started late, so a late run does not move the census a day.
+    A run that started before its slot keeps its start, the earlier of the two,
+    so the census never reports having run at an instant after the run did.
+    Otherwise, or for a record that names no slot, its ``started_at``.
+    """
+    if event is None:
+        return None
+    started = _event_started_at(event)
+    slot = _event_scheduled_slot(event) if by_slot else None
+    return min(slot, started) if slot is not None else started
+
+
+def consolidation_schedule() -> tuple[wall_time, tzinfo] | None:
+    """``consolidation.run_at`` and its zone, or ``None`` when no set time is configured.
+
+    The zone is loaded here, in the shell, because loading one reads tz data;
+    the slot arithmetic in ``core.consolidation_cadence`` takes it ready.
+    """
+    cfg = get_config().consolidation
+    if cfg.run_at is None:
+        return None
+    return parse_run_at(cfg.run_at), ZoneInfo(cfg.time_zone)
+
+
+def consolidation_schedule_warnings() -> list[str]:
+    """What ``config validate`` and ``hook doctor`` say about the schedule settings.
+
+    :func:`~particles.core.consolidation_cadence.schedule_warnings` over the
+    loaded ``consolidation`` section.
+    """
+    cfg = get_config().consolidation
+    return schedule_warnings(
+        run_at=cfg.run_at,
+        min_interval_hours=cfg.min_interval_hours,
+        default_min_interval_hours=type(cfg).model_fields["min_interval_hours"].default,
+    )
+
+
+def _not_due_at_slot_reason(next_due: datetime, zone_name: str, zone: tzinfo) -> str:
+    """The skip disclosure under ``consolidation.run_at``."""
+    local = next_due.astimezone(zone)
+    return (
+        f"not due: next run at {next_due:%Y-%m-%d %H:%M} UTC "
+        f"({local:%H:%M} {zone_name}, consolidation.run_at)"
+    )
 
 
 def _event_successful(event: OperatorEvent) -> bool:
@@ -1371,7 +1664,13 @@ def build_run_payload(
     rungs: Mapping[str, Any] | None = None,
     extract_budget: ExtractBudgetSummary | None = None,
     rank_lift: RankLiftMonitorReport | None = None,
+    extract_classes: ExtractClassesSummary | None = None,
     capped_updates: int = 0,
+    scheduled_slot: datetime | None = None,
+    late_by_seconds: float | None = None,
+    group_titles: GroupTitlesRun | None = None,
+    subject_classes: ClassFillRun | None = None,
+    graph: GraphMeasure | None = None,
 ) -> dict[str, Any]:
     """The versioned ``CONSOLIDATION_RUN`` payload (``format: 1``).
 
@@ -1397,7 +1696,15 @@ def build_run_payload(
     ``rank_lift`` is additive too: the monitor's reading of every
     view, omitted for a run that did not monitor. ``capped_updates`` is
     additive too: the pairs the per-entry update bound sent to
-    rung 3 or left for review, written on every run.
+    rung 3 or left for review, written on every run. ``scheduled_slot`` and
+    ``late_by_seconds`` are additive too: the set time the run
+    served and how far from it the run started, written when
+    ``consolidation.run_at`` is set and omitted otherwise. ``group_titles`` is
+    additive too: how many group titles the run wrote, kept,
+    dropped and reworded, and the subjects the budget or the cap left without,
+    omitted for a run whose pass was skipped. ``extract_classes`` is additive
+    too: pass 1's work per queue class and what the backlog floor
+    held back, omitted for a run whose pass 1 did not reach its listing.
     """
     payload: dict[str, Any] = {
         "format": RUN_PAYLOAD_FORMAT,
@@ -1434,10 +1741,23 @@ def build_run_payload(
     if extract_budget is not None:
         # additive, like ``budget``.
         payload["extract_budget"] = extract_budget.payload()
+    if extract_classes is not None:
+        # additive, like ``extract_budget``.
+        payload["extract_classes"] = extract_classes.payload()
     if closure is not None:
         payload[CLOSURE_PAYLOAD_KEY] = closure.payload()
     if rank_lift is not None:
         payload[RANK_LIFT_PAYLOAD_KEY] = rank_lift.payload()
+    if scheduled_slot is not None:
+        payload["scheduled_slot"] = scheduled_slot.isoformat()
+        payload["late_by_seconds"] = round(late_by_seconds or 0.0, 3)
+    if group_titles is not None:
+        payload[GROUP_TITLES_PAYLOAD_KEY] = group_titles.payload()
+    if subject_classes is not None:
+        payload[SUBJECT_CLASSES_PAYLOAD_KEY] = subject_classes.payload()
+    if graph is not None:
+        # additive, like ``closure``.
+        payload[GRAPH_PAYLOAD_KEY] = graph.payload()
     return payload
 
 
@@ -1445,7 +1765,7 @@ def _current_providers() -> dict[str, str]:
     """provider:model per cycle purpose — a config read, no client construction."""
     llm_cfg = get_config().llm
     out: dict[str, str] = {}
-    for purpose in _RUN_PURPOSES:
+    for purpose in _RECORDED_PURPOSES:
         selection = llm_cfg.for_purpose(purpose)
         out[purpose] = f"{selection.provider}:{selection.model}"
     return out
@@ -1535,18 +1855,41 @@ async def run_consolidation(
     # audit writes the same event type but runs none of the cross-session
     # passes). A degraded run still satisfies cadence: deliberate, so a
     # key-less setup retries next interval instead of hot-looping.
+    schedule = consolidation_schedule()
     if if_due:
         last_for_cadence = await latest_run_event(session, actor=actor, successful_only=True)
-        last_completed = (
-            _event_completed_at(last_for_cadence) if last_for_cadence is not None else None
-        )
-        if not is_due(last_completed, _utcnow(), cfg.min_interval_hours):
-            report.outcome = "skipped"
-            report.skip_reason = (
-                f"not due: last successful run {last_completed:%Y-%m-%d %H:%M} UTC is "
-                f"younger than consolidation.min_interval_hours ({cfg.min_interval_hours}h)"
+        if schedule is not None:
+            # due once the set time has passed and no run started
+            # in its claim window.
+            run_at, zone = schedule
+            last_started = (
+                _event_started_at(last_for_cadence) if last_for_cadence is not None else None
             )
-            return report
+            if last_started is not None and not is_due_at_slot(
+                last_started, _utcnow(), run_at, zone
+            ):
+                report.outcome = "skipped"
+                report.skip_reason = _not_due_at_slot_reason(
+                    next_due_slot(last_started, run_at, zone), cfg.time_zone, zone
+                )
+                return report
+        else:
+            last_completed = (
+                _event_completed_at(last_for_cadence) if last_for_cadence is not None else None
+            )
+            if not is_due(last_completed, _utcnow(), cfg.min_interval_hours):
+                report.outcome = "skipped"
+                report.skip_reason = (
+                    f"not due: last successful run {last_completed:%Y-%m-%d %H:%M} UTC is "
+                    f"younger than consolidation.min_interval_hours ({cfg.min_interval_hours}h)"
+                )
+                return report
+    if schedule is not None:
+        run_at, zone = schedule
+        slot = served_slot(report.started_at, run_at, zone)
+        report.scheduled_slot = slot
+        report.late_by_seconds = (report.started_at - slot).total_seconds()
+        report.next_scheduled_slot = next_slot(slot, run_at, zone)
 
     lock = acquire_cycle_lock(
         lock_path if lock_path is not None else cycle_lock_path(),
@@ -1559,6 +1902,16 @@ async def run_consolidation(
         report.skip_reason = lock.reason
         report.lock_warning = lock.warning
         return report
+    if if_due:
+        # A scheduled run leaves out the passes an unbroken run of killed
+        # cycles died in, so that it completes and writes its record. A run
+        # the operator starts by hand tries every pass.
+        lock.defer = frozenset(_killed_in(lock.died))
+        if lock.defer:
+            log.warning(
+                "consolidation: deferring pass(es) %s for this run: a run was killed in each",
+                ", ".join(sorted(lock.defer, key=_pass_position)),
+            )
     lock_token = _active_lock.set(lock)
     progress = _RunProgress(on_progress) if on_progress is not None else None
     progress_token = _active_progress.set(progress)
@@ -1634,6 +1987,19 @@ async def run_consolidation(
             else:
                 await _run_pass(
                     session, report, "embed", lambda: _pass_embed(session, report, actor=actor)
+                )
+
+            # ----------------------------------- pass 1c: validity
+            # After pass 1, so the claims extraction just stored are dated in
+            # the same run, and before the curation refresh, whose cards then
+            # carry the date. Reads every ACTIVE claim, since a cue-rule edit
+            # can date one an earlier rule skipped. No model call, so it is not
+            # gated on ``semantic_ok``.
+            if not get_config().validity_backfill.consolidate:
+                _skip(report, "validity", "validity_backfill.consolidate is false")
+            else:
+                await _run_pass(
+                    session, report, "validity", lambda: _pass_validity(session, report)
                 )
 
             # §4 delta scope — computed AFTER pass 1 (correction v1.74.1), so the
@@ -1751,6 +2117,42 @@ async def run_consolidation(
             else:
                 await _run_pass(session, report, "release", lambda: _pass_release(session, report))
 
+            # ------------------------------ pass 2e: restated links
+            # After every retirement of the night, so no link joins a claim
+            # retired tonight, and before the census and curation, which then
+            # see the pairs linked here as linked.
+            if not semantic_ok:
+                _skip(
+                    report,
+                    "restated_links",
+                    f"the duplicate judge is LLM-priced ({degrade_reason})",
+                )
+            elif get_config().links_suggest.cross_source.admitted == "none":
+                _skip(report, "restated_links", "links_suggest.cross_source.admitted is none")
+            else:
+                await _run_pass(
+                    session,
+                    report,
+                    "restated_links",
+                    lambda: _pass_restated_links(session, report, actor=actor),
+                )
+
+            # ----------------------------- pass 2f: subject_classes
+            # After the passes that create and move links, before projection
+            # and group titles, the passes that read a class. A capped network
+            # step with no LLM, so it runs on degraded nights too.
+            if not egress.allows(*egress.WIKIDATA_HOST):
+                _skip(report, "subject_classes", "network.egress refuses www.wikidata.org")
+            elif get_config().subjects.wikidata_class_max_items_per_run == 0:
+                _skip(report, "subject_classes", "subjects.wikidata_class_max_items_per_run is 0")
+            else:
+                await _run_pass(
+                    session,
+                    report,
+                    "subject_classes",
+                    lambda: _pass_subject_classes(session, report),
+                )
+
             # ------------------------------------------------- pass 3: census
             # the census has its own cadence. Gather the last census's
             # run record, decide (pure), then run it or disclose the skip.
@@ -1764,7 +2166,7 @@ async def run_consolidation(
             census = decide_census(
                 enabled=cfg.census.enabled,
                 interval_hours=cfg.census.interval_hours,
-                last_ran=_event_started_at(census_event) if census_event is not None else None,
+                last_ran=_census_basis(census_event, by_slot=schedule is not None),
                 now=_utcnow(),
                 store_wide=scope == "store",
             )
@@ -1821,6 +2223,16 @@ async def run_consolidation(
                 return 0
 
             await _run_pass(session, report, "disclose", _disclose)
+
+            # ------------------------------------------ pass 3c: stitch
+            # Zero-LLM and store-wide on every night, degraded ones included:
+            # connectivity is a property of the whole graph. After the
+            # disclosure and before curation, where the second step's cards
+            # will enter the same night's build.
+            if not get_config().consolidation.stitch.enabled:
+                _skip(report, "stitch", "consolidation.stitch.enabled is false")
+            else:
+                await _run_pass(session, report, "stitch", lambda: _pass_stitch(session, report))
 
             # ----------------------------------------- pass 4: curation queue
             # The census, not whatever pass ran last, decides whether there is
@@ -1945,12 +2357,27 @@ async def run_consolidation(
                 session, report, "measure", lambda: _pass_measure(session, report, actor=actor)
             )
 
+            # ----------------------------------- pass 6c: group_titles
+            # Last, because it is the one pass that writes nothing a later pass
+            # reads, and so the first the budget skips. A render never writes a
+            # title; this pass and `particles graph titles` do.
+            titles_off = group_titles_unavailable()
+            if titles_off is not None:
+                _skip(report, "group_titles", titles_off)
+            elif not semantic_ok:
+                _skip(report, "group_titles", f"titles are LLM-priced ({degrade_reason})")
+            else:
+                await _run_pass(
+                    session, report, "group_titles", lambda: _pass_group_titles(session, report)
+                )
+
             # ---------------------------------------- pass 7: record + report
             report.completed_at = _utcnow()
             report.llm_usage = usage.snapshot()
             report.rung_counts = tally.payload()
             report.capped_updates = capped.n
             report.shadow_standings = await shadow_standings(session)
+            report.owner_standings = await owner_standings(session)
             report.batch_wait = BatchWaitSummary.from_budget(budget)
             report.budget.spent_usd = report.llm_usage.priced_cost_usd
             if spend is not None:
@@ -1985,11 +2412,25 @@ async def run_consolidation(
                 batch_wait=report.batch_wait,
                 budget=report.budget,
                 extract_budget=report.extract_budget,
+                extract_classes=report.extract_classes,
                 closure=report.closure,
                 rungs=report.rung_counts,
                 rank_lift=report.rank_lift,
                 capped_updates=report.capped_updates,
+                scheduled_slot=report.scheduled_slot,
+                late_by_seconds=report.late_by_seconds,
+                group_titles=report.group_titles,
+                subject_classes=report.subject_classes,
+                graph=report.graph,
             )
+            # judged from this run's own record and the runs
+            # before it, so a later run reads exactly what this one decided.
+            report.update_starved = await streak_for_run(session, payload, report.completed_at)
+            if report.update_starved is not None:
+                payload[UPDATE_STARVED_PAYLOAD_KEY] = report.update_starved.payload()
+                log.warning(
+                    "%s", render_starved_line(report.update_starved, _census_payload(report))
+                )
             async with write_transaction(session):
                 event = await record_event(
                     session,
@@ -2027,6 +2468,25 @@ class _EmbedSkip(Exception):  # noqa: N818 — a control-flow signal, not an err
 
     Nothing was written; :func:`_run_pass` records the pass as skipped with the
     reason, and the beliefs wait for the next run.
+    """
+
+
+class _KilledSkip(Exception):  # noqa: N818 — a control-flow signal, not an error
+    """Raised for a pass a scheduled run leaves out because a run was killed in it.
+
+    See :func:`_killed_in`. :func:`_run_pass` records the pass as skipped with
+    the reason; the pass is tried again by the next cycle.
+    """
+
+
+class _UnscopedBudgetSkip(Exception):  # noqa: N818 — a control-flow signal, not an error
+    """Raised when the budget refuses a pass whose work is not delta-scoped.
+
+    :func:`_run_pass` records the pass as skipped with the reason and does not
+    mark the run budget-limited. That mark keeps the delta watermark where it
+    is so the next run redoes the delta; the titles pass has no
+    delta of its own, and holding the watermark for it would make every other
+    pass repeat its work each night the budget is tight.
     """
 
 
@@ -2100,7 +2560,20 @@ def _census_cap_estimate() -> PassEstimate:
     verifications = (
         min(audit.max_contradiction_verifications, probes) if audit.verify_contradictions else 0
     )
-    return probe_estimate(probes) + context_call_estimate("verification", verifications)
+    # each census change is a first update reading and, on a
+    # change, a confirming one on ``verification``; priced as if every one
+    # reached it.
+    changes = (
+        audit.max_census_change_readings
+        if audit.verify_contradictions and audit.census_changes_to_update
+        else 0
+    )
+    return (
+        probe_estimate(probes)
+        + context_call_estimate("verification", verifications, batched=True)
+        + context_call_estimate("semantic_lint", changes)
+        + context_call_estimate("verification", changes)
+    )
 
 
 def _abstraction_cap_estimate() -> PassEstimate:
@@ -2140,7 +2613,8 @@ async def _run_pass(
     """
     start = time.monotonic()
     held = _active_lock.get()
-    if held is not None:
+    deferred = held is not None and name in held.defer
+    if held is not None and not deferred:
         # Descriptive only: a failed write never fails the pass.
         try:
             held.set_pass(name)
@@ -2163,13 +2637,18 @@ async def _run_pass(
     if spend is not None:
         spend.pass_name = name
     try:
+        if deferred:
+            raise _KilledSkip(
+                "deferred: an earlier run was killed during this pass; "
+                "it runs again in the next cycle"
+            )
         entry.llm_calls = await body()
     except _BudgetSkip as skipped:
         # the body's gather found more than the budget has left.
         entry.status = "skipped"
         entry.detail = str(skipped)
         _note_budget_skip(report, name)
-    except (_EgressSkip, _EmbedSkip) as skipped:
+    except (_EgressSkip, _EmbedSkip, _UnscopedBudgetSkip, _KilledSkip) as skipped:
         entry.status = "skipped"
         entry.detail = str(skipped)
     except Exception as exc:  # noqa: BLE001 — §8: continue and report
@@ -2373,6 +2852,9 @@ _EXTRACT_COUNTERS = (
     _Counter("pending_restatement_lineage", "{n} restatement(s) recorded as updates"),
     _Counter("pending_restatement_shadow", "{n} would-be restatement carry(ies)"),
     _Counter("pending_restatement_unasked", "{n} restatement pair(s) unasked"),
+    # The stated question.
+    _Counter("pending_still_stated_kept", "{n} claim(s) kept as still stated"),
+    _Counter("pending_still_stated_shadow", "{n} would-be still-stated keep(s)"),
     _Counter(
         "pending_reset_stale",
         None,
@@ -2409,6 +2891,14 @@ _UPDATE_COUNTERS = (
     _Counter("update_demoted", "retired {n} replaced claim(s)", always=True),
     _Counter("update_fixed_slot", "{n} fixed-slot pair(s) sent to review"),
     _Counter(
+        "update_attribution_declined",
+        "{n} of {r.update_gathered_pairs} gathered pair(s) declined by attribution",
+    ),
+    _Counter(
+        "update_observer_declined",
+        "{n} of {r.update_gathered_pairs} gathered pair(s) declined by observer scope",
+    ),
+    _Counter(
         "update_previously_cleared",
         "{n} previously cleared",
         disclosure="update sweep: {n} pair(s) skipped as previously cleared "
@@ -2419,8 +2909,9 @@ _UPDATE_COUNTERS = (
         "cap {r.update_probe_cap} reached, {r.update_not_reached} not reached",
         disclosure="update probe: {r.update_probes_run:,} of {r.update_candidate_pairs:,} "
         "pairs probed; cap {r.update_probe_cap:,} reached (consolidation.max_update_probes; "
-        "pairs are probed by content cosine, highest first, so the "
-        "{r.update_not_reached:,} not reached rank below every probed pair)",
+        "pairs are probed by tier, near-identical restatements last, then by content "
+        "cosine, highest first, so the {r.update_not_reached:,} not reached rank below "
+        "every probed pair{r.update_tier_left})",
     ),
 )
 
@@ -2455,6 +2946,31 @@ def _embed_clause(embed: EmbedBackfillReport) -> str:
     return ", ".join(parts)
 
 
+def _validity_clause(summary: RegenerateSummary) -> str:
+    """What the validity pass did, for the ``pass_end`` line and the report."""
+    parts = [
+        f"dated {summary.set} of {_plural(summary.scope, 'undated or stale claim')} "
+        "from their prose"
+    ]
+    if summary.cleared:
+        parts.append(f"cleared {_plural(summary.cleared, 'stale default')}")
+    if summary.failed:
+        parts.append(f"{summary.failed} failed")
+    coverage = summary.census.get("coverage")
+    if isinstance(coverage, float):
+        parts.append(f"{coverage:.1%} of active claims dated")
+    return ", ".join(parts)
+
+
+def _validity_payload(summary: RegenerateSummary) -> dict[str, object]:
+    """The validity pass's counts for the run record, its failed ids capped."""
+    return {**summary.as_dict(), "failed_ids": summary.failed_ids[:_VALIDITY_FAILED_IDS]}
+
+
+#: How many failed claim ids the run record names; the count is always whole.
+_VALIDITY_FAILED_IDS = 20
+
+
 def _pass_summary(
     report: ConsolidationReport, entry: ConsolidationPass, progress: _RunProgress
 ) -> str:
@@ -2480,6 +2996,8 @@ def _pass_summary(
             ]
         case "embed" if report.embed is not None:
             parts = [_embed_clause(report.embed)]
+        case "validity" if report.validity is not None:
+            parts = [_validity_clause(report.validity)]
         case "reconcile":
             parts = _clauses(report, (_RECONCILE_DEMOTED,))
             parts.append(
@@ -2507,6 +3025,13 @@ def _pass_summary(
             ]
         case "release" if report.release is not None:
             parts = [render_release_line(report.release).strip().removeprefix("release").strip()]
+        case "restated_links" if report.restated_links is not None:
+            parts = [
+                render_restated_line(report.restated_links)
+                .strip()
+                .removeprefix("restated links")
+                .strip()
+            ]
         case "census":
             parts = [_plural(report.headline_contradictions, "contradiction")]
             if report.semantic_degraded or report.census_probe_skipped:
@@ -2516,9 +3041,22 @@ def _pass_summary(
                     f"probed {report.contradiction_probes_run} of "
                     f"{_plural(report.contradiction_candidate_pairs, 'pair')}"
                 )
+                if report.contradiction_reached_pairs:
+                    parts.append(
+                        f"{report.contradiction_reached_probed} of "
+                        f"{report.contradiction_reached_pairs} reached"
+                    )
+            changes = report.census_changes
+            if changes is not None and changes.census_changes:
+                parts.append(
+                    f"{_plural(changes.census_changes, 'change')} put to the update question, "
+                    f"{changes.census_changes_disclosed} to disclose"
+                )
             if not report.semantic_degraded:
                 parts.extend(_clauses(report, (_CONTRADICTION_CLEARED,)))
             parts.append(_plural(report.duplicate_groups_total, "duplicate group"))
+            if report.duplicate_cross_subject_groups:
+                parts.append(f"{report.duplicate_cross_subject_groups:,} across subjects")
             withheld = sum(n for n in report.duplicate_withheld.values() if n)
             if withheld:
                 parts.append(f"{_plural(withheld, 'candidate pair')} withheld")
@@ -2532,6 +3070,14 @@ def _pass_summary(
             ]
         case "curation":
             parts = [f"{_plural(report.curation_queue_total, 'card')} queued"]
+            reach = report.curation_reach or {}
+            if reach.get("applied"):
+                parts.append(f"{reach.get('awake', 0)} awake, {reach.get('dormant', 0)} dormant")
+            if report.curation_session_bound:
+                parts.append(
+                    f"{_plural(report.curation_session_bound, 'session-moment claim')} "
+                    "not asked for a subject"
+                )
         case "utility":
             events = report.utility_literal + report.utility_behavioural
             parts = [
@@ -2549,6 +3095,12 @@ def _pass_summary(
             parts = [render_rank_lift_lines(report.rank_lift)[0].strip()]
         case "measure" if report.closure is not None:
             parts = [line.strip() for line in render_closure_lines(report.closure, None)]
+        case "group_titles" if report.group_titles is not None:
+            parts = [render_cycle_line(report.group_titles)]
+        case "subject_classes" if report.subject_classes is not None:
+            parts = [render_class_fill_line(report.subject_classes)]
+        case "stitch" if report.stitch is not None:
+            parts = [render_stitch_line(report.stitch)]
         case _:
             parts = [_plural(entry.llm_calls, "LLM call")]
     line = ", ".join(parts)
@@ -2778,6 +3330,12 @@ async def _pass_extract(session: AsyncSession, report: ConsolidationReport) -> i
 
     pending, report.pending_held = await catchup_listing(session)
     report.pending_total = len(pending)
+    policy = OrderPolicy.from_config()
+    # every class's backlog, before anything is read; the paths
+    # that skip the pass leave it as the record.
+    report.extract_classes = summarise_classes(
+        pending, (), pending, policy, BacklogFloor(share=policy.backlog_share)
+    )
     if pending and not purpose_allowed("extraction"):
         # no snapshot is claimed, so each stays PENDING with its
         # attempt count unchanged and resumes on the first run after the
@@ -2808,11 +3366,16 @@ async def _pass_extract(session: AsyncSession, report: ConsolidationReport) -> i
         )
         limit = None
     if limit is not None and usage is not None:
-        extracted = await _pass_extract_budgeted(session, report, pending, limit, usage)
-        report.pending_oldest_at = await _oldest_pending_at(session)
+        floor = BacklogFloor(share=policy.backlog_share)
+        admitted_ids: set[str] = set()
+        extracted = await _pass_extract_budgeted(
+            session, report, pending, limit, usage, floor=floor, admitted_out=admitted_ids
+        )
+        await _close_extract_classes(session, report, pending, admitted_ids, policy, floor)
         return extracted
-    selected, deferred = _selection_with_share(pending, batching=batching)
+    selected, deferred, held = _selection_with_floor(pending, batching=batching)
     chosen = [(item.entry_id, item.snapshot_id) for item in selected]
+    floor = BacklogFloor(share=policy.backlog_share, held_slots=held, applied=held > 0)
     if current_spend_budget() is not None:
         # price the chosen snapshots before the first call.
         estimate, _ = await extraction_plan_estimate(session, chosen, batching=batching)
@@ -2848,8 +3411,24 @@ async def _pass_extract(session: AsyncSession, report: ConsolidationReport) -> i
             report,
             extract_snapshot,
         )
-    report.pending_oldest_at = await _oldest_pending_at(session)
+    await _close_extract_classes(
+        session, report, pending, {item.snapshot_id for item in selected}, policy, floor
+    )
     return extracted
+
+
+async def _close_extract_classes(
+    session: AsyncSession,
+    report: ConsolidationReport,
+    start: Sequence[PendingSnapshot],
+    admitted: set[str],
+    policy: OrderPolicy,
+    floor: BacklogFloor,
+) -> None:
+    """Fill the ``extract_classes`` block and ``oldest waiting since`` from one listing."""
+    end, _ = await catchup_listing(session)
+    report.extract_classes = summarise_classes(start, admitted, end, policy, floor)
+    report.pending_oldest_at = min((p.waiting_since for p in end), default=None)
 
 
 async def _pass_extract_budgeted(
@@ -2858,6 +3437,9 @@ async def _pass_extract_budgeted(
     pending: Sequence[PendingSnapshot],
     limit: float,
     usage: UsageAccumulator,
+    *,
+    floor: BacklogFloor | None = None,
+    admitted_out: set[str] | None = None,
 ) -> int:
     """Pass 1 under ``consolidation.extract_budget_usd``: rounds until it is spent.
 
@@ -2869,10 +3451,18 @@ async def _pass_extract_budgeted(
     scope, which is what each class's factor is fitted on. A snapshot handed
     back PENDING ends its entry's run. The batch adapter's chunk check is held
     to the limit for the whole pass, the measured backstop.
+
+    A round reads one queue class. While the backlog has an
+    eligible head, the transcript class is held back by
+    :func:`~particles.operations.pass_one_order.transcript_hold`: a share of
+    the budget and the slots, and the last round the pass can start. What it
+    held is written to ``floor``; the admitted snapshot ids to ``admitted_out``.
     """
     from particles.operations.extract import extract_snapshot
 
     cfg = get_config().consolidation
+    policy = OrderPolicy.from_config()
+    floor = floor if floor is not None else BacklogFloor(share=policy.backlog_share)
     batching = cfg.extract_batching
     summary = ExtractBudgetSummary(
         budget_usd=cfg.extract_budget_usd if cfg.extract_budget_usd is not None else limit,
@@ -2921,23 +3511,67 @@ async def _pass_extract_budgeted(
                     summary.stopped_by = "batch_wait"
                     break
             heads, set_aside = _within_metered_share(
-                _round_heads(_prioritised(listing), finished), len(listing), dict(metered_used)
+                _round_heads(order_pass_one(listing, policy), finished),
+                len(listing),
+                dict(metered_used),
             )
             metered_deferred.update((item.snapshot_id, item) for item in set_aside)
             if not heads:
                 summary.stopped_by = "queue"
                 break
             left = ceiling - admitted_total
-            window = heads[: max(20, 2 * left)]
+            window = round_window(heads, max(20, 2 * left), policy)
             candidates = await price_candidates(session, window, prices, batched=batching)
             await session.commit()
+            # the transcript class yields the last round the pass
+            # can start while the backlog waits, judged by the round limit and
+            # by pass 1's batch-wait share with tonight's slowest round.
+            last_round = batching and (
+                len(summary.rounds) + 1 >= cfg.extract_max_rounds
+                or (
+                    wait is not None
+                    and wait_share is not None
+                    and bool(summary.rounds)
+                    and (wait.spent_seconds - wait_start) + 2 * slowest > wait_share
+                )
+            )
+            hold = transcript_hold(
+                candidates,
+                limit_usd=limit,
+                remaining_usd=limit - spent(),
+                share=policy.backlog_share,
+                ceiling=ceiling,
+                slots_left=left,
+                last_round=last_round,
+            )
             admission = admit_round(
                 candidates,
                 remaining_usd=limit - spent(),
                 limit_usd=limit,
                 rates=rates,
                 slots=left if batching else 1,
+                holds={"transcripts": hold} if hold is not None else None,
             )
+            if hold is not None and not admission.admitted:
+                # The backlog could not use what was held (a calibrated charge
+                # above what is left, every head passed over): the floor never
+                # costs a round it cannot use, so admit without it.
+                hold = None
+                admission = admit_round(
+                    candidates,
+                    remaining_usd=limit - spent(),
+                    limit_usd=limit,
+                    rates=rates,
+                    slots=left if batching else 1,
+                )
+            if hold is not None:
+                floor.applied = True
+                floor.held_usd = max(floor.held_usd, round(hold.usd, 6))
+                if hold.max_slots is not None:
+                    floor.held_slots = max(floor.held_slots, left - hold.max_slots)
+                if hold.excluded and admission.queue_class == "backlog":
+                    floor.round_reserved = True
+
             for snapshot_id in admission.too_large:
                 if snapshot_id not in summary.too_large:
                     summary.too_large.append(snapshot_id)
@@ -2948,6 +3582,8 @@ async def _pass_extract_budgeted(
                 summary.stopped_by = "budget"
                 break
             chosen = [(by_id[sid].entry_id, sid) for sid in admission.admitted]
+            if admitted_out is not None:
+                admitted_out.update(admission.admitted)
             spent_before = spent()
             wait_before = wait.spent_seconds if wait is not None else 0.0
             account: list[bool] = []
@@ -2978,6 +3614,7 @@ async def _pass_extract_budgeted(
             summary.rounds.append(
                 ExtractRound(
                     klass=klass,
+                    queue_class=admission.queue_class,
                     bounded=admission.bounded,
                     admitted=len(chosen),
                     charged_usd=round(admission.charged_usd, 6),
@@ -2999,7 +3636,11 @@ async def _pass_extract_budgeted(
             if backstop.skipped_requests:
                 summary.stopped_by = "budget"
                 break
-    absences = [item for item in pending if item.absent][: max(0, ceiling - admitted_total)]
+    absences = [item for item in order_pass_one(pending, policy) if item.absent][
+        : max(0, ceiling - admitted_total)
+    ]
+    if admitted_out is not None:
+        admitted_out.update(item.snapshot_id for item in absences)
     if absences:
         # an absence makes no model call; it follows the rounds.
         await _pass_extract_serial(session, absences, report, extract_snapshot)
@@ -3044,8 +3685,9 @@ def _extract_selection(
 ) -> list[tuple[str, str]]:
     """``(entry_id, snapshot_id)`` pass 1 would extract from the catch-up queue.
 
-    The priority class goes first (:func:`_prioritised`), then
-    transcripts newest session first. The
+    The queue classes in order (priority, stale, transcripts newest
+    session first, backlog; :func:`~particles.operations.pass_one_order.order_pass_one`),
+    with the backlog floor's slots held from the transcripts. The
     pooled pass then takes one snapshot per entry up to the cap;
     the serial loop takes the first ``cap`` snapshots. The plan preview calls
     this same function, so it shows the set the run will take.
@@ -3063,9 +3705,34 @@ def _selection_with_share(
     later snapshot of a chosen entry never uses it; the serial loop counts each
     snapshot it would take.
     """
+    chosen, deferred, _ = _selection_with_floor(pending, batching=batching)
+    return chosen, deferred
+
+
+def _selection_with_floor(
+    pending: Sequence[PendingSnapshot], *, batching: bool
+) -> tuple[list[PendingSnapshot], list[PendingSnapshot], int]:
+    """:func:`_selection_with_share`, with the slots the backlog floor held.
+
+    In one unbudgeted round the classes are taken in order, and while the
+    backlog has candidates the transcripts stop :func:`held_slots` short of
+    the cap, so the backlog fills the rest. Nothing is held when there is no
+    transcript or no backlog candidate.
+    """
     cap = get_config().consolidation.max_pending_entries
-    ordered = _prioritised(pending)
-    return _within_metered_share(_entry_heads(ordered) if batching else ordered, cap, {})
+    policy = OrderPolicy.from_config()
+    ordered = order_pass_one(pending, policy)
+    items = _entry_heads(ordered) if batching else ordered
+    classes = [queue_class(item, policy) for item in items]
+    held = (
+        held_slots(cap, policy.backlog_share, classes.count("backlog"))
+        if "transcripts" in classes
+        else 0
+    )
+    admitted, deferred = _within_metered_share(
+        items, cap, {}, transcript_limit=cap - held if held else None, policy=policy
+    )
+    return admitted, deferred, held
 
 
 def _entry_heads(ordered: Sequence[PendingSnapshot]) -> list[PendingSnapshot]:
@@ -3086,7 +3753,12 @@ def _entry_heads(ordered: Sequence[PendingSnapshot]) -> list[PendingSnapshot]:
 
 
 def _within_metered_share(
-    items: Sequence[PendingSnapshot], cap: int, used: dict[str, int]
+    items: Sequence[PendingSnapshot],
+    cap: int,
+    used: dict[str, int],
+    *,
+    transcript_limit: int | None = None,
+    policy: OrderPolicy | None = None,
 ) -> tuple[list[PendingSnapshot], list[PendingSnapshot]]:
     """The first ``cap`` of ``items`` within each metered principal's share.
 
@@ -3097,6 +3769,11 @@ def _within_metered_share(
     class, the priority class included, and is not work-conserving: a slot it
     refuses is not handed to the principal's next snapshot. Returns the
     admitted items and those the share set aside before the cap filled. Pure.
+
+    With ``transcript_limit`` (the backlog floor) a snapshot of the
+    transcript class is admitted only while fewer than that many are admitted;
+    the classes ahead of it have been taken already, and the backlog after it
+    may fill the cap.
     """
     share = get_config().consolidation.max_pending_per_metered_principal
     admitted: list[PendingSnapshot] = []
@@ -3104,6 +3781,13 @@ def _within_metered_share(
     for item in items:
         if len(admitted) >= cap:
             break
+        if (
+            transcript_limit is not None
+            and policy is not None
+            and len(admitted) >= transcript_limit
+            and queue_class(item, policy) == "transcripts"
+        ):
+            continue
         principal = item.metered_principal
         if principal is not None:
             if used.get(principal, 0) >= share:
@@ -3122,49 +3806,6 @@ def _disclose_metered_deferral(
     report.metered_principals_deferred = len(
         {item.metered_principal for item in deferred if item.metered_principal is not None}
     )
-
-
-def _prioritised(pending: Sequence[PendingSnapshot]) -> list[PendingSnapshot]:
-    """The catch-up queue with ``consolidation.priority_tags`` entries moved to the front.
-
-    A stable partition: each half keeps the listing's
-    least-tried, longest-owed order. Applied here, after the shared listing,
-    so the backlog count and ``oldest waiting since`` still describe the
-    whole queue rather than the class.
-    """
-    cfg = get_config().consolidation
-    priority = set(cfg.priority_tags)
-    first = [item for item in pending if priority and item.tags & priority]
-    rest = [item for item in pending if not (priority and item.tags & priority)]
-    if cfg.transcripts_newest_first:
-        # transcripts newest session first, ahead of other sources.
-        transcripts = [item for item in rest if item.source_type == _CONVERSATION]
-        if transcripts:
-            others = [item for item in rest if item.source_type != _CONVERSATION]
-            rest = _newest_entries_first(transcripts) + others
-    return first + rest
-
-
-#: ``SourceType.CONVERSATION``'s stored value: a harvested transcript.
-_CONVERSATION = "CONVERSATION"
-
-
-def _newest_entries_first(items: Sequence[PendingSnapshot]) -> list[PendingSnapshot]:
-    """Transcripts by entry: least-tried, then newest pending capture first.
-
-    An entry's attempts are those of its oldest pending snapshot, and its
-    snapshots stay together, oldest first, as delta reads and
-    rule 4 require.
-    """
-    by_entry: dict[str, list[PendingSnapshot]] = {}
-    for item in items:
-        by_entry.setdefault(item.entry_id, []).append(item)
-    groups = [
-        sorted(snapshots, key=lambda p: (p.captured_at, p.snapshot_id))
-        for snapshots in by_entry.values()
-    ]
-    groups.sort(key=lambda g: (g[0].attempts, -max(p.captured_at for p in g).timestamp()))
-    return [item for group in groups for item in group]
 
 
 async def extraction_plan_estimate(
@@ -3221,6 +3862,13 @@ def _record_extraction(
     report.pending_restatement_lineage += outcome.restatement_lineage
     report.pending_restatement_shadow += outcome.restatement_shadow
     report.pending_restatement_unasked += outcome.restatement_unasked
+    report.pending_still_stated_asked += outcome.still_stated_asked
+    report.pending_still_stated_reasked += outcome.still_stated_reasked
+    report.pending_still_stated_shadow += outcome.still_stated_shadow
+    report.pending_still_stated_kept += outcome.still_stated_kept
+    report.pending_still_stated_no_anchor += outcome.still_stated_no_anchor
+    report.pending_still_stated_not_found += outcome.still_stated_not_found
+    report.pending_still_stated_not_asked += outcome.still_stated_not_asked
     if outcome.skipped is not None:
         if outcome.skipped == "superseded":
             report.pending_superseded_late += 1
@@ -3571,6 +4219,19 @@ async def _pass_embed(session: AsyncSession, report: ConsolidationReport, *, act
     return 0
 
 
+async def _pass_validity(session: AsyncSession, report: ConsolidationReport) -> int:
+    """Pass 1c: date claims from the absolute dates in their prose. No LLM call.
+
+    The ``particles validity`` operation over the whole store:
+    an undated claim whose prose names one date behind a listed cue gets the
+    default, a default from an earlier cue rule is regenerated, and a value
+    the extractor stated or an operator set is never touched. Commits every
+    ``validity_backfill.commit_interval`` writes, each under the writer lock.
+    """
+    report.validity = await regenerate_validity(session)
+    return 0
+
+
 async def _pass_reconcile(session: AsyncSession, report: ConsolidationReport) -> int:
     """Pass 2: the cross-entry document-supersession sweep. Idempotent.
 
@@ -3597,6 +4258,13 @@ async def _pass_reconcile(session: AsyncSession, report: ConsolidationReport) ->
     report.reconcile_candidate_pairs = candidates if isinstance(candidates, int) else 0
     report.reconcile_probes_run = probed if isinstance(probed, int) else 0
     return probed if isinstance(probed, int) else 0
+
+
+def _tier_map(value: object) -> dict[str, int]:
+    """A sweep summary's per-tier counts, as the run record stores them."""
+    if not isinstance(value, dict):
+        return {}
+    return {str(k): v for k, v in value.items() if isinstance(v, int)}
 
 
 async def _pass_reconcile_updates(
@@ -3638,6 +4306,17 @@ async def _pass_reconcile_updates(
     report.update_cap_reached = summary.get("cap_reached") is True
     unreached = summary.get("not_reached", 0)
     report.update_not_reached = unreached if isinstance(unreached, int) else 0
+    report.update_tier_pairs = _tier_map(summary.get("tier_pairs"))
+    report.update_tier_probed = _tier_map(summary.get("tier_probed"))
+    report.update_tier_not_reached = _tier_map(summary.get("tier_not_reached"))
+    gathered = summary.get("gathered_pairs", 0)
+    report.update_gathered_pairs = gathered if isinstance(gathered, int) else 0
+    order_declined = summary.get("order_declined", 0)
+    report.update_order_declined = order_declined if isinstance(order_declined, int) else 0
+    attribution = summary.get("attribution_declined", 0)
+    report.update_attribution_declined = attribution if isinstance(attribution, int) else 0
+    observer = summary.get("observer_declined", 0)
+    report.update_observer_declined = observer if isinstance(observer, int) else 0
     return report.update_probes_run + (update_probed if isinstance(update_probed, int) else 0)
 
 
@@ -3751,6 +4430,29 @@ async def _census_scope(
     return ids
 
 
+async def _pass_restated_links(
+    session: AsyncSession, report: ConsolidationReport, *, actor: str
+) -> int:
+    """Pass 2e: link the claims another source restates.
+
+    Model-priced: one duplicate-judge call per ``links_suggest.reread.
+    judge_batch`` questions, capped at ``links_suggest.cross_source.
+    max_per_run`` questions. Under a dollar budget the pass is priced at its
+    cap before it gathers anything.
+    """
+    if current_spend_budget() is not None:
+        cfg = get_config().links_suggest
+        calls = -(-cfg.cross_source.max_per_run // max(cfg.reread.judge_batch, 1))
+        reason = _budget_skip_reason(
+            "restated_links", context_call_estimate("semantic_lint", calls)
+        )
+        if reason is not None:
+            raise _BudgetSkip(reason)
+    report.restated_links = await link_restated_claims(session, actor=actor)
+    await session.commit()
+    return report.restated_links.llm_calls
+
+
 async def _pass_census(
     session: AsyncSession,
     report: ConsolidationReport,
@@ -3786,6 +4488,10 @@ async def _pass_census(
             # a disagreement a census record already discloses is
             # reported through the record, not probed and paid for again.
             exclude_pairs=await covered_pair_set(session),
+            # under the cap, pairs with a side a session reached
+            # take their share first.
+            reached_particle_ids=await census_reached_ids(session),
+            reached_share=get_config().audit.reached_probe_share,
         )
         if _active_progress.get() is not None:
             probe_control.on_progress = lambda done, total: _count("census", done, total, "probes")
@@ -3799,6 +4505,7 @@ async def _pass_census(
         contradiction_probe=probe_control,
         duplicate_scope_ids=scope_ids,
         withheld=report.duplicate_withheld,
+        session_bound=report.curation_session_bound_ids,
     )
 
     _count_cards(report, cards, scope_ids)
@@ -3807,7 +4514,10 @@ async def _pass_census(
         report.contradiction_candidate_pairs = probe_control.candidate_pairs
         report.contradiction_intra_scope_pairs = probe_control.intra_scope_pairs
         report.contradiction_probes_run = probe_control.probes_run
+        report.contradiction_probe_cap = probe_control.max_probes
         report.contradiction_previously_cleared = probe_control.previously_cleared
+        report.contradiction_reached_pairs = probe_control.reached_pairs
+        report.contradiction_reached_probed = probe_control.reached_probed
         report.contradiction_ladder = probe_control.ladder.model_copy()
         report.contradiction_verified = probe_control.verify
         report.contradiction_flagged = probe_control.flagged
@@ -3819,6 +4529,13 @@ async def _pass_census(
         report.contradiction_grouped_pairs = grouped.pairs
         report.contradiction_finding_pairs = list(probe_control.finding_pairs)
         report.contradiction_confirmed_pairs = list(probe_control.confirmed_pairs)
+        if probe_control.verify:
+            # after the second readings, before pass 3b, so
+            # tonight's rejections can be disclosed tonight.
+            changes = await put_census_changes(session, probe_control.rejected_pairs)
+            await session.commit()
+            report.census_changes = changes.report
+            report.census_change_pairs = changes.pairs
     return cards
 
 
@@ -3852,6 +4569,9 @@ def _count_cards(
         else [c for c in groups if any(pid in scope_ids for pid in c.particle_ids)]
     )
     report.duplicate_groups_in_scope = len(in_scope)
+    crossed = cross_subject_counts(groups)
+    report.duplicate_cross_subject_pairs = crossed["pairs"]
+    report.duplicate_cross_subject_groups = crossed["groups"]
     report.duplicate_in_scope = sum(
         len(c.pairs or []) if c.kind is CardKind.DUPLICATE_GROUP else 1 for c in in_scope
     )
@@ -3892,10 +4612,18 @@ async def _pass_disclose(
         reason = "audit.verify_contradictions is false, so no pair is confirmed"
     disclosure = await run_disclosure(
         session,
-        confirmed=report.contradiction_confirmed_pairs,
+        # confirmed contradictions, then the changes to disclose;
+        # pass 3b orders their groups under its cap.
+        confirmed=[*report.contradiction_confirmed_pairs, *report.census_change_pairs],
         mint=mint,
         not_minting_reason=reason,
-        unconfirmed=max(0, report.contradiction_flagged - report.contradiction_confirmed),
+        # Rejections disclosed as changes are not skipped.
+        unconfirmed=max(
+            0,
+            report.contradiction_flagged
+            - report.contradiction_confirmed
+            - len(report.census_change_pairs),
+        ),
         actor=actor,
         reread=mint,
     )
@@ -3988,15 +4716,21 @@ async def _pass_curation(
         covered_pairs=covered,
         episode_sink=episode,
         withheld=report.duplicate_withheld,
+        session_bound=report.curation_session_bound_ids,
     )
     report.curation_snapshot_id = snapshot_id
+    report.curation_session_bound = len(report.curation_session_bound_ids)
     report.episode_shadow = episode or None
 
     suppressed = await _suppressed_keys(session)
     eligible = [c for c in merged if c.key not in suppressed]
     result = await build_curation_queue(session, cards=eligible)
-    report.curation_queue_total = len(eligible)
+    # The total is of the cards the queue offers: a kind listed only on
+    # request is collected and stored, and not counted here, and
+    # nor is a subjectless card with no suggested member.
+    report.curation_queue_total = sum(1 for c in eligible if not is_on_request(c))
     report.curation_queue = [_queue_line(card) for card in result.cards]
+    report.curation_reach = result.reach.model_dump(mode="json")
     return 0
 
 
@@ -4011,7 +4745,9 @@ async def _pass_curation_stored(session: AsyncSession, report: ConsolidationRepo
     report.curation_snapshot_id = result.snapshot_id
     report.curation_snapshot_built_at = result.built_at
     report.curation_queue_total = result.open_count
+    report.curation_session_bound = result.session_bound
     report.curation_queue = [_queue_line(card) for card in result.cards]
+    report.curation_reach = result.reach.model_dump(mode="json")
     return 0
 
 
@@ -4166,6 +4902,43 @@ async def _pass_rank_lift(session: AsyncSession, report: ConsolidationReport) ->
     return 0
 
 
+async def _pass_subject_classes(session: AsyncSession, report: ConsolidationReport) -> int:
+    """Pass 2f: fetch the missing and expired Wikidata class rows.
+
+    No LLM call. A no-egress refusal raised mid-pass skips it; a failed batch
+    keeps its rows and is counted.
+    """
+    try:
+        report.subject_classes = await fill_subject_classes(session)
+    except EgressRefused as exc:
+        raise _EgressSkip(f"egress: {exc}") from exc
+    await session.commit()
+    return 0
+
+
+async def _pass_group_titles(session: AsyncSession, report: ConsolidationReport) -> int:
+    """Pass 6c: write the group titles the most-connected subjects' overviews lack.
+
+    A subject's own groups first, then the groups inside each of its crowded
+    groups. The budget is asked before each request.
+    A budget that refuses the first subject's own request skips the pass;
+    one that runs out later, a request for the groups inside that subject's
+    group included, leaves what it did not reach as it was and is counted: the
+    pass has then read a subject and may have dropped its dead rows, so it is
+    recorded as run. Neither marks the run budget-limited: the pass has no
+    delta, so the watermark has nothing of it to hold back.
+    """
+
+    def refusal(estimate: PassEstimate, what: str) -> str | None:
+        return _budget_skip_reason("group_titles", estimate, what=what)
+
+    run = await run_cycle_pass(session, budget_refusal=refusal)
+    if run.budget_reason is not None and run.llm_calls == 0 and run.subjects == 0:
+        raise _UnscopedBudgetSkip(run.budget_reason)
+    report.group_titles = run
+    return run.llm_calls
+
+
 async def _pass_measure(session: AsyncSession, report: ConsolidationReport, *, actor: str) -> int:
     """Pass 6b: the closure measure over the window since this actor's last run.
 
@@ -4177,7 +4950,45 @@ async def _pass_measure(session: AsyncSession, report: ConsolidationReport, *, a
     report.closure = await measure_closure(
         session, window_start=window_start_after(prior), window_end=_utcnow()
     )
+    if report.stitch is not None:
+        # read from tonight's snapshot, so a failed or skipped
+        # stitch pass leaves the run record without a ``graph`` key.
+        report.graph = await measure_graph(session, run_id=report.stitch.run_id)
     return 0
+
+
+async def _pass_stitch(session: AsyncSession, report: ConsolidationReport) -> int:
+    """Pass 3c: the subject graph and the stitch candidates.
+
+    The structural half measures the graph and writes tonight's snapshot and
+    first placements; the candidate half asks the cheap rungs about every
+    stranded region, records their verdicts, and chooses the regions the
+    curation pass builds a card for. The judges run within
+    ``consolidation.stitch.max_judge_calls``, after every pass ahead of this
+    one has drawn on the run's budget; a budget stop asks no judge, says so,
+    and still runs the rest. Returns the judge calls made.
+    """
+    cfg = get_config().consolidation.stitch
+    judge_calls = cfg.max_judge_calls
+    reason = None
+    if judge_calls > 0:
+        reason = _budget_skip_reason(
+            "stitch",
+            context_call_estimate("semantic_lint", judge_calls),
+            what="judges",
+        )
+        if reason is not None:
+            judge_calls = 0
+    report.stitch = await run_structural(
+        session,
+        run_id=report.started_at.isoformat(),
+        started_at=report.started_at,
+        ask_rungs=True,
+        judge_calls=judge_calls,
+    )
+    report.stitch.judge_note = reason
+    await session.commit()
+    return report.stitch.judge_calls
 
 
 # ---------------------------------------------------------------------------
@@ -4292,7 +5103,15 @@ def _census_payload(report: ConsolidationReport) -> dict[str, Any]:
         "contradiction_candidate_pairs": report.contradiction_candidate_pairs,
         "contradiction_intra_scope_pairs": report.contradiction_intra_scope_pairs,
         "contradiction_probes_run": report.contradiction_probes_run,
+        "contradiction_probe_cap": report.contradiction_probe_cap,
         "contradiction_previously_cleared": report.contradiction_previously_cleared,
+        "contradiction_reached_pairs": report.contradiction_reached_pairs,
+        "contradiction_reached_probed": report.contradiction_reached_probed,
+        **(
+            {"census_changes": report.census_changes.model_dump()}
+            if report.census_changes is not None
+            else {}
+        ),
         "contradiction_verified": report.contradiction_verified,
         "contradiction_flagged": report.contradiction_flagged,
         "contradiction_confirmed": report.contradiction_confirmed,
@@ -4313,6 +5132,8 @@ def _census_payload(report: ConsolidationReport) -> dict[str, Any]:
         "duplicate_groups_in_scope": report.duplicate_groups_in_scope,
         "duplicate_group_beliefs": report.duplicate_group_beliefs,
         "duplicate_withheld": dict(report.duplicate_withheld),
+        "duplicate_cross_subject_pairs": report.duplicate_cross_subject_pairs,
+        "duplicate_cross_subject_groups": report.duplicate_cross_subject_groups,
         "pending_backlog": report.pending_remaining,
         "pending_extracted": report.pending_extracted,
         "pending_empty": report.pending_empty,
@@ -4321,6 +5142,13 @@ def _census_payload(report: ConsolidationReport) -> dict[str, Any]:
         "pending_restatement_lineage": report.pending_restatement_lineage,
         "pending_restatement_shadow": report.pending_restatement_shadow,
         "pending_restatement_unasked": report.pending_restatement_unasked,
+        "pending_still_stated_asked": report.pending_still_stated_asked,
+        "pending_still_stated_reasked": report.pending_still_stated_reasked,
+        "pending_still_stated_shadow": report.pending_still_stated_shadow,
+        "pending_still_stated_kept": report.pending_still_stated_kept,
+        "pending_still_stated_no_anchor": report.pending_still_stated_no_anchor,
+        "pending_still_stated_not_found": report.pending_still_stated_not_found,
+        "pending_still_stated_not_asked": report.pending_still_stated_not_asked,
         "pending_retry": report.pending_retry,
         "pending_partial": report.pending_partial,
         "pending_waiting": report.pending_waiting,
@@ -4346,6 +5174,8 @@ def _census_payload(report: ConsolidationReport) -> dict[str, Any]:
         "refresh_skipped": report.refresh_skipped,
         # the embed pass's counts; omitted on a run that skipped it.
         **({"embed": report.embed.payload()} if report.embed is not None else {}),
+        # the validity pass's counts; omitted on a run that skipped it.
+        **({"validity": _validity_payload(report.validity)} if report.validity is not None else {}),
         "reconcile_demoted": report.reconcile_demoted,
         "reconcile_candidate_pairs": report.reconcile_candidate_pairs,
         "reconcile_probes_run": report.reconcile_probes_run,
@@ -4359,21 +5189,42 @@ def _census_payload(report: ConsolidationReport) -> dict[str, Any]:
         "update_probe_cap": report.update_probe_cap,
         "update_cap_reached": report.update_cap_reached,
         "update_not_reached": report.update_not_reached,
+        # the same counts per probe tier.
+        "update_tier_pairs": dict(report.update_tier_pairs),
+        "update_tier_probed": dict(report.update_tier_probed),
+        "update_tier_not_reached": dict(report.update_tier_not_reached),
         "update_ordering": UPDATE_PROBE_ORDER,
         "update_probe_ledger": dict(UPDATE_PROBE_LEDGER),
         "update_demoted": report.update_demoted,
         "update_fixed_slot": report.update_fixed_slot,
         "update_previously_cleared": report.update_previously_cleared,
+        # what the gather refused before any probe, so a night that
+        # probed nothing because attribution declined every pair is told from
+        # a quiet one.
+        "update_gathered_pairs": report.update_gathered_pairs,
+        "update_order_declined": report.update_order_declined,
+        "update_attribution_declined": report.update_attribution_declined,
+        # the qualifying pairs the observer gate declined. Gathered
+        # pairs are order-declined, observer-declined, previously cleared or
+        # candidates (``update_candidate_pairs`` is counted after the ledger skip).
+        "update_observer_declined": report.update_observer_declined,
         **({"paraphrases": report.paraphrases.payload()} if report.paraphrases is not None else {}),
         **({"reanchor": report.reanchor.payload()} if report.reanchor is not None else {}),
         **({"release": report.release.payload()} if report.release is not None else {}),
+        **(
+            {"restated_links": report.restated_links.payload()}
+            if report.restated_links is not None
+            else {}
+        ),
         "utility_literal": report.utility_literal,
         "utility_behavioural": report.utility_behavioural,
         "utility_behavioural_calls": report.utility_behavioural_calls,
         "utility_behavioural_exhausted_after": report.utility_behavioural_exhausted_after,
         "curation_queue_total": report.curation_queue_total,
+        "curation_session_bound": report.curation_session_bound,
         "curation_snapshot_id": report.curation_snapshot_id,
         "curation_snapshot_built_at": _iso(report.curation_snapshot_built_at),
+        **({"curation_reach": report.curation_reach} if report.curation_reach is not None else {}),
         **(
             {
                 "abstraction_clusters": report.abstraction.clusters_found,
@@ -4449,6 +5300,12 @@ async def record_audit_run(
         contradiction_candidate_pairs=audit_report.contradiction_candidate_pairs,
         contradiction_intra_scope_pairs=audit_report.contradiction_intra_scope_pairs,
         contradiction_probes_run=audit_report.contradiction_probes_run,
+        # Built right after the audit ran, so today's config is the audit's cap.
+        contradiction_probe_cap=(
+            get_config().audit.max_contradiction_probes
+            if audit_report.contradiction_candidate_pairs or audit_report.contradiction_probes_run
+            else None
+        ),
         contradiction_previously_cleared=audit_report.contradiction_previously_cleared,
         contradiction_verified=audit_report.contradiction_verified,
         contradiction_flagged=audit_report.contradiction_flagged,
@@ -4478,6 +5335,11 @@ async def record_audit_run(
         llm_usage=audit_report.llm_usage,
         rungs=audit_report.rung_counts,
     )
+    # an audit never runs the update pass, so it carries the
+    # streak forward and the curation card stays up through it.
+    streak = await streak_for_run(session, payload, completed_at)
+    if streak is not None:
+        payload[UPDATE_STARVED_PAYLOAD_KEY] = streak.payload()
     await record_event(
         session,
         actor=actor,
@@ -4512,6 +5374,8 @@ def _pending_line(report: ConsolidationReport) -> str:
         line += f" ({remaining}; the next run continues)"
     for clause in _clauses(report, _EXTRACT_SET_ASIDE):
         line += f"; {clause}"
+    if report.extract_classes is not None and (split := report.extract_classes.render()):
+        line += f"; {split}"
     if report.extract_budget is not None:
         line += f"; {render_budget_clause(report.extract_budget)}"
     return line
@@ -4633,8 +5497,31 @@ def render_disclosure_line(disclosure: DisclosureReport) -> str:
             note += f", {extract['failed']} unread"
         if extract.get("deferred"):
             note += f", {extract['deferred']} left for a later night"
+        if extract.get("neighbour_probes"):
+            note += f", asked the probe about {extract['neighbour_probes']} nearby claim(s)"
         parts.append(note)
     return "  contradiction disclosure: " + "; ".join(parts)
+
+
+def _census_cap_line(report: ConsolidationReport) -> str:
+    """The census's "probed X of Y" disclosure, naming the bound that stopped it.
+
+    Reads the cap the run recorded, never today's config: the run's own
+    ``audit.max_contradiction_probes`` is the bound when the probe spent all
+    of it, and a probe that stopped short of it (the sequential loop stops
+    when the LLM becomes unavailable) says so instead of blaming the cap.
+    """
+    probed, candidates = report.contradiction_probes_run, report.contradiction_candidate_pairs
+    cap = report.contradiction_probe_cap
+    head = f"  contradiction probe capped: probed {probed:,} of {candidates:,} candidate pairs"
+    if cap is not None and probed >= cap:
+        return f"{head} (cap reached: audit.max_contradiction_probes = {cap:,})"
+    if cap is not None:
+        return (
+            f"  contradiction probe stopped short: probed {probed:,} of {candidates:,} "
+            f"candidate pairs, before its cap (audit.max_contradiction_probes = {cap:,})"
+        )
+    return f"{head} (audit.max_contradiction_probes)"
 
 
 def _budget_lines(report: ConsolidationReport) -> list[str]:
@@ -4665,18 +5552,14 @@ def _budget_lines(report: ConsolidationReport) -> list[str]:
     return lines
 
 
-#: The admission bar a shadow rung's report line measures against.
-SHADOW_BAR_PRECISION = 0.95
-SHADOW_BAR_INPUTS = 30
-
-
 def render_rung_lines(report: ConsolidationReport) -> list[str]:
-    """Which reasoners decided how much this run, and each shadow rung's standing.
+    """Which reasoners decided how much this run, and each admission's standing.
 
     One line per ladder that ran, its settled verdicts by deciding rung; the
     census's duplicate-key line (what the cap bought, and how many probed
-    pairs were one sentence twice); then one line per shadow rung verdict,
-    with its running precision and how far it is from the bar.
+    pairs were one sentence twice); then one line per shadow rung verdict and
+    per label set of the owner's labels, each read on its bar: admit, keep
+    watching or rejected, never a running precision.
     """
     lines: list[str] = []
     for kind, sections in sorted(report.rung_counts.items()):
@@ -4704,16 +5587,7 @@ def render_rung_lines(report: ConsolidationReport) -> list[str]:
                 f"cross-scope ({ladder.cross_scope_reserved:,} reserved)"
             )
         lines.append(line)
-    for standing in report.shadow_standings:
-        precision = standing.precision
-        shown = "no labelled input yet" if precision is None else f"precision {precision:.2f}"
-        short = max(0, SHADOW_BAR_INPUTS - standing.labelled)
-        lines.append(
-            f"  shadow {standing.rung} '{standing.verdict}': {shown} over "
-            f"{standing.labelled:,} labelled of {standing.recorded:,} input(s); bar "
-            f"{SHADOW_BAR_PRECISION:.2f} over {SHADOW_BAR_INPUTS}"
-            + (f", {short} labelled input(s) short" if short else "")
-        )
+    lines.extend(bar_lines(report.shadow_standings, report.owner_standings))
     return lines
 
 
@@ -4792,22 +5666,34 @@ def render_consolidation_report(report: ConsolidationReport) -> str:
         report.embed.filled or report.embed.still_missing or report.embed.other_model
     ):
         lines.append(f"  embeddings       {_embed_clause(report.embed)}")
+    if report.validity is not None and (
+        report.validity.set or report.validity.cleared or report.validity.failed
+    ):
+        lines.append(f"  world time       {_validity_clause(report.validity)}")
     if _RECONCILE_DEMOTED.count(report):
         lines.append(f"  reconcile        {_RECONCILE_DEMOTED.clause(report)}")
     if any(counter.count(report) for counter in _UPDATE_COUNTERS):
         lines.append(f"  update sweep     {', '.join(_clauses(report, _UPDATE_COUNTERS))}")
+    if report.update_starved is not None:
+        lines.append(f"  {render_starved_line(report.update_starved, _census_payload(report))}")
     if report.paraphrases is not None:
         lines.append(render_paraphrases_line(report.paraphrases))
     if report.reanchor is not None:
         lines.append(render_reanchor_line(report.reanchor))
     if report.release is not None and (report.release.qualifying or report.release.skipped_reason):
         lines.append(render_release_line(report.release))
+    if report.restated_links is not None:
+        lines.append(render_restated_line(report.restated_links))
     utility = f"  utility events   +{report.utility_literal + report.utility_behavioural}"
     if report.utility_behavioural:
         utility += f" ({report.utility_behavioural} behavioural)"
     lines.append(utility)
     if report.rank_lift is not None:
         lines.extend(render_rank_lift_lines(report.rank_lift))
+    if report.group_titles is not None:
+        lines.append(f"  {render_cycle_line(report.group_titles)}")
+    if report.subject_classes is not None:
+        lines.append(f"  {render_class_fill_line(report.subject_classes)}")
     if report.abstraction is not None:
         ab = report.abstraction
         parts: list[str] = []
@@ -4869,13 +5755,15 @@ def render_consolidation_report(report: ConsolidationReport) -> str:
         and report.census_skipped is None
         and report.contradiction_probes_run < report.contradiction_candidate_pairs
     ):
-        cap = get_config().audit.max_contradiction_probes
         lines.append("")
-        lines.append(
-            f"  contradiction probe capped: probed {report.contradiction_probes_run} of "
-            f"{report.contradiction_candidate_pairs} candidate pairs "
-            f"(audit.max_contradiction_probes = {cap})"
-        )
+        lines.append(_census_cap_line(report))
+        if report.contradiction_reached_pairs:
+            # the share of the cap spent on claims sessions read.
+            lines.append(
+                f"  of them {report.contradiction_reached_probed} of "
+                f"{report.contradiction_reached_pairs} pairs with a side a session reached "
+                f"(audit.reached_probe_share = {get_config().audit.reached_probe_share})"
+            )
     # the saving from the probe-verdict ledger, as a number.
     if not report.semantic_degraded:
         for line in _disclosures(report, (_CONTRADICTION_CLEARED,)):
@@ -4959,9 +5847,22 @@ def render_consolidation_report(report: ConsolidationReport) -> str:
             if report.curation_snapshot_built_at is not None
             else ""
         )
-        lines.append(f"Curation queue — top {shown} of {report.curation_queue_total}{source}:")
+        reach = report.curation_reach or {}
+        of = (
+            f"{reach.get('awake', 0)} awake of "
+            f"{reach.get('awake', 0) + reach.get('dormant', 0)} open cards"
+            if reach.get("applied")
+            else f"{report.curation_queue_total}"
+        )
+        lines.append(f"Curation queue — top {shown} of {of}{source}:")
         for line in report.curation_queue:
             lines.append(f"  • {line}")
+        if report.curation_session_bound:
+            lines.append(f"  {session_bound_line(report.curation_session_bound)}")
+    elif report.curation_session_bound:
+        # the count is said even on a night with no card to offer.
+        lines.append("")
+        lines.append(session_bound_line(report.curation_session_bound))
 
     lines.append("")
     lines.append("Run 'particles curate' to work these down.")

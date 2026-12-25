@@ -31,12 +31,18 @@ from particles.core.schema import GraphData
 from ._assets import CYTOSCAPE_VERSION, cytoscape_js, design_tokens_css
 
 _LEGEND = (
-    ("opacity", "effective confidence (computed at render time — decay is literal fading)"),
+    (
+        "opacity",
+        "effective confidence of the edge's best-supported particle "
+        "(computed at render time; decay is literal fading)",
+    ),
+    ("edge width", "how many particles link the two subjects (click the edge to list them)"),
     ("solid / dashed / dotted", "ACTIVE / SUPERSEDED ghost / PROVENANCE_STALE"),
     ("☒", "RETRACTED tombstone"),
     ("⚠", "contested — hover or open the panel for the fired bases"),
     ("node size", "particles on the subject + utility evidence"),
-    ("node shade", "best-supported claim on that subject (display aggregate)"),
+    ("node shade", "best-supported claim shown on that subject (display aggregate)"),
+    ("position", "subjects that share particles sit together (grouped by shared particles)"),
     ("bold blue", "retrieval hit (query scope)"),
 )
 
@@ -234,10 +240,66 @@ const massOf = {};
 for (const n of DATA.nodes) {
   massOf[n.subject_id] = (n.cargo || []).length + (n.cargo_truncated || 0);
 }
+// The engine's exact count per rendered pair: every particle on
+// the pair, including the ones the per-link cap left out of this render.
+function pairKey(a, b) { return a <= b ? a + "|" + b : b + "|" + a; }
+const linkOf = {};
+for (const link of (DATA.links || [])) {
+  linkOf[pairKey(link.source, link.target)] = link;
+  massOf[link.source] = (massOf[link.source] || 0) + link.particle_count;
+  massOf[link.target] = (massOf[link.target] || 0) + link.particle_count;
+}
+
+// One drawn line per subject pair and line kind, by the rule
+// the web UI uses (clients/web-ui/src/graphMarks.ts): history ghosts and
+// retrieval hits keep lines of their own, so the legend and the history
+// toggle hold for every line, and a line's other encodings are those of its
+// best-supported particle.
+function edgeKind(status) {
+  return (status === "SUPERSEDED" || status === "PROVENANCE_STALE" || status === "RETRACTED")
+    ? status : "CURRENT";
+}
+const bundles = [];
+const bundleAt = {};
 for (const e of DATA.edges) {
-  if (!P[e.particle_id]) continue;
-  massOf[e.source] = (massOf[e.source] || 0) + 1;
-  massOf[e.target] = (massOf[e.target] || 0) + 1;
+  const info = P[e.particle_id];
+  if (!info) continue;
+  const pair = pairKey(e.source, e.target);
+  const kind = edgeKind(info.status);
+  const key = [pair, kind, info.ghost ? 1 : 0, info.retrieval_hit ? 1 : 0].join("|");
+  let b = bundleAt[key];
+  if (!b) {
+    b = { source: e.source, target: e.target, pair: pair, kind: kind,
+          ghost: !!info.ghost, hit: !!info.retrieval_hit, ids: [], contested: false };
+    bundleAt[key] = b;
+    bundles.push(b);
+  }
+  if (b.ids.indexOf(e.particle_id) !== -1) continue;
+  b.ids.push(e.particle_id);
+  if (info.contested) b.contested = true;
+  if (!linkOf[pair] || info.ghost) {
+    massOf[e.source] = (massOf[e.source] || 0) + 1;
+    massOf[e.target] = (massOf[e.target] || 0) + 1;
+  }
+}
+// The particles the cap left out are current ones: they count on the pair's
+// current line, the one with the most members when a pair draws several kinds.
+const primaryOf = {};
+bundles.forEach(function (b, i) {
+  b.ids.sort(function (x, y) {
+    const d = P[y].effective_confidence - P[x].effective_confidence;
+    return d !== 0 ? d : (x < y ? -1 : x > y ? 1 : 0);
+  });
+  if (b.ghost) return;
+  const held = primaryOf[b.pair];
+  if (held === undefined || b.ids.length > bundles[held].ids.length) primaryOf[b.pair] = i;
+});
+bundles.forEach(function (b, i) {
+  const link = linkOf[b.pair];
+  b.standsFor = b.ids.length + (primaryOf[b.pair] === i && link ? (link.truncated || 0) : 0);
+});
+function bundleWidth(count) {
+  return Math.round(Math.min(10, 2 + 1.6 * Math.log2(Math.max(1, count))) * 10) / 10;
 }
 
 const elements = [];
@@ -249,16 +311,16 @@ for (const n of DATA.nodes) {
     border: n.hop === 0 ? 3 : 1.5,
   }});
 }
-DATA.edges.forEach((e, i) => {
-  const info = P[e.particle_id];
-  if (!info) return;
+bundles.forEach((b, i) => {
+  const info = P[b.ids[0]];
   elements.push({ group: "edges",
-    classes: (info.ghost ? "ghost " : "") + (info.retrieval_hit ? "hit" : ""),
+    classes: (b.ghost ? "ghost " : "") + (b.hit ? "hit" : ""),
     data: {
-      id: "e" + i, source: e.source, target: e.target, particleId: e.particle_id,
+      id: "e" + i, source: b.source, target: b.target, particleId: b.ids[0], bundle: i,
+      width: bundleWidth(b.standsFor) + (b.hit ? 1.5 : 0),
       opacity: Math.max(0.08, info.effective_confidence),
       lstyle: edgeStyleFor(info),
-      label: info.contested ? "⚠" : (info.status === "RETRACTED" ? "☒" : ""),
+      label: b.contested ? "⚠" : (b.kind === "RETRACTED" ? "☒" : ""),
     }});
 });
 
@@ -272,15 +334,14 @@ function styleSheet() {
         "border-color": C.nodeBorder,
     }},
     { selector: "edge", style: {
-        // Tight control-point step: a real store holds many parallel particles
-        // between one subject pair, and the default 40px step fans them into
-        // huge arcs that dominate the canvas.
-        "curve-style": "bezier", "control-point-step-size": 12,
-        "width": 2, "line-color": C.edge,
+        // A pair draws one line per line kind (the bundles above), so at most
+        // a few curves share a pair; the step keeps them close together.
+        "curve-style": "bezier", "control-point-step-size": 16,
+        "width": "data(width)", "line-color": C.edge,
         "opacity": "data(opacity)", "line-style": "data(lstyle)",
         "label": "data(label)", "font-size": 12, "color": C.edgeLabel,
     }},
-    { selector: "edge.hit", style: { "line-color": C.hit, "width": 3.5 } },
+    { selector: "edge.hit", style: { "line-color": C.hit } },
     { selector: "edge.ghost", style: { "line-color": C.edgeGhost } },
     { selector: ".hidden", style: { "display": "none" } },
   ];
@@ -421,6 +482,28 @@ function showParticle(pid) {
   panelBody.replaceChildren(el("h2", "", "Particle " + pid.slice(0, 8)), particleRow(pid));
 }
 
+// A pair joined by several particles opens the list of them, best supported
+// first. The engine renders a few per pair of neighbours and counts them all.
+const PAIR_CAP = 50;
+function nameOf(sid) {
+  const n = DATA.nodes.find(function (x) { return x.subject_id === sid; });
+  return n ? n.label : sid;
+}
+function showPair(b) {
+  panelSubject = null;
+  openPanel();
+  panelBody.replaceChildren(el("h2", "", nameOf(b.source) + " ↔ " + nameOf(b.target)));
+  panelBody.appendChild(el("div", "sub", b.standsFor + " " +
+    (b.ghost ? "retired particles" : "particles") + " link these two subjects"));
+  const listed = b.ids.slice(0, PAIR_CAP);
+  for (const pid of listed) panelBody.appendChild(particleRow(pid));
+  if (b.standsFor > listed.length) {
+    panelBody.appendChild(el("div", "sub", "Showing the " + listed.length +
+      " best supported of " + b.standsFor +
+      ". Export either subject as the anchor to list them all."));
+  }
+}
+
 function showSubject(sid) {
   const n = DATA.nodes.find(function (x) { return x.subject_id === sid; });
   if (!n) return;
@@ -517,7 +600,11 @@ if (window.ResizeObserver) {
 }
 
 cy.on("tap", "node", function (ev) { showSubject(ev.target.id()); });
-cy.on("tap", "edge", function (ev) { showParticle(ev.target.data("particleId")); });
+cy.on("tap", "edge", function (ev) {
+  const b = bundles[ev.target.data("bundle")];
+  if (b && b.standsFor > 1) showPair(b);
+  else showParticle(ev.target.data("particleId"));
+});
 cy.on("tap", function (ev) {
   if (ev.target === cy) { closePanel(); }
 });

@@ -19,7 +19,7 @@ from particles.core.schema import (
 )
 from particles.core.scoring.confidence import CalibrationSource
 from particles.core.status import Status, StatusReason
-from particles.store.particle_store import get_particle, insert_particle
+from particles.store.particle_store import get_particle, insert_particle, update_particle_status
 
 
 def _make_inconsistency(particle_a_id: str, particle_b_id: str) -> Particle:
@@ -784,3 +784,163 @@ async def test_prefer_b_mints_the_held_claim_when_nothing_else_pairs_it(
 
     active = await get_active_particles(session)  # type: ignore[arg-type]
     assert [p.supersedes for p in active if p.content == pb.content] == [pb.id]
+
+
+# --------------------------------------------------------------------------- #
+# The probe asked before the lock (probe_promotions): a ruling returns a held
+# claim past a near claim it does not contradict.
+# --------------------------------------------------------------------------- #
+
+
+async def _probe_and_resolve(
+    session: object, record_id: str, action: ResolutionAction, answer: bool | None
+) -> tuple[dict[str, object], object]:
+    """Run ``probe_promotions`` with the probe answering ``answer``, then ``resolve``."""
+    from unittest.mock import AsyncMock, patch
+
+    from particles.operations.review import probe_promotions, resolve
+
+    probe = AsyncMock(return_value=answer)
+    with patch("particles.ingest.pipeline._has_contradiction_signal", probe):
+        probed = await probe_promotions(session, record_id, action)  # type: ignore[arg-type]
+    await resolve(session, record_id, action, "reviewer-1", probed=probed)  # type: ignore[arg-type]
+    return dict(probed), probe
+
+
+async def _review_payload(session: object) -> dict[str, object]:
+    from particles.store.event_store import OperatorEventType, list_events
+
+    [event] = await list_events(session, event_type=OperatorEventType.REVIEW_RESOLVED)  # type: ignore[arg-type]
+    assert event.payload is not None
+    return event.payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", [ResolutionAction.PREFER_B, ResolutionAction.BOTH_VALID])
+async def test_a_ruling_mints_the_held_claim_when_the_probe_clears_its_nearest_claim(
+    db_session: object, action: ResolutionAction
+) -> None:
+    """The probe's NO on the claim the search chose lets the ruling mint the held
+    claim ACTIVE, instead of holding it behind a claim it does not contradict."""
+    from particles.store.particle_store import get_active_particles
+
+    session = db_session
+    _pa, pb, pc, inc = await _held_with_a_claim_committed_meanwhile(session)
+
+    probed, probe = await _probe_and_resolve(session, inc.id, action, False)
+
+    assert list(probed) == [pb.id]
+    probe.assert_awaited_once_with(pb.content, pc.content)  # type: ignore[attr-defined]
+    active = await get_active_particles(session)  # type: ignore[arg-type]
+    [minted] = [p for p in active if p.content == pb.content]
+    assert minted.supersedes == pb.id
+    if action is ResolutionAction.BOTH_VALID:
+        assert minted.uncertainty_nature is UncertaintyNature.ALEATORY
+    payload = await _review_payload(session)
+    assert payload["promoted_particle_ids"] == [minted.id]
+    assert payload["held_behind_record_ids"] == []
+    [asked] = payload["neighbour_probes"]  # type: ignore[misc]
+    assert asked["held"] == pb.id and asked["id"] == pc.id
+    assert asked["contradicts"] is False and asked["decided_by"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [True, None], ids=["contradicts", "incomplete"])
+async def test_a_ruling_still_holds_the_claim_on_a_yes_or_an_incomplete_probe(
+    db_session: object, answer: bool | None
+) -> None:
+    """A YES, or a probe that gave no answer, holds the claim behind the claim
+    the search chose, as without the probe (fail closed)."""
+    from particles.core.conflict_review import conflict_pair_ids
+
+    session = db_session
+    _pa, pb, pc, inc = await _held_with_a_claim_committed_meanwhile(session)
+
+    await _probe_and_resolve(session, inc.id, ResolutionAction.PREFER_B, answer)
+
+    still = await get_particle(session, pb.id)  # type: ignore[arg-type]
+    assert still is not None and still.status_reason is StatusReason.CONFLICT_PENDING
+    payload = await _review_payload(session)
+    assert payload["promoted_particle_ids"] == []
+    [record_id] = payload["held_behind_record_ids"]  # type: ignore[misc]
+    record = await get_particle(session, record_id)  # type: ignore[arg-type]
+    assert record is not None and conflict_pair_ids(record) == (pc.id, pb.id)
+
+
+@pytest.mark.asyncio
+async def test_a_claim_committed_after_the_probe_still_holds_the_ruling(
+    db_session: object,
+) -> None:
+    """The probe cleared C; a claim D nearer B committed after it was asked is a
+    claim no check paired with B, so B is held behind D."""
+    from unittest.mock import AsyncMock, patch
+
+    from particles.core.conflict_review import conflict_pair_ids
+    from particles.operations.review import probe_promotions, resolve
+
+    session = db_session
+    _pa, pb, _pc, inc = await _held_with_a_claim_committed_meanwhile(session)
+    with patch(
+        "particles.ingest.pipeline._has_contradiction_signal", AsyncMock(return_value=False)
+    ):
+        probed = await probe_promotions(session, inc.id, ResolutionAction.PREFER_B)  # type: ignore[arg-type]
+    pd = _make_active("The widget ships only in yellow.")
+    await insert_particle(session, pd, _NEAR_B)  # type: ignore[arg-type]
+    await session.commit()  # type: ignore[attr-defined]
+
+    await resolve(session, inc.id, ResolutionAction.PREFER_B, "reviewer-1", probed=probed)  # type: ignore[arg-type]
+
+    still = await get_particle(session, pb.id)  # type: ignore[arg-type]
+    assert still is not None and still.status_reason is StatusReason.CONFLICT_PENDING
+    [record_id] = (await _review_payload(session))["held_behind_record_ids"]  # type: ignore[misc]
+    record = await get_particle(session, record_id)  # type: ignore[arg-type]
+    assert record is not None and conflict_pair_ids(record) == (pd.id, pb.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action", [ResolutionAction.PREFER_A, ResolutionAction.DISCARD, ResolutionAction.DEFER]
+)
+async def test_probe_promotions_asks_nothing_for_a_ruling_that_mints_nothing(
+    db_session: object, action: ResolutionAction
+) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from particles.operations.review import probe_promotions
+
+    _pa, _pb, _pc, inc = await _held_with_a_claim_committed_meanwhile(db_session)
+    probe = AsyncMock(return_value=False)
+    with patch("particles.ingest.pipeline._has_contradiction_signal", probe):
+        assert await probe_promotions(db_session, inc.id, action) == {}  # type: ignore[arg-type]
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_probe_promotions_returns_nothing_for_a_missing_or_refused_record(
+    db_session: object,
+) -> None:
+    from particles.operations.review import probe_promotions
+
+    assert await probe_promotions(db_session, "no-such-record", ResolutionAction.PREFER_B) == {}  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_probe_promotions_asks_nothing_for_a_refused_action(db_session: object) -> None:
+    """PREFER_A on a record whose claim A has left ACTIVE is refused:
+    nothing is asked, and resolve reports the refusal."""
+    from unittest.mock import AsyncMock, patch
+
+    from particles.operations.review import probe_promotions
+
+    pa, _pb, _pc, inc = await _held_with_a_claim_committed_meanwhile(db_session)
+    await update_particle_status(
+        db_session,  # type: ignore[arg-type]
+        pa.id,
+        Status.PROVENANCE_STALE,
+        StatusReason.SUPERSEDED_BY_UPDATE,
+    )
+    await db_session.commit()  # type: ignore[attr-defined]
+    probe = AsyncMock(return_value=False)
+    with patch("particles.ingest.pipeline._has_contradiction_signal", probe):
+        assert await probe_promotions(db_session, inc.id, ResolutionAction.PREFER_A) == {}  # type: ignore[arg-type]
+    probe.assert_not_awaited()

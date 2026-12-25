@@ -28,7 +28,8 @@ judgment), and **lacks a complete durable history of its own**. In practice:
 | `subjects provisional-backfill` | `SUBJECT_PROVISIONAL_BACKFILLED` (one per run, with the counts) |
 | *(system-emitted)* a second agent principal uses a Subject another agent principal minted | `SUBJECT_SHARED` |
 | *(system-emitted)* an independent resolution reaches a provisional Subject's external reference | `SUBJECT_ACCEPTED` (`via: EXTERNAL_REF`) |
-| `subjects relink-gated --apply`, the curation `relink` and `assign-subject` gestures | `SUBJECTS_RELINKED` (one per batch run, `batch: true`, or one per assigned belief) |
+| `subjects relink-gated --apply`, the curation `assign-subject` and `accept-subject` gestures | `SUBJECTS_RELINKED` (one per batch run, `batch: true`, or one per belief; an accepted suggestion adds the accepted names under `suggested`) |
+| `particle change-subject`, `particle undo-subject` and their HTTP routes | `PARTICLE_SUBJECT_CHANGED` (one per write: the belief's subjects `before` and `after`, the subject `removed` and `added`, their names at the time, and on an Undo the event it `undoes`). `events list` shows it as one `change:` line, and `events show` prints the subjects before and after |
 | `trust set`, `trust statement-set`, `trust lens adopt` / `unadopt` | `TRUST_CHANGED` |
 | `review` (§9.6 resolution) | `REVIEW_RESOLVED` |
 | `links add` | `RELATION_ADDED` |
@@ -40,7 +41,8 @@ judgment), and **lacks a complete durable history of its own**. In practice:
 | `corpus delete` | `CORPUS_ENTRY_DELETED` (entry id and counts only, never the deleted content) |
 | `particle retract` | `PARTICLE_RETRACTED` (actor `cli:particle-retract`) |
 | `memory useful` | `BELIEF_MARKED_USEFUL` (actor `cli:memory-useful` / `http:/memory/useful`; a press with an agent key carries `operator_credit: false`, names its `http_principal` and credits nothing) |
-| `particle restore` | `RETIREMENT_RESTORED` |
+| `particle restore`, `curate apply restore` | `RETIREMENT_RESTORED` (actor `cli:particle-restore`, `curate`, or `http:/particles/{id}/restore`) |
+| `memory purge-questions` | `SERVED_QUESTIONS_PURGED` (one per run, with the date and the count; actor `cli:memory-purge-questions`) |
 | *(system-emitted)* §6.6 trust resolution drops a candidate | `CONFLICT_CANDIDATE_DROPPED` |
 | *(system-emitted)* the conflict ladder retires a claim: a newer value from the same source, a more trusted source, or a replacing document | `UPDATE_SUPERSESSION`, `TRUST_SUPERSESSION`, `DOCUMENT_SUPERSESSION` |
 | *(system-emitted)* a conflict record closes without review | `INCONSISTENCY_CLOSED` |
@@ -106,6 +108,36 @@ GET /events/{event_id}
 
 The read-only `events_list` and `event_show` tools expose the same data to an
 agent, so an assistant can introspect the audit trail in its loop.
+
+## Following every change from a cursor
+
+The event log above holds operator decisions only. The history log holds, in
+the order the store recorded them, every assertion, status change, lineage
+pointer, hard delete, subject link and unlink, subject creation, rename and
+deletion, and operator event. A reader that follows the store, such
+as an exporter that updates in place, reads it from the last position it saw:
+
+```
+GET /history?after=<seq>&limit=200
+```
+
+Each change carries a `seq` that is never reused or reordered, a
+`recorded_at` that never decreases (an ordering time; a fact's own time is in
+its value), its kind, the ids it touches, and a small value. The log holds
+ids, never claim text or event payloads. The one text it holds is a Subject's
+name, and `particles corpus delete` and `particles corpus prune-orphans` set
+that name to null for each Subject they remove. `next` is the `seq` to pass as `after` for the following page, and is
+null on the last page.
+
+The feed is unscoped: a request naming `observer_project`, or made with a
+project-bound agent key, is refused. It carries the operator events, so like
+`GET /events` it needs a key of any role once any key exists; a keyless engine
+serves it to loopback clients. A call made with an agent or operator key is
+recorded as a served result, and a reader key's call is not, since a reader key
+writes nothing. The log exists on SQLite stores only; another
+backend answers `501`, and a store not yet migrated answers `503`. Links and
+names enter the log as they stood when the store was migrated; earlier link
+changes and renames were never recorded.
 
 ## A source was retracted: what now?
 

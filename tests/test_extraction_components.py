@@ -104,8 +104,7 @@ class TestGeneralPromptTable:
             components = general.extract_prompt_components(**flags)
             names = [c.name for c in components]
             assert len(names) == len(set(names)), flags
-            prompt = general._build_extract_prompt(**flags)
-            assert prompt == assemble_prompt(components), flags
+            prompt = assemble_prompt(components)
             assert len(prompt) == sum(
                 len(c.rule) + len(c.field) + len(c.trailer) for c in components
             ), flags
@@ -141,7 +140,7 @@ class TestGeneralPromptTable:
             + g._EXTRACT_SCHEMA_TAIL
             + g._REFERENCE_DATE_LINE
         )
-        assert g._build_extract_prompt(**flags) == legacy
+        assert assemble_prompt(g.extract_prompt_components(**flags)) == legacy
 
     def test_changing_one_section_changes_only_its_digest(
         self, monkeypatch: pytest.MonkeyPatch
@@ -207,7 +206,6 @@ class TestGeneralPromptTable:
 class TestJournalPromptTable:
     def test_the_journal_prompt_is_its_components(self) -> None:
         components = journal.journal_prompt_components()
-        assert journal._build_journal_prompt() == assemble_prompt(components)
         sections = {journal._JOURNAL_RULES, journal.REFERENCE_RULE, journal._JOURNAL_SCHEMA}
         assert {c.rule for c in components} == sections
         assert all(c.field == "" for c in components)

@@ -256,6 +256,14 @@ layer is skipped with a logged warning rather than raising. A skip is
 **not** a pass. Confirm the artifacts are present before you read a
 clean layer-2/3 result as meaningful.
 
+A SHACL result at `sh:Warning` severity is a note, not a failure: the
+validator lists it in `ValidationResult.notes` and leaves `conforms`
+alone. The open enumerations (technical specification §6.1) use it for a
+value outside their known members, and so does `ContributorRef.role` for
+a role outside the recommended vocabulary. In the JSON Schema an open
+field accepts any upper-case token, with its known members listed under
+`x-open-enum`.
+
 ## Adding or modifying a fixture invalidates prior reports
 
 `fixture_corpus_hash` is a SHA-256 over the `(fixture_id, content,

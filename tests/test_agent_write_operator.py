@@ -740,3 +740,44 @@ class TestSupersedeWideningIsNotCarried:
         assert await self._successor_widenings(db_session, result.asserted_particle_id or "") == []
         assert result.successor_scope is not None
         assert "not carried over (it is held for review)" in result.successor_scope
+
+
+async def test_a_supersede_into_a_retracted_text_is_held_not_carried(
+    db_session: Any, stub_resolver: Any
+) -> None:
+    """leaves an explicit supersede on the hold.
+
+    The predecessor is retired before the successor is written, so a successor
+    carried onto a retracted claim would leave the revision with no belief at
+    all. It is held for review instead, as before.
+    """
+    from particles.store.particle_store import update_particle_status
+
+    _enable_writes()
+    target = await _insert_extracted(db_session)
+    retracted = await _insert_extracted(db_session, content="A corrected claim.")
+    await update_particle_status(
+        db_session, retracted.id, Status.RETRACTED, StatusReason.EXPLICIT_RETRACTION
+    )
+    await db_session.commit()
+
+    result = await supersede_belief(
+        db_session,
+        store=DEFAULT_STORE,
+        supersedes_id=target.id,
+        content="A corrected claim.",
+        subject_names=["X"],
+        confidence=0.6,
+        source_excerpt="the corrected statement",
+        operator=True,
+        actor="http:/particles/{id}/supersede",
+        reason="the source misread the figure",
+    )
+
+    assert result.verdict == "INCONSISTENCY_RAISED"
+    successor = await get_particle(db_session, result.asserted_particle_id or "")
+    assert successor is not None and successor.status is Status.PROVENANCE_STALE
+    assert successor.status_reason is StatusReason.CONFLICT_PENDING
+    reloaded = await get_particle(db_session, retracted.id)
+    assert reloaded is not None
+    assert [r.corpus_entry_id for r in reloaded.provenance] == ["entry-1"]

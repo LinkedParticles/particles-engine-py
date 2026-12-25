@@ -441,16 +441,16 @@ def _recorded_add(command: Path) -> list[str]:
 
 
 def test_remove_replays_only_an_installed_executable(tmp_path: Path) -> None:
-    from particles.api.cli.init import _is_recorded_mcp_add
+    from particles.api.cli.init import _recorded_mcp_add
 
     stray = tmp_path / "elsewhere" / "particles"
     stray.parent.mkdir()
-    assert not _is_recorded_mcp_add(_recorded_add(stray), "particles")
+    assert _recorded_mcp_add(_recorded_add(stray), "particles") is None
     stray.write_text("#!/bin/sh\n")
     stray.chmod(0o777)
-    assert not _is_recorded_mcp_add(_recorded_add(stray), "particles")
+    assert _recorded_mcp_add(_recorded_add(stray), "particles") is None
     stray.chmod(0o755)
-    assert _is_recorded_mcp_add(_recorded_add(stray), "particles")
+    assert _recorded_mcp_add(_recorded_add(stray), "particles") is not None
 
 
 def test_remove_acts_on_no_state_file_another_account_could_write(
@@ -508,6 +508,7 @@ def test_a_repository_signing_choice_skips_a_signed_commit(
     repo = tmp_path / "memory"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    assert asyncio.run(pg._repository_program_refusal(repo, pg._SIGNING_CONFIG_RE)) is None
+    pg._refuse_repository_programs(asyncio.run(pg._settings(repo)), sign=True)
     subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
-    assert asyncio.run(pg._repository_program_refusal(repo, pg._SIGNING_CONFIG_RE)) is not None
+    with pytest.raises(pg._Skip):
+        pg._refuse_repository_programs(asyncio.run(pg._settings(repo)), sign=True)

@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.config import get_config
 from particles.core.claims import ClaimMatch, match_claim
+from particles.core.open_enum import is_recognised, is_unrecognised
 from particles.core.schema import (
     SCHEMA_VERSION,
     AnswerAttribution,
@@ -239,6 +240,7 @@ async def _gather_scored(
     window_out: WindowGather | None = None,
     sources_out: dict[str, HitSource | None] | None = None,
     reference_withheld_out: set[str] | None = None,
+    unrecognised_type_out: list[int] | None = None,
 ) -> tuple[
     list[Scored], dict[str, datetime | None], dict[str, AsOfNote], int, tuple[int, int] | None
 ]:
@@ -315,6 +317,13 @@ async def _gather_scored(
             candidates.append((p, emb))
             if evaluation.note is not None:
                 as_of_notes[p.id] = evaluation.note
+
+    # A particle of a type this SDK does not know is no query candidate, and
+    # the count is disclosed.
+    known_type = [(p, emb) for p, emb in candidates if is_recognised(p.particle_type)]
+    if unrecognised_type_out is not None:
+        unrecognised_type_out.append(len(candidates) - len(known_type))
+    candidates = known_type
 
     # Exclude DOCUMENT_META particles from the default factual
     # surface unless the caller explicitly opts in.
@@ -557,7 +566,12 @@ def _confidence_note(top_particles: list[Particle], top_eff_confs: list[float]) 
         CalibrationSource.AGENT_ASSERTED,
         CalibrationSource.IMPORTED,
     )
-    if any(p.confidence.calibration_source in uncalibrated for p in top_particles):
+    # A calibration this SDK does not know is read as uncalibrated.
+    if any(
+        p.confidence.calibration_source in uncalibrated
+        or is_unrecognised(p.confidence.calibration_source)
+        for p in top_particles
+    ):
         return (
             "⚠ Note: Some retrieved particles are uncalibrated — raw extractor "
             "output (EXTRACTOR_DIRECT), direct agent self-reports (AGENT_ASSERTED), "
@@ -642,6 +656,7 @@ async def _build_response(
     narrative_constituents: dict[str, list[Particle]] | None = None,
     as_of_notes_by_id: dict[str, AsOfNote] | None = None,
     as_of_excluded_undatable: int = 0,
+    unrecognised_type_excluded: int = 0,
     claim_coverage: ClaimCoverage | None = None,
     embeddings_used: bool = True,
     observer_scope: ObserverScopeNote | None = None,
@@ -837,6 +852,7 @@ async def _build_response(
         as_of=request.as_of,
         as_of_notes=as_of_notes,
         as_of_excluded_undatable=as_of_excluded_undatable,
+        unrecognised_type_excluded=unrecognised_type_excluded,
         window=request.window,
         window_hits=window_hits,
         window_coverage=window_coverage,
@@ -894,6 +910,7 @@ async def query(
     scope_notes: list[ObserverScopeNote] = []
     window_gather = WindowGather() if request.window is not None else None
     sources_by_id: dict[str, HitSource | None] = {}
+    type_excluded: list[int] = []
     scored, pub_at_by_id, as_of_notes_by_id, as_of_excluded, claim_stats = await _gather_scored(
         session,
         request,
@@ -903,6 +920,7 @@ async def query(
         scope_notes=scope_notes,
         window_out=window_gather,
         sources_out=sources_by_id,
+        unrecognised_type_out=type_excluded,
     )
     claim_coverage = await _claim_coverage_for_stats(session, claim_stats)
     window_coverage = await window_gather.coverage(session) if window_gather is not None else None
@@ -974,6 +992,7 @@ async def query(
         narrative_constituents,
         as_of_notes_by_id=as_of_notes_by_id,
         as_of_excluded_undatable=as_of_excluded,
+        unrecognised_type_excluded=sum(type_excluded),
         claim_coverage=claim_coverage,
         embeddings_used=query_emb is not None,
         observer_scope=merged_scope_note(scope_notes),
@@ -1244,6 +1263,7 @@ async def query_federated(
     # undatable exclusions; the disclosure count is summed across stores.
     as_of_notes_by_id: dict[str, AsOfNote] = {}
     as_of_excluded = 0
+    type_excluded: list[int] = []
     # claim-prefilter stats and coverage counts summed across stores.
     claim_coverage: ClaimCoverage | None = None
     # the viewer's observer rides the shared request; each store
@@ -1263,6 +1283,7 @@ async def query_federated(
                 trust_policy,
                 decay_policy,
                 scope_notes=scope_notes,
+                unrecognised_type_out=type_excluded,
                 window_out=window_gather,
                 sources_out=sources_by_id,
             )
@@ -1310,6 +1331,7 @@ async def query_federated(
         truncation_warning,
         as_of_notes_by_id=as_of_notes_by_id,
         as_of_excluded_undatable=as_of_excluded,
+        unrecognised_type_excluded=sum(type_excluded),
         claim_coverage=claim_coverage,
         embeddings_used=query_emb is not None,
         observer_scope=merged_scope_note(scope_notes),

@@ -41,6 +41,7 @@ from particles.core.schema import (
 )
 from particles.core.status import Status, StatusReason
 from particles.ingest.second_reading import ClaimContext, ProbeVerdict
+from tests._session_capture import harvested_after_start
 from tests.test_reanchor import (
     PG,
     SQLITE,
@@ -139,6 +140,7 @@ async def _session(session: Any, ex: _Sessions, claims: list[str], *, day: int) 
         # One project, as the harness stamps it.
         tags=["project:-Users-o-src-app"],
     )
+    await harvested_after_start(session, snapshot_id)
     await session.commit()
     await extract_snapshot(session, entry_id, snapshot_id, extractor=ex)
     await session.commit()

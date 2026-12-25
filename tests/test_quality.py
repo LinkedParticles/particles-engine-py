@@ -189,7 +189,9 @@ class TestQualityReportMissingEmbedding:
         assert result.exit_code == 0, result.output
         assert ("No embedding:" in result.output) is shown
         if shown:
-            assert "45  (not retrieved until a consolidation run embeds them)" in result.output
+            assert (
+                "45  ACTIVE, not retrieved until a consolidation run embeds them" in result.output
+            )
 
 
 class TestQualityReportCorpus:
@@ -265,3 +267,85 @@ class TestQualityReportCurationPrecision:
         assert block.acted == 1 and block.precision == 1.0
         assert [k.kind for k in block.kinds] == ["stale"]
         assert "curation_precision" in report.model_dump(mode="json")
+
+
+class TestQualityReportStatusesAndQueue:
+    """Every status, and the open cards by reach, ride the dashboard."""
+
+    @pytest.mark.asyncio
+    async def test_every_status_is_counted(self, db_session: object) -> None:
+        await _insert(db_session, content="A.")
+        await _insert(db_session, content="B.", status=Status.RETRACTED)
+        report = await get_quality_report(db_session)  # type: ignore[arg-type]
+        assert report.particles_by_status == {"ACTIVE": 1, "RETRACTED": 1}
+
+    @pytest.mark.asyncio
+    async def test_no_queue_counts_without_a_stored_collection(self, db_session: object) -> None:
+        report = await get_quality_report(db_session)  # type: ignore[arg-type]
+        assert report.curation_queue is None
+
+    @pytest.mark.asyncio
+    async def test_queue_counts_an_open_conflict_record(self, db_session: object) -> None:
+        from particles.operations.curation.snapshot import collect_and_persist
+
+        await _insert(db_session, content="Conflict record.", status=Status.INCONSISTENCY)
+        await collect_and_persist(db_session, semantic=False)  # type: ignore[arg-type]
+        report = await get_quality_report(db_session)  # type: ignore[arg-type]
+        queue = report.curation_queue
+        assert queue is not None and queue.built_at is not None
+        # Reach is off as compiled, so every open card is awake.
+        assert queue.reach_applied is False
+        assert queue.awake.get("inconsistency") == 1
+        assert queue.dormant == {}
+
+    @pytest.mark.parametrize(
+        ("reach", "expected"),
+        [
+            (True, "2,418  open conflict records; curation queue: 0 offered, 2,286 dormant"),
+            (False, "2,418  open conflict records; 2,286 carded in the curation queue"),
+        ],
+    )
+    def test_cli_says_where_the_conflicts_stand_in_the_queue(
+        self, reach: bool, expected: str
+    ) -> None:
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from typer.testing import CliRunner
+
+        from particles.api.cli import app
+        from particles.core.schema import CurationQueueCounts, QualityReport
+
+        queue = CurationQueueCounts(
+            reach_applied=reach,
+            awake={} if reach else {"inconsistency": 2286, "uncited_url": 20},
+            dormant={"inconsistency": 2286} if reach else {},
+            on_request={"demotion": 334},
+            session_bound=1651,
+        )
+        report = QualityReport(
+            active_particles=100,
+            inconsistency_particles=2418,
+            particles_by_status={"ACTIVE": 100, "INCONSISTENCY": 2418, "PROVENANCE_STALE": 7},
+            calibration=[],
+            extractor_direct_fraction=0.0,
+            total_entries=0,
+            snapshots_pending=0,
+            snapshots_in_progress=0,
+            snapshots_complete=0,
+            snapshots_failed=0,
+            total_subjects=0,
+            subjects_without_particles=0,
+            curation_queue=queue,
+        )
+        backend = MagicMock()
+        backend.quality = AsyncMock(return_value=report)
+        with patch("particles.api.cli.quality.get_backend", return_value=backend):
+            result = CliRunner().invoke(app, ["quality"])
+        assert result.exit_code == 0, result.output
+        assert expected in result.output
+        assert "Provenance stale:" in result.output
+        assert "On request:" in result.output
+        assert "Not asked:" in result.output and "(particles curate --session-bound)" in (
+            result.output
+        )
+        assert ("Dormant:" in result.output) is reach

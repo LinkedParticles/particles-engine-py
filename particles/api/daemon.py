@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field
 
 from particles.config import get_config
+from particles.core.consolidation_cadence import seconds_until_tick
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from particles.operations.consolidation import ProjectionRunner
@@ -243,6 +244,32 @@ def _on_task_done(status: DaemonTaskStatus, task: asyncio.Task[None]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def consolidation_interval() -> float:
+    """The consolidation tick's sleep: the tick interval, cut short to land at the set time.
+
+    With ``consolidation.run_at`` set, an awake engine starts within a second
+    of the set time instead of up to a tick after it; the sleep never exceeds
+    the tick, so a host whose clock stopped while it slept catches up within
+    one tick of waking.
+    """
+    # Deferred like run_consolidation below: the operation module is heavy and
+    # the daemon imports it only once a tick needs it.
+    from particles.operations.consolidation import consolidation_schedule
+
+    tick = get_config().daemon.consolidation_tick_minutes * 60.0
+    # The poll loop calls this outside its work's error handling, so a failure
+    # here would end the task: fall back to the plain tick instead.
+    try:
+        schedule = consolidation_schedule()
+        if schedule is None:
+            return tick
+        run_at, zone = schedule
+        return seconds_until_tick(_utcnow(), tick, run_at, zone)
+    except Exception:  # noqa: BLE001 — a bad schedule must not stop consolidation
+        log.exception("consolidation.run_at could not be read; ticking every %.0f s", tick)
+        return tick
+
+
 async def consolidation_tick() -> str:
     """One consolidation tick — the operation, with ``--if-due`` semantics.
 
@@ -429,6 +456,28 @@ def _make_web_clipper_tick(captures_dir: Path) -> Work:
     return _tick
 
 
+async def store_metrics_tick() -> str:
+    """Read the quality report and set the store's gauges.
+
+    A read, so it keeps the one-writer rule. The figures are the
+    ones ``particles quality`` prints, so a dashboard panel and the command
+    agree.
+    """
+    from particles.db import session_scope
+    from particles.operations.store_metrics import record_store_metrics
+
+    store = get_config().daemon.store
+    async with session_scope(store) as session:
+        count = await record_store_metrics(session, store)
+    return f"set {count} gauge values" if count else "not recorded (see the engine log)"
+
+
+def _store_metrics_interval() -> float:
+    # A setting of 0 turns the task off at startup; read here after a reload,
+    # it would sleep 0 s between full reads, so the floor is a minute.
+    return max(get_config().daemon.store_metrics_minutes, 1) * 60.0
+
+
 # ---------------------------------------------------------------------------
 # Lifecycle
 # ---------------------------------------------------------------------------
@@ -464,11 +513,7 @@ def start_daemon() -> bool:
         return False
 
     _runtime.enabled = True
-    _register(
-        "consolidation",
-        lambda: get_config().daemon.consolidation_tick_minutes * 60.0,
-        consolidation_tick,
-    )
+    _register("consolidation", consolidation_interval, consolidation_tick)
 
     from particles.operations.inbox import resolve_inbox_path
 
@@ -481,6 +526,16 @@ def start_daemon() -> bool:
         )
     else:
         log.info("daemon: inbox watcher inactive (inbox.file_path is not set)")
+
+    # The gauges go nowhere without a meter provider, so the read is skipped
+    # unless observability is on.
+    if cfg.observability.enabled and cfg.daemon.store_metrics_minutes > 0:
+        _register("store-metrics", _store_metrics_interval, store_metrics_tick)
+    else:
+        log.info(
+            "daemon: store metrics inactive (observability.enabled is off, "
+            "or daemon.store_metrics_minutes is 0)"
+        )
 
     clipper_dir = cfg.daemon.web_clipper_dir
     if clipper_dir:

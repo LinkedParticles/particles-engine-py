@@ -54,6 +54,7 @@ from particles.config import get_config
 from particles.core.duplicate_key import content_hash
 from particles.core.generics import is_generic_claim
 from particles.core.observer_scope import PairPrecondition
+from particles.core.open_enum import is_unrecognised
 from particles.core.reanchor import (
     Cursor,
     DependencyVerdict,
@@ -76,9 +77,10 @@ from particles.core.schema import (
 )
 from particles.core.status import Status, StatusReason
 from particles.corpus.deposit import load_blob, stated_date_line
-from particles.corpus.store import get_entry, get_snapshot
+from particles.corpus.store import get_entry, get_ref_snapshot
 from particles.db import write_transaction
 from particles.embeddings import cosine_similarity, get_embedding_model
+from particles.extraction.convert import off_loop
 from particles.ingest.observer_gate import ObserverGate
 from particles.ingest.pipeline import ConflictWatermark, read_conflict_watermark
 from particles.ingest.retirement_cap import restored_to_hold
@@ -95,7 +97,7 @@ from particles.operations.source_passage import (
     derive_passage,
     extractor_view_text,
 )
-from particles.operations.version_guard import written_by_newer_minor
+from particles.operations.version_guard import beyond_this_sdk
 from particles.store.candidate_cache import load_active_candidates
 from particles.store.event_store import (
     EventRefKind,
@@ -531,12 +533,14 @@ async def _passage_for(
     )
     if ref is None or ref.snapshot_id is None:
         return None
-    snapshot = await get_snapshot(session, ref.snapshot_id)
+    snapshot = await get_ref_snapshot(session, ref)
     entry = await get_entry(session, ref.corpus_entry_id)
     if snapshot is None or entry is None:
         return None
     try:
-        text = extractor_view_text(load_blob(snapshot.content_hash), entry.source_type)
+        text = await off_loop(
+            extractor_view_text, load_blob(snapshot.content_hash), entry.source_type
+        )
     except (FileNotFoundError, ValueError):
         return None
     if not text.strip():
@@ -609,7 +613,12 @@ async def _is_restatement(session: AsyncSession, particle: Particle) -> bool:
     if particle.supersedes is None:
         return False
     prior = (await get_particles_by_ids(session, [particle.supersedes])).get(particle.supersedes)
-    return prior is not None and prior.status_reason is StatusReason.SUPERSEDED_BY_REANCHOR
+    # An unknown reason reads as a re-anchor: the claim is not re-examined on
+    # the strength of a reason this SDK cannot read.
+    return prior is not None and (
+        prior.status_reason is StatusReason.SUPERSEDED_BY_REANCHOR
+        or is_unrecognised(prior.status_reason)
+    )
 
 
 async def _already_examined(session: AsyncSession, particle_id: str, retired_id: str) -> bool:
@@ -668,7 +677,7 @@ async def _candidates(
         ):
             report.observer_declined += 1
             continue
-        if written_by_newer_minor(particle.schema_version):
+        if beyond_this_sdk(particle):
             # The restatement would retire this record in favour of one this
             # SDK writes, which lacks the fields it cannot see. The claim is
             # left for an SDK at least as new (D2).

@@ -24,11 +24,13 @@ so the engine serves one static bundle and the fragment never hits the server:
 | Route | Surface |
 |---|---|
 | `/app#/curate` | The swipeable, leverage-ranked curation feed, served in short batches (`GET /curation`) with the full gesture set (0161) |
-| `/app#/query?q=…` | Non-streaming query over `POST /query`: staged progress, the cited answer, subject chips, and an inline lazy **knowledge-consulted graph** |
+| `/app#/curate?card=<key>` | The same feed with one card looked up by key (`GET /curation/cards/{key}`) and shown first. Browse links an open conflict to its card this way (`card=inconsistency:<record id>`) |
+| `/app#/query?q=…` | The question is filled in and waits for Ask. Non-streaming query over `POST /query`: staged progress, the cited answer, subject chips, and an inline lazy **knowledge-consulted graph** |
 | `/app#/browse?scope=subject&subject_id=…` `/app#/browse?scope=query&q=…` | The scoped epistemic graph over `GET /graph`, with census + disclosures, history ghosts, and the per-instant **as-of scrubber** (`&as_of=…`, `&hops=…`, `&history=true`) |
 
 The browse route's parameters transcribe the `GET /graph` wire params
-one-to-one, so a deep link *is* the API call it drives. The MCP `graph_view`
+one-to-one, so a deep link *is* the API call it drives. A `scope=query` or
+`scope=projection` link waits for a press before it calls the engine. The MCP `graph_view`
 tool emits these links (its `url` field) when `engine.base_url` is configured.
 The pre-rename route names (`#/queue`, `#/graph`) are permanent aliases.
 
@@ -112,6 +114,9 @@ published in the last seven days), and commit both files with the rebuilt
 | `npm run typecheck` | `gen-api` + `tsc --noEmit` — the contract-conformance gate |
 | `npm run dev` | esbuild watch/serve build (development) |
 | `npm run build` | `gen-api` + production esbuild bundle into `dist/` |
+| `node test/golden/capture.mjs --check` | Re-render the curation feed and fail if its output changed |
+| `node test/graph/check.mjs` | Check the graph render's pure geometry (`src/graphMarks.ts`): edge bundling, the fit, label size, label placement, where the parts of a neighbourhood overview sit, the placement of a part drawn without its anchor, and which notices take the line above the picture |
+| `node test/graph/measure_parts.mjs DIR` | Run the payloads `scripts/measure_graph_opened_parts.py --dump DIR` wrote through the placement of a part drawn without its anchor, and report the arc each subject gets (acceptance measurement; not a CI check) |
 
 ## Configuration & auth
 
@@ -152,6 +157,9 @@ no new contract surface:
 | supersede / edit | operator `POST /particles/{id}/supersede`; own-beliefs `POST /particles/supersede` |
 | retract (single belief) | operator `POST /particles/{id}/retract` |
 | assign-subject (NO_SUBJECT card) | `POST /particles/{id}/subjects`; the sheet lists suggested subjects from `GET /particles/{id}/subject-suggestions` before anything is typed |
+| accept-subject (a subjectless belief with a suggested subject) | `POST /particles/{id}/subjects/accept`: links what the belief's brief suggested, or answers 409 with the current suggestion |
+| a row's subject button | `GET /particles/{id}/subject-suggestions?limit=3` when the row is drawn, then `POST /particles/{id}/subjects` with the `subject_id` pressed |
+| open a source card's claims with no suggestion | `GET /curation/cards/{key}`; `dismiss` is offered only there and names only those claims |
 | whole-source retract | `POST /corpus/{id}/retract` |
 | reindex | `POST /reindex` |
 
@@ -159,8 +167,9 @@ The global deposit sheet drives `POST /corpus/deposit/url`,
 `POST /corpus/deposit/text`, and — since — the multipart
 `POST /corpus/deposit/file` for file uploads.
 
-**Still deferred:** **agree / vouch** — the endorsement primitive is still proposed
-— not offered at all.
+**Still deferred:** **agree / vouch** — not offered at all. It is the operator's
+own stance toward a belief, and no surface records one yet. The
+separate endorsement primitive was declined.
 
 ## Mobile parity (`PARITY.md`)
 
@@ -188,6 +197,11 @@ clients/web-ui/
     graphView.ts          the #/browse route: scope picker, seeded landing, as-of scrubber
     graphRender.ts        the shared Cytoscape mount (encodings) used by
                           #/browse and the query page's inline retrieval-set graph
+    graphOverview.ts      the overview of a large neighbourhood: the engine's
+                          counted, captioned parts drawn as SVG, each opening as a
+                          subject render
+    graphMarks.ts         the pure geometry both renders use: edge bundling, label
+                          placement, ring positions, the overview's placement
     deposit.ts            global deposit sheet (URL / text / file)
     sheet.ts              draws the core's forms as bottom sheets
     settings.ts           client-side settings/bearer persistence

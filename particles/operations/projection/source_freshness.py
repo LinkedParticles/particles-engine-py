@@ -35,7 +35,8 @@ from particles.config import get_config
 from particles.core.schema import ProvenanceRefType
 from particles.corpus.fetch import path_from_file_uri
 from particles.corpus.local_read import read_local_file, within
-from particles.corpus.store import get_entry_uri_map, get_snapshot
+from particles.corpus.store import get_entry_snapshot, get_entry_uri_map
+from particles.operations.projection.paths import inside_tree, write_root
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -90,7 +91,7 @@ async def bundle_source_records(
     ]
     uris = await get_entry_uri_map(session, {entry_id for _, entry_id, _ in refs})
     records: set[tuple[str, str, str]] = set()
-    digests: dict[str, str | None] = {}
+    digests: dict[tuple[str, str], str | None] = {}
     for particle_id, entry_id, snapshot_id in refs:
         uri = uris.get(entry_id)
         if not uri or not uri.startswith("file:"):
@@ -101,10 +102,11 @@ async def bundle_source_records(
             continue
         if relative is None:
             continue
-        if snapshot_id not in digests:
-            snapshot = await get_snapshot(session, snapshot_id)
-            digests[snapshot_id] = snapshot.content_hash if snapshot is not None else None
-        digest = digests[snapshot_id]
+        key = (entry_id, snapshot_id)
+        if key not in digests:
+            snapshot = await get_entry_snapshot(session, entry_id, snapshot_id)
+            digests[key] = snapshot.content_hash if snapshot is not None else None
+        digest = digests[key]
         if digest:
             records.add((particle_id, relative, digest))
     return [
@@ -205,7 +207,17 @@ def advisory_lines(manifest: DocManifest, *, base_dir: Path, repo_root: Path) ->
     """
     sidecar = sources_path_for(manifest, base_dir=base_dir)
     bundle = base_dir / f"{manifest.name}.corpus.jsonl"
-    if not sidecar.is_file():
+    # Read like every file a manifest's tree supplies: through no link, and only
+    # inside the repository, since a clone can ship either (security review
+    # 2026-12-23-1, B26).
+    root = write_root(base_dir)
+    try:
+        text = read_local_file(
+            sidecar,
+            max_bytes=get_config().local_files.max_bytes,
+            allowed=lambda real: inside_tree(real, root),
+        ).content.decode("utf-8")
+    except FileNotFoundError:
         if not bundle.is_file():
             return []
         return [
@@ -214,9 +226,7 @@ def advisory_lines(manifest: DocManifest, *, base_dir: Path, repo_root: Path) ->
             "with the bundle the next time the bundle is exported from the store it "
             "was built in."
         ]
-    try:
-        text = sidecar.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         text = ""
     stale = stale_bundle_sources(text, repo_root)
     if stale is None:

@@ -97,12 +97,49 @@ from particles.store.particle_store import (
 
 log = logging.getLogger(__name__)
 
-#: How the update sweep orders its qualifying pairs before the probe cap: the
-#: pairs are probed in descending content cosine, and a pair the cap leaves
+#: How the update sweep orders its qualifying pairs before the probe cap:
+#: by tier, lowest first, then in descending content cosine. A
+#: near-identical restatement (cosine at or above
+#: ``consolidation.update_probe_restatement_ceiling``) is tier 2, last; when
+#: ``consolidation.update_probe_min_gap_hours`` is set, a pair observed closer
+#: than the gap is tier 1; every other pair is tier 0. A pair the cap leaves
 #: unprobed sits below every probed one. Ties keep the gather's order, which is
 #: the subject index's order and carries no meaning. Recorded on the run so an
-#: operator can tell a pair skipped by budget from one that never qualified.
-UPDATE_PROBE_ORDER = "content cosine, highest first"
+#: operator can tell a pair skipped by budget from one that never qualified,
+#: and runs before this order from runs after it.
+UPDATE_PROBE_ORDER = "tier (restatements last), then content cosine, highest first"
+
+#: The tiers :func:`update_probe_tier` assigns, named on the run record.
+UPDATE_PROBE_TIERS: tuple[int, ...] = (0, 1, 2)
+
+
+def _tier_counts(counts: Counter[int]) -> dict[str, int]:
+    """Per-tier counts keyed by the tier as a string, as the run record stores them."""
+    return {str(t): counts[t] for t in UPDATE_PROBE_TIERS}
+
+
+def update_probe_tier(
+    similarity: float,
+    gap_hours: float | None,
+    *,
+    restatement_ceiling: float,
+    min_gap_hours: float,
+) -> int:
+    """The probe tier of one qualifying update pair; pure.
+
+    ``2`` for a near-identical restatement (``similarity`` at or above
+    ``restatement_ceiling``), whatever its dates. Otherwise ``1`` when the gap
+    tier is on (``min_gap_hours`` above zero) and the two observations sit
+    closer than it, and ``0`` for every other pair. ``gap_hours`` is the time
+    between the nearest ends of the two claims' source intervals; ``None``
+    (not read, because the gap tier is off) never demotes a pair.
+    """
+    if similarity >= restatement_ceiling:
+        return 2
+    if min_gap_hours > 0 and gap_hours is not None and gap_hours < min_gap_hours:
+        return 1
+    return 0
+
 
 #: Where each probed pair's verdict is kept: the probe-verdict ledger rows of
 #: this kind, keyed by the content hash of each claim. The run record
@@ -540,7 +577,7 @@ async def _pair_update_order(
     require_attribution: bool,
 ) -> int | None:
     """``+1`` when ``a`` is the newer of a rung-2.5-qualifying pair, ``-1`` when ``b`` is."""
-    from particles.ingest.update_supersession import latest_source_date, update_order
+    from particles.ingest.update_supersession import latest_source_interval, update_order
 
     a_ref, b_ref = _source_ref(a), _source_ref(b)
     if a_ref is None or b_ref is None:
@@ -558,8 +595,8 @@ async def _pair_update_order(
         b_entry,
         b_ref[1],
         require_attribution=require_attribution,
-        new_date=await latest_source_date(session, a, cache),
-        existing_date=await latest_source_date(session, b, cache),
+        new_interval=await latest_source_interval(session, a, cache),
+        existing_interval=await latest_source_interval(session, b, cache),
     )
 
 
@@ -585,6 +622,17 @@ class _UpdateGather:
     candidates: list[tuple[float, Particle, Particle]] = field(default_factory=list)
     subject_groups: int = 0
     declined: int = 0
+    #: Same-subject pairs above the floor and in scope that reached the
+    #: ``update_order`` check. Every one of them is either dropped
+    #: by that check, declined by the observer gate, or kept as a candidate.
+    gathered: int = 0
+    #: Of ``gathered``, the pairs ``update_order`` did not qualify, for any reason.
+    order_declined: int = 0
+    #: Of ``order_declined``, the pairs only the ``multi`` regime's attribution
+    #: clause refused: they qualify once the clause is lifted.
+    attribution_declined: int = 0
+    #: Each candidate's probe tier, keyed ``(newer.id, older.id)``.
+    tiers: dict[tuple[str, str], int] = field(default_factory=dict)
 
 
 async def _update_candidates(
@@ -602,8 +650,11 @@ async def _update_candidates(
     is a generic paired with an instance claim.
     """
     from particles.ingest.subject_resolver import load_speaker_key
-    from particles.ingest.update_supersession import SubjectIndex
+    from particles.ingest.update_supersession import SubjectIndex, latest_source_interval
 
+    sweep_cfg = get_config().consolidation
+    ceiling = sweep_cfg.update_probe_restatement_ceiling
+    min_gap_hours = sweep_cfg.update_probe_min_gap_hours
     index = SubjectIndex.build(
         await load_active_candidates(session),
         speaker=await load_speaker_key(session),
@@ -628,10 +679,20 @@ async def _update_candidates(
                 # never retired as an update, never opened for review.
                 if is_generic_instance_pair(a, b):
                     continue
+                out.gathered += 1
                 order = await _pair_update_order(
                     session, entries, a, b, require_attribution=require_attribution
                 )
                 if order is None:
+                    out.order_declined += 1
+                    # a store whose every pair the regime clause
+                    # refuses probes nothing, and a zero alone reads as a quiet
+                    # night. The second reading is pure over the cached entries.
+                    if require_attribution and (
+                        await _pair_update_order(session, entries, a, b, require_attribution=False)
+                        is not None
+                    ):
+                        out.attribution_declined += 1
                     continue
                 newer, older = (a, b) if order > 0 else (b, a)
                 if gate.engaged and (
@@ -640,6 +701,16 @@ async def _update_candidates(
                 ):
                     out.declined += 1
                     continue
+                gap_hours: float | None = None
+                if min_gap_hours > 0:
+                    # Pure over the entries the order check already cached.
+                    new_iv = await latest_source_interval(session, newer, entries)
+                    old_iv = await latest_source_interval(session, older, entries)
+                    if new_iv is not None and old_iv is not None:
+                        gap_hours = max(0.0, (new_iv.begins - old_iv.ends).total_seconds() / 3600)
+                out.tiers[(newer.id, older.id)] = update_probe_tier(
+                    sim, gap_hours, restatement_ceiling=ceiling, min_gap_hours=min_gap_hours
+                )
                 out.candidates.append((sim, newer, older))
     return out
 
@@ -690,8 +761,9 @@ async def reconcile_updates(  # noqa: PLR0912 — one linear two-phase sweep
        Rung 2.5 cannot fire on any other pair, so probing one would be pure
        spend. Most same-subject pairs are about different attributes and cost
        nothing here.
-    2. **Probe under a cap.** Highest-cosine first, up to
-       ``consolidation.max_update_probes``. A pair is confirmed when the
+    2. **Probe under a cap.** By tier, then highest-cosine first, up to
+       ``consolidation.max_update_probes`` (
+       :func:`update_probe_tier`): near-identical restatements go last. A pair is confirmed when the
        update probe, read twice, says the newer claim gives a new value for
        the older one's slot; it is asked first, and the
        contradiction probe only for a fixed slot given two values.
@@ -720,6 +792,13 @@ async def reconcile_updates(  # noqa: PLR0912 — one linear two-phase sweep
     On a rescoped store a pair the observer precondition does not reconcile —
     another project observes the older claim, or the older claim is global — is
     dropped before any probe and counted in ``observer_declined``.
+
+    The gather's accounting: ``gathered_pairs`` counts the pairs that
+    reached the lineage-and-date check, ``order_declined`` those it refused, and
+    ``attribution_declined`` those of them that only the ``multi`` regime's
+    attribution clause refused. A store where attribution
+    declines every gathered pair probes nothing, and these counts tell that
+    from a store with nothing to probe.
     """
     from particles.operations.version_guard import assert_store_schema_current
 
@@ -746,9 +825,20 @@ async def reconcile_updates(  # noqa: PLR0912 — one linear two-phase sweep
         "cap_reached": False,
         "not_reached": 0,
         "ordering": UPDATE_PROBE_ORDER,
+        # per tier, the qualifying pairs (after the ledger skip),
+        # those asked, and those the cap left.
+        "tier_pairs": _tier_counts(Counter()),
+        "tier_probed": _tier_counts(Counter()),
+        "tier_not_reached": _tier_counts(Counter()),
         "demoted": 0,
         "demotions": [],
         "observer_declined": 0,
+        # the gather's accounting. ``gathered_pairs`` reached the
+        # lineage-and-date check; ``order_declined`` failed it, and
+        # ``attribution_declined`` of those failed only the regime clause.
+        "gathered_pairs": 0,
+        "order_declined": 0,
+        "attribution_declined": 0,
         # the key reads persona_openers at index build, so an edit
         # rekeys stored claims without a write; the digest makes it traceable.
         "speaker_openers": speaker_openers_digest(speaker_forms(cfg.subjects)),
@@ -769,6 +859,9 @@ async def reconcile_updates(  # noqa: PLR0912 — one linear two-phase sweep
         require_attribution=require_attribution,
     )
     summary["subject_groups"] = gathered.subject_groups
+    summary["gathered_pairs"] = gathered.gathered
+    summary["order_declined"] = gathered.order_declined
+    summary["attribution_declined"] = gathered.attribution_declined
     candidates = gathered.candidates
     declined = gathered.declined
 
@@ -778,8 +871,17 @@ async def reconcile_updates(  # noqa: PLR0912 — one linear two-phase sweep
     # that has not been asked.
     candidates, cleared = await _drop_cleared_updates(session, candidates)
 
-    # Phase 2 — probe highest-cosine first, under the cap.
-    candidates.sort(key=lambda c: c[0], reverse=True)
+    # Phase 2 — probe by tier, then highest-cosine first, under the cap; the
+    # sort is stable, so equal keys keep the gather's order.
+    tiers = gathered.tiers
+
+    def _tier(c: tuple[float, Particle, Particle]) -> int:
+        return tiers.get((c[1].id, c[2].id), 0)
+
+    candidates.sort(key=lambda c: (_tier(c), -c[0]))
+    tier_pairs = Counter(_tier(c) for c in candidates)
+    tier_probed: Counter[int] = Counter()
+    tier_not_reached: Counter[int] = Counter()
     demoted_ids: set[str] = set()
     probed = 0
     update_probed = 0
@@ -797,6 +899,7 @@ async def reconcile_updates(  # noqa: PLR0912 — one linear two-phase sweep
             # The cap stopped the sweep with pairs still in order behind it.
             cap_reached = True
             not_reached = len(candidates) - position
+            tier_not_reached.update(_tier(c) for c in candidates[position:])
             break
         if newer.id in demoted_ids or older.id in demoted_ids:
             continue
@@ -812,6 +915,7 @@ async def reconcile_updates(  # noqa: PLR0912 — one linear two-phase sweep
             entry_capped += 1
             continue
         probed += 1
+        tier_probed[tiers.get((newer.id, older.id), 0)] += 1
         # the update question first, unless the older claim records a
         # past value; the contradiction probe then runs only where its answer
         # can still change the outcome (a fixed slot given two values).
@@ -930,6 +1034,9 @@ async def reconcile_updates(  # noqa: PLR0912 — one linear two-phase sweep
     summary["demotions"] = demotions
     summary["cap_reached"] = cap_reached
     summary["not_reached"] = not_reached
+    summary["tier_pairs"] = _tier_counts(tier_pairs)
+    summary["tier_probed"] = _tier_counts(tier_probed)
+    summary["tier_not_reached"] = _tier_counts(tier_not_reached)
     if cap_reached:
         msg = (
             f"Update sweep probe capped: probed {probed} of {len(candidates)} qualifying "
@@ -984,6 +1091,17 @@ async def _sweep_slot(
     session: AsyncSession, older: Particle, newer: Particle
 ) -> SlotVerdict | None:
     """The sweep's update probe on one pair; the ledger keeps whether it may retire."""
+    return (await ask_update_slot(session, older, newer)).verdict
+
+
+async def ask_update_slot(session: AsyncSession, older: Particle, newer: Particle) -> SlotReading:
+    """Ask the update ladder of two stored claims, earlier first, and keep the answer.
+
+    The ladder reads each claim's passage, with its confirming reading on
+    ``verification`` before a ``CHANGES`` stands. A settled
+    answer is recorded in the ledger as whether it may retire, as on every
+    route; a reading that could not complete records nothing.
+    """
     contexts = await stored_pair_contexts(session, older, newer)
     with observe_sampling() as sampling:
         reading = await _read_update_slot(older.content, newer.content, contexts=contexts)
@@ -998,7 +1116,7 @@ async def _sweep_slot(
             rung=reading.decided_by,
             temperature=sampling.value(),
         )
-    return slot
+    return reading
 
 
 def _contradiction_key(newer: Particle, older: Particle) -> VerdictKey:

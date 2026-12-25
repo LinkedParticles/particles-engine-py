@@ -34,7 +34,9 @@ def _alembic(db: Path) -> Config:
 def _objects(db: Path) -> dict[str, str]:
     with sqlite3.connect(db) as conn:
         rows = conn.execute(
-            "SELECT name, sql FROM sqlite_master WHERE name LIKE 'trg_%' "
+            # The history log's triggers (migration 069) are not the journal's.
+            "SELECT name, sql FROM sqlite_master WHERE (name LIKE 'trg_%' "
+            "AND name NOT LIKE 'trg_history_%') "
             "OR name IN ('particle_changes', 'ix_particles_status_schema_version')"
         ).fetchall()
     return dict(rows)

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import partial
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,6 +35,7 @@ from particles.core.schema import WarcRecordType
 from particles.corpus.deposit import load_blob
 from particles.corpus.store import get_entry
 from particles.extraction.append_delta import decoded_prefix_length, plan_delta_chunks
+from particles.extraction.convert import off_loop
 from particles.extraction.general import EXTRACTOR_ID as GENERAL_EXTRACTOR_ID
 from particles.extraction.general import EXTRACTOR_VERSION as GENERAL_EXTRACTOR_VERSION
 from particles.extraction.general import (
@@ -44,7 +46,12 @@ from particles.extraction.general import (
 from particles.extraction.incremental import ChunkUnit
 from particles.extraction.registry import select_extractor
 from particles.ingest.append_base import plan_append
-from particles.operations.audit import ExtractionCall, chunk_sizes, output_density
+from particles.operations.audit import (
+    ExtractionCall,
+    chunk_sizes,
+    output_density,
+    resolves_subjects,
+)
 from particles.store.particle_store import get_active_particles_for_chunk_hash
 
 
@@ -115,15 +122,18 @@ async def _plan_one(session: AsyncSession, entry_id: str, snapshot_id: str) -> S
     except (FileNotFoundError, ValueError):
         return SnapshotRead(snapshot_id=snapshot_id)
     density = output_density(entry.source_type)
+    resolving = resolves_subjects(entry.source_type)
 
     extractor = select_extractor(entry.source_type)
     if getattr(extractor, "EXTRACTOR_ID", None) != GENERAL_EXTRACTOR_ID:
-        return _from_bytes(snapshot_id, len(content), density)
+        return _from_bytes(snapshot_id, len(content), density, resolving)
     is_markdown, mark_tools = source_text_flags(entry.source_type)
     try:
-        text, _ = extraction_text(content, is_markdown=is_markdown, mark_tools=mark_tools)
+        text, _ = await off_loop(
+            partial(extraction_text, content, is_markdown=is_markdown, mark_tools=mark_tools)
+        )
     except Exception:  # noqa: BLE001 — an undecodable source is sized from its bytes
-        return _from_bytes(snapshot_id, len(content), density)
+        return _from_bytes(snapshot_id, len(content), density, resolving)
 
     units: list[ChunkUnit] | None = None
     delta = False
@@ -149,7 +159,11 @@ async def _plan_one(session: AsyncSession, entry_id: str, snapshot_id: str) -> S
         chunks = whole_read_chunks(text)
         if chunks is None:
             # A single-pass read: one call, never answered by carry-forward.
-            calls = (ExtractionCall(chars=len(text), density=density),) if text.strip() else ()
+            calls = (
+                (ExtractionCall(chars=len(text), density=density, resolves_subjects=resolving),)
+                if text.strip()
+                else ()
+            )
             return SnapshotRead(snapshot_id=snapshot_id, calls=calls, whole_chars=len(text))
         units = [
             ChunkUnit(chunk_id=f"chunk_{i}", chunk_text=t) for i, t in enumerate(chunks, start=1)
@@ -176,6 +190,7 @@ async def _plan_one(session: AsyncSession, entry_id: str, snapshot_id: str) -> S
                     chars=len(unit.chunk_text),
                     context_chars=len(unit.context or ""),
                     density=density,
+                    resolves_subjects=resolving,
                 )
             )
     return SnapshotRead(
@@ -188,11 +203,15 @@ async def _plan_one(session: AsyncSession, entry_id: str, snapshot_id: str) -> S
     )
 
 
-def _from_bytes(snapshot_id: str, size: int, density: float) -> SnapshotRead:
+def _from_bytes(
+    snapshot_id: str, size: int, density: float, resolving: bool = True
+) -> SnapshotRead:
     sizes = chunk_sizes(size)
     return SnapshotRead(
         snapshot_id=snapshot_id,
-        calls=tuple(ExtractionCall(chars=n, density=density) for n in sizes),
+        calls=tuple(
+            ExtractionCall(chars=n, density=density, resolves_subjects=resolving) for n in sizes
+        ),
         whole_chars=size,
         capped=max(0, -(-size // get_config().extraction.html_chunk_size) - len(sizes)),
     )

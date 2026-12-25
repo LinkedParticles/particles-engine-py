@@ -6,12 +6,18 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from pathlib import Path
+
 import typer
 
 from particles.api.cli import app, run
+from particles.api.cli._claude_code import harness_session_id, server_project_key
 from particles.api.cli._terminal import clip, terminal_echo, terminal_field
 from particles.api.client import Backend, get_backend
+from particles.api.client.served import report
 from particles.config import get_config
+from particles.core.open_enum import decode_known
 from particles.core.schema import (
     AnswerFailureCause,
     AssertionModality,
@@ -25,6 +31,8 @@ from particles.core.schema import (
     VocabularyReport,
     WindowHit,
 )
+from particles.db import DEFAULT_STORE
+from particles.store.session_exposure_store import ServedBelief, ServedResult
 
 #: Per-cause operator advice for a failed answer call. The provider's own
 #: message names *what* broke; these name what the operator can do about it,
@@ -267,8 +275,6 @@ def query_cmd(
     ),
 ) -> None:
     """Query the particle store with a natural language question."""
-    from datetime import datetime
-
     if output_format not in ("table", "json"):
         terminal_echo(f"Unknown --format {output_format!r}. Valid: table, json.", err=True)
         raise typer.Exit(1)
@@ -290,26 +296,21 @@ def query_cmd(
             raise typer.Exit(1) from None
     resolved_subject: str | None = None
     if subject is not None:
-        if backend.remote:
-            # Prefix / name resolution reads the store; against a remote engine
-            # pass the subject through as a full ID (graceful degradation).
-            resolved_subject = subject
-        else:
-            try:
-                s = run(backend.subject_show(subject, by_name=True))
-            except ValueError as exc:
-                terminal_echo(str(exc), err=True)
-                raise typer.Exit(1) from None
-            if s is None:
-                terminal_echo(
-                    f"No subject matches {subject!r} by ID, ID prefix, or name.", err=True
-                )
-                raise typer.Exit(1)
-            resolved_subject = s.id
+        # The local backend and a remote engine resolve the same ID, ID prefix,
+        # name or alias, and refuse the same ambiguity.
+        try:
+            s = run(backend.subject_show(subject, by_name=True))
+        except ValueError as exc:
+            terminal_echo(str(exc), err=True)
+            raise typer.Exit(1) from None
+        if s is None:
+            terminal_echo(f"No subject matches {subject!r} by ID, ID prefix, or name.", err=True)
+            raise typer.Exit(1)
+        resolved_subject = s.id
     modality: AssertionModality | None = None
     if assertion_modality is not None:
         try:
-            modality = AssertionModality(assertion_modality.strip().upper())
+            modality = decode_known(AssertionModality, assertion_modality.strip().upper())
         except ValueError:
             valid = ", ".join(m.value for m in AssertionModality)
             terminal_echo(
@@ -381,6 +382,147 @@ def query_cmd(
         result = run(query_federated(list(store), req))
     else:
         result = run(backend.query(req))
+    _render_result(
+        result,
+        req,
+        backend,
+        output_format=output_format,
+        show_source=show_source,
+        show_particles=show_particles,
+        contestedness=contestedness,
+        as_of_dt=as_of_dt,
+    )
+    if not store:
+        # A federated answer spans several stores, so no one store's record
+        # can say what it served.
+        _record_served(
+            result,
+            req,
+            show_particles=show_particles,
+            contestedness=contestedness,
+            show_source=show_source,
+        )
+
+
+def _printed_indices(
+    result: QueryResponse,
+    req: QueryRequest,
+    *,
+    show_particles: bool,
+    contestedness: bool = False,
+    show_source: bool = False,
+) -> list[int]:
+    """Which retrieved hits the command printed, by rank.
+
+    A listing prints every claim it returns. An answer prints the particles its
+    attribution footer cites and the ones a contested line names. With
+    ``--show-particles``, with a ``--contestedness`` table, or under a refusal
+    that still returns its nearest beliefs, it prints them all, and
+    ``--show-source`` prints the top hits' passages. A vocabulary report and an
+    aggregate print no belief. Keep this in step with :func:`_render_result`.
+    """
+    n = len(result.particles)
+    if req.list_vocabulary:
+        return []
+    if req.is_window_listing:
+        printed = {i for i, hit in enumerate(result.window_hits[:n]) if hit is not None}
+    elif (
+        req.is_structural_mode
+        or show_particles
+        or result.answer_refused
+        or (contestedness and result.contestedness)
+    ):
+        return list(range(n))
+    else:
+        printed = set()
+        if result.answer_attribution is not None:
+            index = {p.id: i for i, p in enumerate(result.particles)}
+            for sentence in result.answer_attribution.sentences:
+                printed.update(index[pid] for pid in sentence.cited_ids if pid in index)
+        printed.update(i for i, badge in enumerate(result.contested[:n]) if badge is not None)
+    if show_source:
+        printed.update(range(min(n, get_config().source_passage.query_show_limit)))
+    return sorted(printed)
+
+
+def _record_served(
+    result: QueryResponse,
+    req: QueryRequest,
+    *,
+    show_particles: bool,
+    contestedness: bool,
+    show_source: bool,
+) -> None:
+    """Report the beliefs this command printed, before it exits.
+
+    Bounded and fail-open: a report that cannot be built, or a write that fails
+    or cannot take the writer lock in time, is logged and dropped, and the
+    command's output is already printed.
+    """
+
+    def _build() -> ServedResult | None:
+        printed = _printed_indices(
+            result,
+            req,
+            show_particles=show_particles,
+            contestedness=contestedness,
+            show_source=show_source,
+        )
+        if not req.question and not printed:
+            return None
+        aligned = len(result.effective_confidences) == len(result.particles)
+        badged = len(result.contested) == len(result.particles)
+        beliefs = []
+        for i in printed:
+            badge = result.contested[i] if badged else None
+            beliefs.append(
+                ServedBelief(
+                    particle_id=result.particles[i].id,
+                    shown_as="listed",
+                    rank=i,
+                    effective_confidence=result.effective_confidences[i] if aligned else None,
+                    contested_bases=list(badge.bases) if badge is not None else [],
+                )
+            )
+        filters = {
+            key: value
+            for key, value in req.model_dump(
+                mode="json", exclude={"question", "observer_project"}, exclude_defaults=True
+            ).items()
+            if value not in (None, [], {}, "")
+        }
+        relevance = result.relevance
+        return ServedResult(
+            surface="cli:query",
+            session_id=harness_session_id(),
+            project_key=server_project_key(Path.cwd()) or "",
+            observer_scope_applied=req.observer_project is not None,
+            beliefs=beliefs,
+            retrieved=len(result.particles) + result.withheld_candidates,
+            refused=result.answer_refused,
+            max_similarity=relevance.max_similarity if relevance is not None else None,
+            # The printed size is not captured; the answer and the printed claims stand in.
+            result_chars=len(result.answer)
+            + sum(len(result.particles[i].content) for i in printed),
+            question=req.question or None,
+            filters=filters,
+        )
+
+    run(report(DEFAULT_STORE, _build))
+
+
+def _render_result(
+    result: QueryResponse,
+    req: QueryRequest,
+    backend: Backend,
+    *,
+    output_format: str,
+    show_source: bool,
+    show_particles: bool,
+    contestedness: bool,
+    as_of_dt: datetime | None,
+) -> None:
+    """Print one query result: the listing, the aggregate, or the answer and its notes."""
     if req.list_vocabulary and output_format == "json":
         if result.vocabulary_report is not None:
             # ASCII JSON, so a stored control or format character in a
@@ -411,8 +553,6 @@ def query_cmd(
             "unrelated (--show-particles lists them)"
         )
     if show_particles or (result.answer_refused and result.particles):
-        from datetime import UTC, datetime
-
         if result.answer_refused:
             terminal_echo("Nearest beliefs — likely unrelated:")
         terminal_echo(f"{'CONF':>5}  {'EFF':>5}  {'AGE':>6}  {'EXTRACTOR':<28}  CONTENT")
@@ -525,8 +665,6 @@ def query_cmd(
 
 def _parse_window(during: str | None, on: str | None) -> TimeWindow | None:
     """Parse ``--during START..END`` / ``--on DATE`` into a window."""
-    from datetime import datetime
-
     from particles.core.validity import window_end_of_day, window_for_day
 
     if during is not None and on is not None:

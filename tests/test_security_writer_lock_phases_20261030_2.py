@@ -122,9 +122,9 @@ def lock_entries(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     entered: list[str] = []
     real = db.write_lock
 
-    def _recording(store: Any = db.DEFAULT_STORE) -> Any:
+    def _recording(store: Any = db.DEFAULT_STORE, *, bounded: bool = False) -> Any:
         entered.append(str(store))
-        return real(store)
+        return real(store, bounded=bounded)
 
     monkeypatch.setattr(db, "write_lock", _recording)
     return entered

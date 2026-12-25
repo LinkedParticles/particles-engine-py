@@ -20,6 +20,7 @@ from particles.api.cli._progress import confirm
 from particles.api.cli._terminal import terminal_echo, terminal_field
 from particles.db import session_scope
 from particles.sql_safety import LIKE_ESCAPE, escape_like_pattern
+from particles.url_safety import shown_url
 
 if TYPE_CHECKING:
     from particles.corpus.blob_fsck import BlobRef, RehomeOutcome, RejectedBlob
@@ -375,6 +376,10 @@ def corpus_delete_cmd(
     conflict takes that judgment with it. A later deposit of the same claim
     then mints it ACTIVE again instead of holding it for review. The preview
     counts these before the confirm prompt.
+
+    A git clone of the store made before the delete keeps the deleted text and
+    the source's name. The store serves a rewritten history from then on, and
+    such a clone's next pull stops and asks for a fresh clone.
     """
     run(_corpus_delete(entry_id, yes))
 
@@ -430,6 +435,11 @@ async def _corpus_delete(entry_id_prefix: str, yes: bool) -> None:
     if result.synthesis_rows_deleted:
         parts.append(f"{result.synthesis_rows_deleted} synthesis-cache rows")
     terminal_echo(f"Deleted entry {entry_id[:8]}… ({', '.join(parts)}).")
+    terminal_echo(
+        "Note: git clones made before this delete still hold the deleted text and the "
+        "source's name, and the store can't reach them. Their next pull stops and asks "
+        "for a fresh clone."
+    )
 
 
 @corpus_app.command("retract")
@@ -992,7 +1002,7 @@ async def _corpus_fsck(search: list[Path], re_home: bool, dry_run: bool) -> None
     database_url = get_config().storage.database_url
     if store_file_missing(database_url):
         terminal_echo(
-            f"No store at {database_url} — nothing to audit, and opening it would "
+            f"No store at {shown_url(database_url)} — nothing to audit, and opening it would "
             "create an empty database here. If you expected a store, you are "
             "probably running from the wrong directory or with the wrong "
             "DATABASE_URL; `particles config validate` prints what resolves.",

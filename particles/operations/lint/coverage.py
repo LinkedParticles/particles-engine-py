@@ -50,9 +50,11 @@ from particles.extraction.subject_scope import subject_expected
 from particles.store.particle_store import (
     count_active_particles_by_calibration_source,
     count_active_particles_by_schema_version,
+    count_unrecognised_members,
     get_active_particles,
     get_snapshot_ids_with_particles,
 )
+from particles.store.relation_store import count_unrecognised_relation_members
 from particles.store.subject_store import (
     get_low_coverage_subjects,
     get_phantom_subjects,
@@ -366,6 +368,30 @@ async def _report_empty_complete_snapshots(session: AsyncSession) -> list[LintFi
                 )
             )
     return findings
+
+
+async def _report_unrecognised_members(session: AsyncSession) -> list[LintFinding]:
+    """Report each open-enum value this SDK does not know, beside L-STR-07.
+
+    One INFO finding per field and value, counted over every status: a newer
+    SDK wrote it, this SDK reads it under the field's fallback, and the value is
+    kept verbatim. Silent on a store no newer SDK has written.
+    """
+    counts = await count_unrecognised_members(session)
+    counts.update(await count_unrecognised_relation_members(session))
+    return [
+        LintFinding(
+            finding_type="UNRECOGNISED_ENUM_MEMBER",
+            severity="INFO",
+            detail=(
+                f"{count} records have {field}={value!r}, a value this SDK does not"
+                " know; a newer SDK wrote it, and this one reads it under the field's"
+                " fallback"
+            ),
+            recommended_action="Upgrade this SDK to read it",
+        )
+        for (field, value), count in sorted(counts.items())
+    ]
 
 
 async def _report_schema_versions(session: AsyncSession) -> list[LintFinding]:

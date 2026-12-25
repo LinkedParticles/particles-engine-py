@@ -764,6 +764,8 @@ class TestRefresh:
 
     @pytest.mark.asyncio
     async def test_refetch_reproduces_the_deposited_bytes(self, db_session: object) -> None:
+        from datetime import UTC
+
         from particles.corpus.store import get_snapshot
 
         with _serve_archive(_ArchiveStub()):
@@ -778,7 +780,13 @@ class TestRefresh:
         from particles.corpus.deposit import sha256
 
         snap = await get_snapshot(db_session, snapshot_id)  # type: ignore[arg-type]
-        assert snap is not None and sha256(refetched) == snap.content_hash
+        assert snap is not None and sha256(refetched.content) == snap.content_hash
+        assert refetched.author_id == snap.author_id
+        assert refetched.content_published_at is not None
+        assert snap.content_published_at is not None
+        assert refetched.content_published_at.timestamp() == (
+            snap.content_published_at.replace(tzinfo=UTC).timestamp()
+        )
 
     @pytest.mark.asyncio
     async def test_refresh_picks_up_settled_scores(self, db_session: object) -> None:

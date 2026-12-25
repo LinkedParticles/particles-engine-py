@@ -129,6 +129,9 @@ class WebUIStaticFiles(StaticFiles):
     async def get_response(self, path: str, scope: Scope) -> Response:
         response = await super().get_response(path, scope)
         response.headers["Content-Security-Policy"] = self.csp
+        # A page on another site that opened this window keeps no handle on it,
+        # so it cannot move the app to a new address after the operator looks.
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
         return response
 
 

@@ -29,6 +29,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.config import get_config
+from particles.core.open_enum import is_unrecognised
 from particles.core.schema import (
     ExtractionStatus,
     Particle,
@@ -86,6 +87,7 @@ from particles.store.particle_store import (
     get_active_particles_with_extractor_id,
     get_active_particles_with_extractor_version,
     get_active_particles_with_provider_model,
+    get_active_particles_with_unrecognised_members,
     get_particles_by_ids,
     update_particle_status,
 )
@@ -599,9 +601,12 @@ async def _skip_newer_schema(
     if not (replays or scope):
         return replays, scope, 0
     newer = await active_stamps(session, SchemaCompatibility.NEWER_MINOR)
-    if not newer:
+    # A row holding a member of an open enum this SDK does not know is held
+    # like a newer-minor one, whatever its stamp.
+    unknown = await get_active_particles_with_unrecognised_members(session)
+    if not newer and not unknown:
         return replays, scope, 0
-    held = await get_active_particles_at_schema_versions(session, sorted(newer))
+    held = [*await get_active_particles_at_schema_versions(session, sorted(newer)), *unknown]
     decided = skip_newer_schema(
         replays,
         scope,
@@ -964,14 +969,18 @@ async def _group_append_only(
 
 
 async def _replay_snapshots(session: AsyncSession, entry_id: str) -> list[str] | None:
-    """An in-scope append-only entry's COMPLETE snapshots in capture order, else ``None``."""
+    """An in-scope append-only entry's read snapshots in capture order, else ``None``.
+
+    Its ``COMPLETE`` snapshots, less any collapsed one: that one was
+    never read and its blob is gone, so a replay step on it could only fail.
+    """
     entry = await get_entry(session, entry_id)
     if entry is None or not in_scope(entry, select_extractor(entry.source_type)):
         return None
     return [
         row.snapshot_id
         for row in await list_extraction_bases(session, entry_id)
-        if row.extraction_status is ExtractionStatus.COMPLETE
+        if row.extraction_status is ExtractionStatus.COMPLETE and not row.collapsed
     ]
 
 
@@ -1116,7 +1125,10 @@ async def _reanchored_ids(session: AsyncSession, particles: list[Particle]) -> s
     replaced = {
         pid
         for pid, prior in loaded.items()
+        # An unknown reason is read as a re-anchor, so reindex never retires a
+        # restatement on a reason it cannot read.
         if prior.status_reason is StatusReason.SUPERSEDED_BY_REANCHOR
+        or is_unrecognised(prior.status_reason)
     }
     return {p.id for p in particles if p.supersedes in replaced}
 

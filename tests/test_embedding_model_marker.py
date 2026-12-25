@@ -23,13 +23,11 @@ from particles import embeddings as ep
 from particles.core.schema import Confidence, Particle, UncertaintyNature
 from particles.core.scoring.confidence import CalibrationSource
 from particles.core.status import Status
-from particles.embeddings import EmbeddingProfile
 from particles.store.particle_store import (
     LEGACY_EMBEDDING_MODEL_ID,
     ParticleRow,
+    count_active_particles_with_other_embedding_model,
     get_active_particles_with_embeddings,
-    get_active_particles_with_stale_embedding_model,
-    get_store_embedding_profile,
     insert_particle,
 )
 
@@ -101,10 +99,7 @@ class TestCosineGuard:
         row.embedding_model_id = "old-model"
         await db_session.flush()
 
-        found = await get_active_particles_with_stale_embedding_model(db_session, current)
-        found_ids = {p.id for p in found}
-        assert stale.id in found_ids
-        assert matching.id not in found_ids
+        assert await count_active_particles_with_other_embedding_model(db_session, current) == 1
 
     @pytest.mark.asyncio
     async def test_legacy_null_is_stale_after_swap(self, db_session: AsyncSession) -> None:
@@ -118,50 +113,7 @@ class TestCosineGuard:
         row.embedding_model_id = None
         await db_session.flush()
 
-        found = await get_active_particles_with_stale_embedding_model(
-            db_session, "a-new-embedding-model"
-        )
-        assert legacy.id in {p.id for p in found}
+        count = count_active_particles_with_other_embedding_model
+        assert await count(db_session, "a-new-embedding-model") == 1
         # ...but not stale against the legacy default itself.
-        none_found = await get_active_particles_with_stale_embedding_model(
-            db_session, LEGACY_EMBEDDING_MODEL_ID
-        )
-        assert legacy.id not in {p.id for p in none_found}
-
-
-class TestStoreEmbeddingProfile:
-    """The structured {model, dim, normalization} profile recorded in store metadata."""
-
-    @pytest.mark.asyncio
-    async def test_none_when_no_embedded_particle(self, db_session: AsyncSession) -> None:
-        # A particle without an embedding does not establish a store profile.
-        await insert_particle(db_session, _make_particle(), embedding=None)
-        assert await get_store_embedding_profile(db_session) is None
-
-    @pytest.mark.asyncio
-    async def test_round_trips_structured_profile(self, db_session: AsyncSession) -> None:
-        await insert_particle(db_session, _make_particle(), embedding=[1.0, 0.0])
-        profile = await get_store_embedding_profile(db_session)
-        assert profile == EmbeddingProfile(
-            model=ep.get_embedding_model_id(), dim=384, normalization="l2"
-        )
-        # Structured object, never a bare string (resolved question 5).
-        assert profile is not None
-        assert profile.as_dict() == {
-            "model": ep.get_embedding_model_id(),
-            "dim": 384,
-            "normalization": "l2",
-        }
-
-    @pytest.mark.asyncio
-    async def test_legacy_null_model_grandfathered(self, db_session: AsyncSession) -> None:
-        legacy = _make_particle()
-        await insert_particle(db_session, legacy, embedding=[1.0, 0.0])
-        row = await db_session.get(ParticleRow, legacy.id)
-        assert row is not None
-        row.embedding_model_id = None
-        await db_session.flush()
-
-        profile = await get_store_embedding_profile(db_session)
-        assert profile is not None
-        assert profile.model == LEGACY_EMBEDDING_MODEL_ID
+        assert await count(db_session, LEGACY_EMBEDDING_MODEL_ID) == 0

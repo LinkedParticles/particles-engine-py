@@ -47,9 +47,10 @@ class ImporterPlugin(Protocol):
 
     Two methods are optional and found with ``getattr``: ``primary_url``
     (follow) and ``refetch``. ``async def refetch(self,
-    uri_r: str) -> bytes`` returns the bytes ``deposit`` would store for the
-    entry whose URI-R is ``uri_r``, fetched the same way, so an unchanged source
-    hashes to the prior snapshot. ``particles corpus refresh`` calls it for an
+    uri_r: str) -> FetchedSource`` returns what ``deposit`` would store for the
+    entry whose URI-R is ``uri_r`` (the bytes, the author, the publication date),
+    fetched the same way, so an unchanged source hashes to the prior snapshot
+    and an edited one keeps its author. ``particles corpus refresh`` calls it for an
     entry this importer accepts; an importer without it makes that refresh
     fail rather than GET a URI-R that names a different document.
 

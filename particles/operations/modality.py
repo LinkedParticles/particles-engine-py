@@ -51,6 +51,7 @@ from particles.core.modality import (
     rules_from_lenses,
     stamp_state,
 )
+from particles.core.open_enum import is_unrecognised
 from particles.core.schema import AssertionModality, Particle, ProvenanceRefType
 from particles.core.status import Status
 from particles.corpus.store import get_entry_source_facts, get_extraction_component_records
@@ -296,6 +297,10 @@ def _in_scope(
     queued under today's classifier, which would only be asked again.
     """
     if item.record.particle_id in queued:
+        return False
+    if is_unrecognised(item.record.assertion_modality):
+        # A newer classifier's value: an older classifier never overwrites it
+        # (regeneration).
         return False
     if not regenerable(extractor_name=item.record.extractor_name, classifier=item.stamp.classifier):
         return False

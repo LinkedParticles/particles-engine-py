@@ -85,6 +85,7 @@ MATCHED_SECTIONS: frozenset[str] = frozenset(
         "consolidation",
         "embeddings",
         "refetch_floors",
+        "served_results",
     }
 )
 

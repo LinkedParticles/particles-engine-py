@@ -38,11 +38,13 @@ from particles.operations.curation.duplicate_groups import (
     GroupRulings,
     all_distinct,
     brief_ids,
+    cross_subject_counts,
     election_key,
     group_pairs,
     regroup,
     resolve_members,
     split_card,
+    split_reply,
 )
 from particles.operations.curation.precision import classify_event
 from particles.operations.curation.suppression import group_rulings, suppressed_keys
@@ -181,11 +183,165 @@ class TestRegroup:
         assert out.survivor_id == "d"
         assert out.key == "duplicate_group:d"
 
+    def test_a_split_that_leaves_the_survivor_alone_hands_the_card_on(self) -> None:
+        # The owner's 2026-11-26 run: the survivor's side was one linked set,
+        # so after the split the other side stands, with its own key and count.
+        (card,) = _group(
+            [_edge("a", "c"), _edge("b", "c"), _edge("c", "d"), _edge("d", "e")],
+            rank=_rank("a", "b", "c", "d", "e"),
+            linked={"a": frozenset("ab"), "b": frozenset("ab")},
+        )
+        rulings = GroupRulings(((frozenset({"a", "b"}), frozenset({"c", "d", "e"})),))
+        out = regroup(
+            card,
+            active=None,
+            linked={"a": frozenset("ab"), "b": frozenset("ab")},
+            rulings=rulings,
+            subject_names={"s1": "particles-engine-py"},
+        )
+        assert out is not None
+        assert out.particle_ids == ["c", "d", "e"]
+        assert out.key == "duplicate_group:c"
+        assert out.diagnostic.startswith(
+            "3 possible duplicates in 'particles-engine-py' (2 similar pairs"
+        )
+
+    def test_a_split_naming_the_survivors_side_keeps_the_named_set(self) -> None:
+        # `_rule_group` writes the named class first, but the
+        # rulings hold unordered classes, so the survivor's side stays
+        # whichever side the curator named.
+        rulings = GroupRulings(((frozenset({"a", "b"}), frozenset({"c", "d"})),))
+        out = regroup(self._card(), active=None, linked={}, rulings=rulings)
+        assert out is not None
+        assert out.particle_ids == ["a", "b"]
+        assert out.key == "duplicate_group:a"
+
+    def test_a_hand_off_with_two_parts_left_serves_the_first_listed(self) -> None:
+        # the survivor is split off alone and two parts remain.
+        # The card lists d and e (similarity 0.92) before b and c (0.99), so
+        # d's part stands under d's key, although the election ranks b first.
+        (card,) = _group(
+            [
+                _edge("a", "b", 0.99),
+                _edge("b", "c", 0.99),
+                _edge("a", "d", 0.92),
+                _edge("d", "e", 0.92),
+            ],
+            rank=_rank("a", "b", "c", "d", "e"),
+        )
+        assert card.particle_ids == ["a", "d", "e", "b", "c"]
+        rulings = GroupRulings(((frozenset({"a"}), frozenset({"b", "c", "d", "e"})),))
+        out = regroup(card, active=None, linked={}, rulings=rulings)
+        assert out is not None
+        assert out.particle_ids == ["d", "e"]
+        assert out.key == "duplicate_group:d"
+
+    def test_a_linked_set_stays_whole_when_its_only_pair_is_inside_it(self) -> None:
+        # x's only candidate pair is with a, inside their linked set, so the
+        # card's pairs never name x. Regrouping must still show the set whole
+        # (§ Implementation, settled point 1).
+        linked = {"a": frozenset("ax"), "x": frozenset("ax")}
+        (card,) = _group(
+            [_edge("a", "x"), _edge("a", "b"), _edge("b", "c")],
+            rank=_rank("a", "x", "b", "c"),
+            linked=linked,
+        )
+        assert card.particle_ids == ["a", "x", "b", "c"]
+        assert regroup(card, active=None, linked=linked, rulings=GroupRulings()) is card
+        rulings = GroupRulings(((frozenset({"c"}), frozenset({"a", "x", "b"})),))
+        out = regroup(card, active=None, linked=linked, rulings=rulings)
+        assert out is not None
+        assert out.particle_ids == ["a", "x", "b"]
+        assert out.linked_sets == [["a", "x"]]
+
+    def test_a_retired_linked_member_leaves_the_set(self) -> None:
+        linked = {"a": frozenset("ax"), "x": frozenset("ax")}
+        (card,) = _group(
+            [_edge("a", "x"), _edge("a", "b"), _edge("b", "c")],
+            rank=_rank("a", "x", "b", "c"),
+            linked=linked,
+        )
+        out = regroup(card, active={"a", "b", "c"}, linked=linked, rulings=GroupRulings())
+        assert out is not None
+        assert out.particle_ids == ["a", "b", "c"]
+
     def test_the_input_is_not_mutated(self) -> None:
         card = self._card()
         before = list(card.particle_ids)
         regroup(card, active={"a", "b"}, linked={}, rulings=GroupRulings())
         assert card.particle_ids == before
+
+
+class TestSplitReply:
+    """The reply names what the card holds after a split (R1)."""
+
+    def _chain(self) -> CurationCard:
+        (card,) = _group(
+            [_edge("a", "b"), _edge("b", "c"), _edge("c", "d")], rank=_rank("a", "b", "c", "d")
+        )
+        return card
+
+    @staticmethod
+    def _reply(
+        stored: CurationCard, served: CurationCard, *rulings: list[list[str]], linked=None
+    ) -> str:  # type: ignore[no-untyped-def]
+        """The reply to the last ruling, with the queue's card from ``stored``."""
+        after = regroup(
+            stored,
+            active=None,
+            linked=linked or {},
+            rulings=GroupRulings(tuple(tuple(frozenset(c) for c in r) for r in rulings)),
+        )
+        return split_reply(served, rulings[-1], after)
+
+    def test_the_survivors_side_stays_under_the_same_key(self) -> None:
+        card = self._chain()
+        reply = self._reply(card, card, [["c", "d"], ["a", "b"]])
+        assert reply.startswith("Split 2 belief(s) off duplicate_group:a;")
+        assert "now holds 2 belief(s) under the same key" in reply
+        assert "the other 2 belief(s) of this card wait for the next build" in reply
+
+    def test_naming_the_survivors_side_says_it_stays(self) -> None:
+        card = self._chain()
+        reply = self._reply(card, card, [["a", "b"], ["c", "d"]])
+        assert "now holds 2 belief(s) under the same key" in reply
+
+    def test_a_hand_off_names_the_new_key(self) -> None:
+        linked = {"a": frozenset("ab"), "b": frozenset("ab")}
+        (card,) = _group(
+            [_edge("a", "c"), _edge("b", "c"), _edge("c", "d"), _edge("d", "e")],
+            rank=_rank("a", "b", "c", "d", "e"),
+            linked=linked,
+        )
+        reply = self._reply(card, card, [["c", "d", "e"], ["a", "b"]], linked=linked)
+        assert "now holds 3 belief(s) under duplicate_group:c" in reply
+        assert "the other 2 belief(s) of this card have no pair left to ask about" in reply
+
+    def test_a_second_split_can_hand_the_card_to_a_waiting_part(self) -> None:
+        # The first split leaves c and d waiting; a second split leaves the
+        # survivor alone, and the queue hands the stored group's card to c
+        # and d, which the served card never held.
+        (stored,) = _group(
+            [_edge("a", "b", 0.99), _edge("a", "c", 0.95), _edge("c", "d", 0.95)],
+            rank=_rank("a", "b", "c", "d"),
+        )
+        first = [["c", "d"], ["a", "b"]]
+        served = regroup(
+            stored,
+            active=None,
+            linked={},
+            rulings=GroupRulings((tuple(frozenset(c) for c in first),)),
+        )
+        assert served is not None and served.particle_ids == ["a", "b"]
+        reply = self._reply(stored, served, first, [["b"], ["a"]])
+        assert "now holds 2 belief(s) under duplicate_group:c" in reply
+
+    def test_a_split_pair_leaves_the_queue(self) -> None:
+        (card,) = _group([_edge("a", "b")])
+        reply = self._reply(card, card, [["b"], ["a"]])
+        assert reply.endswith(
+            "No part of the group has a pair left to ask about, so the card leaves the queue."
+        )
 
 
 class TestMembers:
@@ -226,6 +382,17 @@ def test_the_audit_split_regroups_what_is_left() -> None:
     (card,) = _group([_edge("a", "b"), _edge("b", "c")], rank=_rank("a", "b", "c"))
     parts = split_card(card, lambda e: {e.a, e.b} != {"a", "b"})
     assert [p.particle_ids for p in parts] == [["b", "c"]]
+
+
+def test_the_audit_split_keeps_a_linked_set_whole() -> None:
+    linked = {"a": frozenset("ax"), "x": frozenset("ax")}
+    (card,) = _group(
+        [_edge("a", "x"), _edge("a", "b"), _edge("b", "c"), _edge("c", "d")],
+        rank=_rank("a", "x", "b", "c", "d"),
+        linked=linked,
+    )
+    parts = split_card(card, lambda e: {e.a, e.b} != {"c", "d"})
+    assert [sorted(p.particle_ids) for p in parts] == [["a", "b", "c", "x"]]
 
 
 def test_the_merge_help_says_an_answer_shows_one_member() -> None:
@@ -342,6 +509,22 @@ class TestGestures:
         (left,) = await duplicate_group_cards(db_session, [_edge(a.id, b.id), _edge(b.id, c.id)])
         assert left.linked_sets == [sorted([b.id, c.id])]
 
+        # Naming only beliefs already linked merges nothing, and the refusal
+        # says to add one from outside their set (the owner's live run,
+        # 2026-11-26: a 20-belief set listed first, checked alone).
+        with (
+            patch(
+                "particles.operations.curation.session.get_curation_card",
+                AsyncMock(return_value=left),
+            ),
+            pytest.raises(ValueError, match="already linked to each other"),
+        ):
+            await apply_gesture(
+                db_session, CurationCard.from_key(left.key), "merge", members=[b.id]
+            )
+        events = await list_events(db_session, event_type=OperatorEventType.RELATION_ADDED)
+        assert len(events) == 1
+
     @pytest.mark.asyncio
     async def test_merge_refuses_a_pair_a_split_withholds(self, db_session: AsyncSession) -> None:
         a, b, n = await _store(
@@ -412,12 +595,30 @@ class TestGestures:
             db_session, _belief("W one."), _belief("W two."), _belief("W three.")
         )
         card = await _served(db_session, [_edge(a.id, b.id), _edge(b.id, c.id), _edge(a.id, c.id)])
-        with patch(
-            "particles.operations.curation.session.get_curation_card", AsyncMock(return_value=card)
+        from particles.operations.curation import session as sess
+        from particles.operations.curation.snapshot import CurationQueueResult
+
+        with (
+            patch(
+                "particles.operations.curation.session.get_curation_card",
+                AsyncMock(return_value=card),
+            ),
+            # The reply reads the stored group the queue would regroup.
+            patch.object(
+                sess,
+                "_collection_for",
+                AsyncMock(return_value=([card], CurationQueueResult(source="snapshot"))),
+            ),
         ):
-            await apply_gesture(
+            reply = await apply_gesture(
                 db_session, CurationCard.from_key(card.key), "split", members=[c.id]
             )
+        # The election ties on time here, so the survivor is whichever id sorts
+        # first: splitting it off alone hands the card to the other two.
+        if card.survivor_id == c.id:
+            assert "now holds 2 belief(s) under duplicate_group:" in reply
+        else:
+            assert "now holds 2 belief(s) under the same key" in reply
         rulings = await group_rulings(db_session)
         assert rulings.withholds(a.id, c.id) and rulings.withholds(b.id, c.id)
         assert not rulings.withholds(a.id, b.id)
@@ -484,3 +685,124 @@ async def test_an_old_pair_dismissal_after_the_build_applies_to_the_served_group
         withheld=pair_withheld(await suppressed_keys(db_session), rulings),
     )
     assert out is not None and sorted(out.particle_ids) == sorted([a.id, b.id])
+
+
+class TestLookupAfterARuling:
+    @pytest.mark.asyncio
+    async def test_the_lookup_finds_a_group_under_its_regrouped_key(
+        self, db_session: AsyncSession
+    ) -> None:
+        # A stored group whose survivor's side a later split left one node is
+        # served under the other side's survivor; merge looks the card up by
+        # that key, so the lookup must regroup before matching it.
+        from particles.operations.curation import session as sess
+        from particles.operations.curation.snapshot import CurationQueueResult
+
+        a, b, c, d = await _store(
+            db_session,
+            _belief("R at /src."),
+            _belief("R lives at /src."),
+            _belief("R is on GH."),
+            _belief("R is hosted on GH."),
+        )
+        linked = {a.id: frozenset({a.id, b.id}), b.id: frozenset({a.id, b.id})}
+        (stored,) = _group(
+            [_edge(a.id, c.id), _edge(b.id, c.id), _edge(c.id, d.id)],
+            rank=_rank(a.id, b.id, c.id, d.id),
+            linked=linked,
+        )
+        rulings = GroupRulings(((frozenset({a.id, b.id}), frozenset({c.id, d.id})),))
+        state = sess._GroupState(linked=linked, rulings=rulings, withheld=rulings.withholds)
+        with (
+            patch.object(
+                sess,
+                "_collection_for",
+                AsyncMock(return_value=([stored], CurationQueueResult(source="snapshot"))),
+            ),
+            patch.object(sess._GroupState, "read", AsyncMock(return_value=state)),
+        ):
+            assert await sess.get_curation_card(db_session, stored.key) is None
+            found = await sess.get_curation_card(db_session, f"duplicate_group:{c.id}")
+        assert found is not None and found.particle_ids == [c.id, d.id]
+        assert found.diagnostic.startswith("2 possible duplicates")
+
+
+# --- Pairs across Subjects ---------------------------------------
+
+
+def _crossed(a: str, b: str, sim: float = 0.95) -> DuplicateEdge:
+    return DuplicateEdge(a=a, b=b, similarity=sim, subject_id=None, cross_subject=True)
+
+
+class TestCrossSubjectGroups:
+    def test_a_card_holds_every_subject_its_members_are_linked_to(self) -> None:
+        (card,) = group_pairs(
+            [_edge("a", "b"), _crossed("b", "c")],
+            linked={},
+            withheld=GroupRulings().withholds,
+            rank=_rank("a", "b", "c"),
+            rulings=GroupRulings(),
+            subjects={"a": ["s1"], "b": ["s1", "s2"], "c": ["s3"]},
+        )
+        # The Subject the pairs were found under first, then the members'.
+        assert card.subject_ids == ["s1", "s2", "s3"]
+
+    def test_without_member_subjects_only_the_pairs_subjects_are_named(self) -> None:
+        (card,) = _group([_crossed("a", "b")])
+        assert card.subject_ids == []
+
+    def test_the_line_says_when_claims_were_filed_apart(self) -> None:
+        (apart,) = _group([_crossed("a", "b")])
+        assert "filed under different subjects" in apart.diagnostic
+        (mixed,) = _group([_edge("a", "b"), _crossed("b", "c")])
+        assert "1 of them across subjects" in mixed.diagnostic
+        (same,) = _group([_edge("a", "b")])
+        assert "subjects" not in same.diagnostic
+
+    def test_counts_read_off_the_collection(self) -> None:
+        cards = _group([_edge("a", "b"), _crossed("b", "c"), _crossed("x", "y"), _edge("p", "q")])
+        assert cross_subject_counts(cards) == {"pairs": 2, "groups": 2}
+        assert cross_subject_counts([]) == {"pairs": 0, "groups": 0}
+
+    def test_a_regrouped_card_keeps_its_members_subjects(self) -> None:
+        (card,) = group_pairs(
+            [_crossed("a", "b"), _crossed("b", "c")],
+            linked={},
+            withheld=GroupRulings().withholds,
+            rank=_rank("a", "b", "c"),
+            rulings=GroupRulings(),
+            subjects={"a": ["s1"], "b": ["s2"], "c": ["s3"]},
+        )
+        after = regroup(
+            card,
+            active={"a", "b"},
+            linked={},
+            rulings=GroupRulings(),
+            subjects={"a": ["s1"], "b": ["s2"]},
+        )
+        assert after is not None
+        assert after.subject_ids == ["s1", "s2"]
+
+    @pytest.mark.asyncio
+    async def test_the_built_card_names_its_members_subjects(
+        self, db_session: AsyncSession
+    ) -> None:
+        from particles.core.schema import Subject
+        from particles.store.subject_store import insert_subject
+
+        one = Subject(canonical_name="particles.db", asserted_by="test")
+        two = Subject(canonical_name="particles-engine-py", asserted_by="test")
+        await insert_subject(db_session, one)
+        await insert_subject(db_session, two)
+        a, b = await _store(
+            db_session,
+            _belief("The store is at /data/particles.db.", subjects=[one.id]),
+            _belief("The database lives at /data/particles.db.", subjects=[two.id]),
+        )
+
+        card = await _served(db_session, [_crossed(a.id, b.id)])
+
+        assert sorted(card.subject_ids) == sorted([one.id, two.id])
+        assert "'particles.db'" in card.diagnostic
+        assert "'particles-engine-py'" in card.diagnostic
+        assert card.pairs is not None and card.pairs[0].cross_subject is True

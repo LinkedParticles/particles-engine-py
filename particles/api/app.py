@@ -34,7 +34,8 @@ from fastapi import (
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -82,12 +83,17 @@ from particles.core.observer_scope import (
     project_tag,
     with_reference_marker,
 )
+from particles.core.open_enum import decode_known
+from particles.core.record_id import is_record_id_name
 from particles.core.schema import (
     ContestedBadge,
     CorpusEntry,
     ExternalRef,
     FetchPolicy,
     GraphData,
+    GraphMembersChoice,
+    GraphPartKind,
+    GraphViewChoice,
     LintReport,
     Mutability,
     Particle,
@@ -106,6 +112,7 @@ from particles.core.schema import (
     VocabularyReport,
 )
 from particles.core.status import Status
+from particles.core.subject_change import SubjectChangeConflict
 from particles.corpus.deposit import (
     ForeignEntryRefused,
     own_entries_only_for,
@@ -155,16 +162,25 @@ from particles.operations.codex_capture import (
 )
 from particles.operations.curation import (
     CurationCard,
+    QueueReach,
     QueueSource,
     apply_gesture,
     build_curation_queue,
     dismiss_source_card,
+    gather_abstraction_accept,
     get_curation_card,
     rebuild_curation_snapshot,
     record_demotion_ruling,
 )
-from particles.operations.curation.cards import CardKind
+from particles.operations.curation.cards import CardKind, SuggestedSubject
+from particles.operations.curation.session import served_unexamined
 from particles.operations.curation.subject_suggestions import suggest_subjects
+from particles.operations.curation.suggested import (
+    SubjectAcceptResult,
+    SuggestionMoved,
+    accept_suggested_subject,
+)
+from particles.operations.curation.unexamined import retire_preview
 from particles.operations.deposit import (
     deposit_file,
     deposit_text,
@@ -177,8 +193,10 @@ from particles.operations.digest import DigestLine
 from particles.operations.extract import extract_snapshot
 from particles.operations.extract_budget import extract_budget_warnings
 from particles.operations.graph_view import build_graph_data
+from particles.operations.history_records import HistoryRecords, read_history_records
 from particles.operations.lint import run_lint
 from particles.operations.llm_spend import MeteredExtractRun, reindexed_snapshots
+from particles.operations.loaded_status import LoadedStatus
 from particles.operations.observer_scope import unmark_reference
 from particles.operations.projection import DocManifest
 from particles.operations.projection.memory_region import MAX_REMOTE_BLOCK_BYTES
@@ -186,8 +204,19 @@ from particles.operations.quality import get_quality_report
 from particles.operations.query import query
 from particles.operations.reconcile import reconcile_supersession
 from particles.operations.reindex import ReindexPlan, reindex
-from particles.operations.review import ResolutionRefused, list_inconsistencies, resolve
+from particles.operations.retirement_restore import RestoreRefused, restore_retirement
+from particles.operations.review import (
+    ResolutionRefused,
+    list_inconsistencies,
+    probe_promotions,
+    resolve,
+)
 from particles.operations.source_passage import SourcePassage, hydrate_source_passage
+from particles.operations.subject_change import (
+    SubjectChangeResult,
+    change_subject,
+    undo_subject_change,
+)
 from particles.operations.subject_provisional import accept_subject, operator_touched
 from particles.operations.subject_relink import (
     RelinkReport,
@@ -201,8 +230,18 @@ from particles.store.codex_capture_store import (
     verified_prefix,
 )
 from particles.store.event_store import HTTP_KEY_ID_FIELD, OperatorEvent
-from particles.store.session_exposure_store import SessionExposure
+from particles.store.history_log import HistoryChange, read_history
+from particles.store.session_exposure_store import (
+    HISTORY_RECORDS_SURFACE,
+    HISTORY_SURFACE,
+    MAX_SERVED_BELIEFS,
+    ServedBelief,
+    ServedResult,
+    SessionExposure,
+)
 from particles.store.subject_provisional import SubjectView, with_mark, with_marks
+from particles.store.subject_store import SubjectLinksChanged
+from particles.store.told_store import ContextManifest
 from particles.url_safety import is_network_uri
 
 log = logging.getLogger(__name__)
@@ -623,6 +662,13 @@ _ERR404: dict[int | str, dict[str, Any]] = {
 _ERR400: dict[int | str, dict[str, Any]] = {
     400: {"model": ErrorResponse, "description": "Invalid input"}
 }
+_ERR409: dict[int | str, dict[str, Any]] = {
+    409: {"model": ErrorResponse, "description": "Ambiguous reference"}
+}
+_ERR400_409: dict[int | str, dict[str, Any]] = {
+    400: {"model": ErrorResponse, "description": "Invalid input"},
+    409: {"model": ErrorResponse, "description": "The belief's subjects changed since read"},
+}
 _ERR500: dict[int | str, dict[str, Any]] = {
     500: {"model": ErrorResponse, "description": "Server error"}
 }
@@ -798,6 +844,8 @@ class CurationQueueResponse(BaseModel):
     # How many cards are open in all (after the kind filter and suppression),
     # of which ``cards`` is the leverage-ranked head. Lets a client say
     # "7 of 154" instead of implying the capped slice is the whole backlog.
+    # Without ``kind``, the kinds listed only on request are not in it; they
+    # are counted in ``on_request``.
     open_count: int = 0
     # When each kind's finder last ran for the cards served. A ``carried`` kind
     # in ``per_kind_scope`` keeps the date of the build that last ran its
@@ -811,6 +859,30 @@ class CurationQueueResponse(BaseModel):
     # ``null`` for a rung switched off. Empty for a collection built before the
     # count was recorded.
     withheld: dict[str, int | None] = Field(default_factory=dict)
+    # The collection's duplicate pairs whose two claims share no subject, and
+    # the groups holding one: ``{"pairs": 640, "groups": 210}``.
+    # Empty for a queue that did not count them.
+    cross_subject: dict[str, int] = Field(default_factory=dict)
+    # How the reach rule divided the open cards: ``awake`` plus
+    # ``dormant`` is ``open_count``. ``applied`` is false, with a ``reason``,
+    # when the rule is off, when the window holds no exposure row and no
+    # utility event, or when the stored collection predates the rule; every
+    # open card is offered then.
+    reach: QueueReach = Field(default_factory=QueueReach)
+    # Open cards left out of this queue because their kind is listed only on
+    # request, by kind: ``{"demotion": 320}``. Such a card asks for no
+    # decision (the engine already retired the claim), is not in
+    # ``open_count``, and is listed by ``kind=demotion``. Empty when ``kind``
+    # was given. Counted like ``open_count``, before belief status is
+    # re-checked, so the kind's own listing can hold fewer. A ``no_subject``
+    # or ``subjectless_source`` card is counted here while none of its claims
+    # has a suggested subject.
+    on_request: dict[str, int] = Field(default_factory=dict)
+    # Subjectless claims the collection left out of the subject cards as
+    # reporting only their session's moment, under a stamp listed in
+    # ``curation.episode.subject_admitted``. Not in
+    # ``open_count`` or ``on_request``; ``session_bound=true`` lists them.
+    session_bound: int = 0
 
 
 @app.get("/curation", dependencies=[AUTH_GATE], response_model=CurationQueueResponse)
@@ -821,6 +893,8 @@ async def get_curation_queue(
     kind: str | None = None,
     semantic: bool | None = None,
     no_snapshot: bool = False,
+    dormant: bool = False,
+    session_bound: bool = False,
 ) -> CurationQueueResponse:
     """Return the curation queue (HTTP mirror of `curate`).
 
@@ -840,7 +914,30 @@ async def get_curation_queue(
     live``; this route never writes the cache, so a GET stays a read.
     ``no_snapshot=true`` forces that live path
     for one request. The response carries the staleness stamp; see
-    ``CurationQueueResponse``."""
+    ``CurationQueueResponse``.
+
+    With ``curation.reach.enabled`` the batch holds only awake cards: those
+    with a belief that a session start or a served result named, or that
+    carries a utility event, inside ``curation.reach.window_days``, or that an
+    ACTIVE belief is derived from. Every other open card is dormant. It stays
+    in the collection, is counted in ``reach.dormant``, and opens by key.
+    ``dormant=true`` returns the dormant cards in the same order.
+    ``open_count`` counts both.
+
+    A card that asks for no decision is listed only on request. A claim the
+    engine retired as replaced is already retired, so its ``demotion`` card is
+    left out of the queue and of ``open_count`` unless ``kind=demotion`` asks
+    for it. A ``no_subject`` or ``subjectless_source`` card is left out the same
+    way while none of its claims has a suggested subject, and a served source
+    card briefs only its suggested claims; ``GET /curation/cards/{key}`` briefs
+    them all. ``on_request`` counts the cards left out, by kind.
+
+    A subjectless claim with no suggested subject that reports only its
+    session's moment, as read by a stamp listed in
+    ``curation.episode.subject_admitted``, is on no card. ``session_bound``
+    counts such claims, and ``session_bound=true`` returns one ``no_subject``
+    card for each in place of the queue, newest first. It is refused with
+    ``dormant`` and with a ``kind`` other than ``no_subject``."""
     kind_enum: CardKind | None = None
     if kind is not None:
         try:
@@ -851,6 +948,12 @@ async def get_curation_queue(
                 status_code=400, detail=f"Unknown kind {kind!r}. Valid: {valid}."
             ) from exc
 
+    if session_bound and (dormant or (kind_enum not in (None, CardKind.NO_SUBJECT))):
+        raise HTTPException(
+            status_code=400,
+            detail="session_bound lists no_subject cards only; it takes no dormant "
+            "and no kind other than no_subject.",
+        )
     semantic_on = get_config().curation.semantic if semantic is None else semantic
     if semantic_on:
         enforce_rate_limit(request)
@@ -860,6 +963,8 @@ async def get_curation_queue(
         kind=kind_enum,
         semantic=semantic,
         source=QueueSource.LIVE if no_snapshot else QueueSource.SNAPSHOT,
+        dormant=dormant,
+        session_bound=session_bound,
     )
     # Did the semantic pass actually run? It defaults to curation.semantic when the
     # caller leaves it unset. If it was on but the LLM circuit breaker is
@@ -882,6 +987,10 @@ async def get_curation_queue(
         kind_as_of=result.kind_as_of,
         episode_shadow=result.episode_shadow,
         withheld=result.withheld,
+        cross_subject=result.cross_subject,
+        reach=result.reach,
+        on_request=result.on_request,
+        session_bound=result.session_bound,
     )
 
 
@@ -900,7 +1009,9 @@ async def get_curation_card_endpoint(
     this read lists them all, each resolvable on its own ``no_subject`` key. It
     runs the same live checks as ``GET /curation``, and is rate-limited like it
     when ``curation.semantic`` is on, since a lookup with no snapshot collects the
-    queue with the model. 404 when no open card has the key."""
+    queue with the model. An open conflict recorded since the queue was last
+    built is returned too, under ``inconsistency:<record id>``, so it can be
+    settled before the next build. 404 when no open card has the key."""
     if get_config().curation.semantic:
         enforce_rate_limit(request)
     card = await get_curation_card(session, key)
@@ -1082,6 +1193,233 @@ async def curation_duplicate_group_endpoint(
     return CurationGestureResponse(card_key=req.card_key, message=message)
 
 
+class StrandedRegionGestureRequest(BaseModel):
+    """A gesture on a ``stranded_region`` curation card.
+
+    ``candidate`` names the merge or link the card offers, by its id from the
+    card (``identity:…`` or ``mention:…``); ``separate`` takes none.
+    """
+
+    card_key: str
+    gesture: Literal["merge-subjects", "link-subject", "separate"]
+    candidate: str | None = None
+
+
+@app.post(
+    "/curation/stranded-region",
+    dependencies=[OPERATOR_GATE],
+    response_model=CurationGestureResponse,
+    responses=_ERR400,
+)
+async def curation_stranded_region_endpoint(
+    req: StrandedRegionGestureRequest,
+) -> CurationGestureResponse:
+    """Merge, link or rule separate on a stitch card.
+
+    ``merge-subjects`` merges the candidate's stranded subject into its
+    main-body subject with one undoable event. ``link-subject`` adds the
+    main-body subject to the candidate's belief, keeping its other subjects.
+    ``separate`` rules the region's subjects about something the rest of the
+    store does not hold. A candidate the card does not offer, or one no longer
+    open, is refused with 400. 403 when curation writes are disabled."""
+    _require_belief_writes_enabled()
+    if not req.card_key.startswith(f"{CardKind.STRANDED_REGION.value}:"):
+        raise HTTPException(status_code=400, detail="Not a stranded_region card key.")
+    async with session_scope(write=True) as session:
+        try:
+            card = CurationCard.from_key(req.card_key)
+            message = await apply_gesture(
+                session,
+                card,
+                req.gesture,
+                actor="http:/curation/stranded-region",
+                members=[req.candidate] if req.candidate else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await session.commit()
+    return CurationGestureResponse(card_key=req.card_key, message=message)
+
+
+class StitchUndoRequest(BaseModel):
+    """The event of a stitch card's merge or link to reverse."""
+
+    event_id: str
+
+
+@app.post(
+    "/curation/stranded-region/undo",
+    dependencies=[OPERATOR_GATE],
+    response_model=CurationGestureResponse,
+    responses=_ERR400,
+)
+async def curation_stitch_undo_endpoint(req: StitchUndoRequest) -> CurationGestureResponse:
+    """Reverse one stitch card's merge or link from its event.
+
+    A merge is reversed by the store's one-to-one reversal and a link by the
+    link change's undo. An event that is not a stitch merge or link, one
+    already undone, or one the store has moved past is refused with 400."""
+    from particles.operations.curation.stitch import undo_stitch
+
+    _require_belief_writes_enabled()
+    async with session_scope(write=True) as session:
+        try:
+            message = await undo_stitch(
+                session, req.event_id, store="default", actor="http:/curation/stranded-region"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await session.commit()
+    return CurationGestureResponse(card_key="", message=message)
+
+
+class UnexaminedGestureRequest(BaseModel):
+    """A gesture on an ``unexamined_reliance`` curation card.
+
+    ``members`` names the beliefs ruled on, as ids or unique id prefixes of the
+    card's current members; there is no whole-card default, so a client names
+    only members it showed. ``preview`` returns what a ``retire`` would retract
+    and writes nothing. ``reason`` is required on a ``retire``.
+    """
+
+    card_key: str
+    gesture: Literal["affirm", "retire", "preview"]
+    members: list[str] = []
+    reason: str | None = None
+
+
+class UnexaminedRetireLine(BaseModel):
+    """One member a ``retire`` covers, with what the gesture rests on."""
+
+    particle_id: str
+    content: str
+    exposure_sessions: int
+    grounds: str
+
+
+class UnexaminedGestureResponse(BaseModel):
+    """Outcome of an ``unexamined_reliance`` gesture, or a retire preview."""
+
+    card_key: str
+    message: str
+    preview: list[UnexaminedRetireLine] = []
+
+
+@app.post(
+    "/curation/unexamined",
+    dependencies=[OPERATOR_GATE],
+    response_model=UnexaminedGestureResponse,
+    responses=_ERR400,
+)
+async def curation_unexamined_endpoint(req: UnexaminedGestureRequest) -> UnexaminedGestureResponse:
+    """Affirm or retire members of an ``unexamined_reliance`` card.
+
+    ``affirm`` records that the named members were read and are right; a later
+    belief from the same source is still asked about. ``retire`` retracts the
+    named members under the reason given, at most
+    ``curation.unexamined.retire_page`` a request; a restore returns one.
+    ``preview`` lists what a ``retire`` would retract and writes nothing. A
+    member that is not on the card as the queue serves it is refused with 400.
+    403 when curation writes are disabled. Refused (503) under the dev-key skip,
+    even from loopback: it needs a real bearer."""
+    _require_belief_writes_enabled()
+    if not req.card_key.startswith(f"{CardKind.UNEXAMINED_RELIANCE.value}:"):
+        raise HTTPException(status_code=400, detail="Not an unexamined_reliance card key.")
+    # The served card is read before the writer lock is taken, so the lock
+    # covers the write alone.
+    async with session_scope() as session:
+        try:
+            served = await served_unexamined(session, req.card_key)
+            lines = (
+                await retire_preview(session, served, req.members)
+                if req.gesture in ("retire", "preview")
+                else []
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    preview = [
+        UnexaminedRetireLine(
+            particle_id=line.particle_id,
+            content=line.content,
+            exposure_sessions=line.sessions,
+            grounds=line.grounds,
+        )
+        for line in lines
+    ]
+    if req.gesture == "preview":
+        message = f"Retiring would retract {len(preview)} belief(s) on {req.card_key}."
+        return UnexaminedGestureResponse(card_key=req.card_key, message=message, preview=preview)
+    async with session_scope(write=True) as session:
+        try:
+            message = await apply_gesture(
+                session,
+                served,
+                req.gesture,
+                actor="http:/curation/unexamined",
+                members=req.members,
+                reason=req.reason,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await session.commit()
+    return UnexaminedGestureResponse(card_key=req.card_key, message=message, preview=preview)
+
+
+class AbstractionGestureRequest(BaseModel):
+    """A ruling on a ``proposed_abstraction`` curation card.
+
+    ``reason`` is recorded on a ``reject`` and ignored on an ``accept``.
+    """
+
+    card_key: str
+    gesture: Literal["accept", "reject"]
+    reason: str | None = None
+
+
+@app.post(
+    "/curation/abstraction",
+    dependencies=[OPERATOR_GATE],
+    response_model=CurationGestureResponse,
+    responses=_ERR400,
+)
+async def curation_abstraction_endpoint(
+    req: AbstractionGestureRequest,
+) -> CurationGestureResponse:
+    """Accept or reject a proposed generalization.
+
+    ``accept`` asserts the generalization as a derived belief linked to its
+    premises, through the same reconciliation as any new belief. ``reject``
+    records the verdict and writes no belief. Either one closes the card. A
+    candidate already ruled on, or an ``accept`` whose premises are no longer
+    all active, is refused with 400 and nothing is written. 403 when curation
+    writes are disabled. Refused (503) under the dev-key skip, even from
+    loopback: it needs a real bearer."""
+    _require_belief_writes_enabled()
+    if not req.card_key.startswith(f"{CardKind.PROPOSED_ABSTRACTION.value}:"):
+        raise HTTPException(status_code=400, detail="Not a proposed_abstraction card key.")
+    try:
+        card = CurationCard.from_key(req.card_key)
+        gathered = None
+        if req.gesture == "accept":
+            # The embedding and the reconciliation's model probes run before
+            # the store's writer lock; the write re-reads the candidate under it.
+            async with session_scope() as session:
+                gathered = await gather_abstraction_accept(session, card)
+        async with session_scope(write=True) as session:
+            message = await apply_gesture(
+                session,
+                card,
+                req.gesture,
+                actor="http:/curation/abstraction",
+                reason=(req.reason or "").strip() or None,
+                accept_gather=gathered,
+            )
+            await session.commit()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return CurationGestureResponse(card_key=req.card_key, message=message)
+
+
 async def _record_demotion_ruling(
     session: AsyncSession, card_key: str, gesture: str, actor: str
 ) -> str | None:
@@ -1190,7 +1528,8 @@ async def curation_snooze_endpoint(req: CurationSnoozeRequest) -> CurationEventR
     # review 2026-10-28-2, Z47).
     async with session_scope(write=True) as session:
         if snooze_days is None and req.card_key.startswith(f"{CardKind.SUBJECTLESS_SOURCE.value}:"):
-            # dismissing a source card rules on the beliefs it names.
+            # dismissing a source card rules on the beliefs it names,
+            # never one with a suggested subject.
             card = CurationCard.from_key(req.card_key)
             card.particle_ids = list(req.particle_ids)
             try:
@@ -2544,7 +2883,10 @@ async def get_particle_source(particle_id: str, session: SessionDep) -> SourcePa
     ``LOCATED`` (best term-overlap paragraph; a reading aid, not
     verification), ``WHOLE`` (the snapshot text), or ``UNAVAILABLE`` with a
     ``note``. Display only: never a ranking input. 404 if the particle does
-    not exist."""
+    not exist. Takes an unambiguous id prefix or the `p-` form too."""
+    from particles.store.particle_store import resolve_particle_id
+
+    particle_id = await resolve_particle_id(session, particle_id)
     passage = await hydrate_source_passage(session, particle_id)
     if passage is None:
         raise HTTPException(status_code=404, detail="Particle not found")
@@ -2660,6 +3002,11 @@ async def get_graph(
     max_nodes: Annotated[int | None, Query(ge=1)] = None,
     store: str = DEFAULT_STORE,
     observer_project: Annotated[str | None, Query(min_length=1)] = None,
+    view: GraphViewChoice = "subjects",
+    part: Annotated[str | None, Query(min_length=1)] = None,
+    part_kind: GraphPartKind | None = None,
+    members: GraphMembersChoice = "listed",
+    depth: Annotated[int, Query(ge=1, le=2)] = 1,
 ) -> GraphData:
     """One scoped epistemic subgraph: the same ``GraphData`` the
     static ``export graph`` artifact embeds, computed fresh per request.
@@ -2685,6 +3032,43 @@ async def get_graph(
     store (404 on an unknown handle). ``observer_project`` reads the
     subject, query and projection scopes through a project observer;
     the inconsistency scope addresses its evidence by id and is never filtered.
+
+    ``view`` chooses between the two shapes of a one-hop subject scope.
+    ``subjects``, the default, draws the neighbourhood's subjects,
+    cut to the node cap. ``groups`` returns the overview: every neighbour is
+    counted in one part (the largest groups of subjects that share particles,
+    the smaller groups together, the subjects in no group), each group
+    captioned by its most-linked subjects, and the anchor is the only subject
+    drawn. ``auto`` returns the overview when the neighbourhood holds more
+    subjects than the node cap would draw, and the subject render otherwise.
+    ``part`` names a subject of the neighbourhood, as an overview's
+    ``groups[].part`` gives it, and renders the anchor with the part that holds
+    that subject in place of the whole neighbourhood; ``part_kind`` is the kind
+    of part the caller expected, and the render says when the subject now sits
+    in a part of another kind. ``view=groups`` or ``part`` on another scope, at
+    two hops, or for a subject outside the neighbourhood is 422.
+
+    A part that is a group has the same two views. ``part`` with
+    ``view=groups`` returns the overview of that part: its own groups, each
+    counted and captioned, with ``enclosing`` naming the part. ``part`` with
+    ``view=auto`` returns that overview when at least
+    ``graph.part_groups_min_crossing_lines`` lines run between two different
+    groups inside the part, and the part's subjects otherwise; each part of an
+    overview states both counts (``member_links``, ``cross_group_links``).
+    ``depth=2`` reads ``part`` as a subject of one group inside a part and
+    renders that group's subjects. A part with no groups of its own renders
+    as its subjects, with a note. ``depth=2`` without ``part``, or with
+    ``view=groups``, is 422.
+
+    ``members`` sets how many members an opened part lists.
+    ``listed``, the default, is the first ``graph.group_members_listed``.
+    ``all`` is every member, up to ``graph.max_overview_subjects``, and a
+    notice says how many are left out when that bound cuts the list. An
+    overview lists the first few members of each part whatever is asked.
+
+    ``notices`` carries each line of ``disclosures`` with what it is:
+    the scope of the render, a limit that left something out, or
+    a note, and whether it applies to the picture or to a list in a panel.
 
     Bearer-gated regardless of ``api.require_auth_for_reads`` and rate-limited
     (same posture as ``/query``): the query scope drives a paid embedding per
@@ -2737,6 +3121,11 @@ async def get_graph(
                 max_nodes=max_nodes,
                 observer_project=observer_project,
                 manifest_root=manifest_root,
+                view=view,
+                part=part,
+                part_kind=part_kind,
+                members=members,
+                depth=depth,
             )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"Unknown store {store!r}") from exc
@@ -2765,6 +3154,10 @@ class LintRequest(BaseModel):
     fix: bool = False
     semantic: bool = True
     low_coverage_threshold: int = 3
+    #: Read each contradiction flag a second time and report an unconfirmed
+    #: one as ``CONTRADICTION_UNCONFIRMED`` at ``WARNING``.
+    #: ``false`` reports every flag as ``CONTRADICTION`` at ``ERROR``.
+    verify: bool = True
 
 
 @app.post("/lint", dependencies=[AUTH_GATE], response_model=LintReport)
@@ -2788,6 +3181,7 @@ async def run_lint_endpoint(req: LintRequest, request: Request, session: Session
         fix=req.fix,
         semantic=req.semantic,
         low_coverage_threshold=req.low_coverage_threshold,
+        verify=req.verify,
     )
 
 
@@ -2824,12 +3218,14 @@ async def run_links_suggest(
 
     Mirrors the ``particles links suggest`` CLI. Returns ``409`` when
     ``APPLY`` would link more pairs than the confirm threshold and
-    ``confirmed`` was not set. The judging modes call the model per pair, so
+    ``confirmed`` was not set, and ``422`` when ``threshold`` is below
+    ``links_suggest.min_threshold`` or above 1.0. The judging modes call the model per pair, so
     they are rate-limited like ``/query``; ``REPORT`` is not. ``APPLY`` links
     pairs with the operator's authority, so it is refused (503) under the
     dev-key skip, even from loopback."""
     from particles.operations.links_suggest import (
         ApplyConfirmationRequired,
+        ThresholdOutOfRange,
         suggest_co_evidential,
     )
 
@@ -2856,6 +3252,13 @@ async def run_links_suggest(
                 f"Applying would link {exc.pair_count} pairs, more than the "
                 f"confirm threshold of {exc.threshold}. Re-request with confirmed=true."
             ),
+        ) from exc
+    except ThresholdOutOfRange as exc:
+        # Handler-owned message from the typed fields: a low
+        # threshold would materialise most pairs in the store.
+        raise HTTPException(
+            status_code=422,
+            detail=f"threshold must lie in [{exc.floor}, 1.0]; got {exc.threshold}.",
         ) from exc
 
 
@@ -2971,6 +3374,10 @@ async def review_particle(particle_id: str, req: ReviewRequest) -> ReviewParticl
     Refused (503) under the dev-key skip, even from loopback: it needs a real
     bearer."""
     try:
+        # The probe on each claim the ruling would return to the store is asked
+        # before the lock, never under it (tests/test_writer_lock_guard.py).
+        async with session_scope() as session:
+            probed = await probe_promotions(session, particle_id, req.action)
         # The resolution commits under the store's writer lock (security review
         # 2026-10-30-1, AB4).
         async with session_scope(write=True) as session:
@@ -2981,6 +3388,7 @@ async def review_particle(particle_id: str, req: ReviewRequest) -> ReviewParticl
                 req.reviewer_id,
                 req.domain,
                 req.note,
+                probed=probed,
             )
     except ResolutionRefused as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -3100,6 +3508,14 @@ class CreateSubjectRequest(BaseModel):
     aliases: list[str] = []
     external_ids: list[ExternalRef] = []
 
+    @field_validator("canonical_name")
+    @classmethod
+    def _not_a_record_id(cls, value: str) -> str:
+        """Refuse a particle or corpus-entry id as a Subject's name (422)."""
+        if is_record_id_name(value):
+            raise ValueError("an id (a record id or a short commit hash) is not a subject name")
+        return value
+
 
 @app.get("/subjects", dependencies=[READ_GATE], response_model=list[SubjectView])
 async def list_subjects(
@@ -3145,18 +3561,55 @@ async def search_subjects_endpoint(
     )
 
 
+# Declared before ``/subjects/{subject_id}`` so ``lookup`` is not read as an ID.
+@app.get(
+    "/subjects/lookup",
+    dependencies=[READ_GATE],
+    response_model=SubjectView,
+    responses={**_ERR404, **_ERR409},
+)
+async def lookup_subject_endpoint(
+    session: SessionDep, ref: str = Query(..., min_length=1, max_length=500)
+) -> SubjectView:
+    """Resolve the subject reference a reader types: an ID, ID prefix, name or alias.
+
+    The engine mirror of the local lookup. ``ref`` rides
+    the query string, since a name holding ``/`` cannot ride a path segment.
+    404 when nothing matches. 409 when the reference matches more than one
+    Subject (a prefix several IDs share, a name two Subjects share, or a
+    reference that is both), with the candidates named in ``detail``. A Subject
+    is not a belief, so the lookup is not observer-scoped, as ``/subjects`` and
+    ``/subjects/search`` are not."""
+    from particles.store.subject_store import lookup_subject
+
+    try:
+        found = await lookup_subject(session, ref)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    s = await with_mark(session, found)
+    if s is None:
+        raise HTTPException(status_code=404, detail="Subject not found")
+    return s
+
+
 @app.get(
     "/subjects/{subject_id}",
     dependencies=[READ_GATE],
     response_model=SubjectView,
-    responses=_ERR404,
+    responses={**_ERR400, **_ERR404},
 )
 async def get_subject_endpoint(subject_id: str, session: SessionDep) -> SubjectView:
-    """Fetch a Subject by ID. 404 if not present. A provisional Subject carries
-    ``provisional``; a read by id is never filtered."""
+    """Fetch a Subject by ID or unambiguous ID prefix. 404 if not present, 400
+    when the prefix is shared by several Subjects, as ``/subjects/{id}/accept``
+    answers. A provisional Subject carries ``provisional``; a read
+    by id is never filtered."""
     from particles.store.subject_store import get_subject
 
-    s = await with_mark(session, await get_subject(session, subject_id))
+    try:
+        found = await get_subject(session, subject_id)
+    except ValueError as exc:  # an id prefix several Subjects share
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    s = await with_mark(session, found)
     if s is None:
         raise HTTPException(status_code=404, detail="Subject not found")
     return s
@@ -3431,6 +3884,207 @@ async def whoami() -> WhoAmIResponse:
         ),
         belief_write_stores=write_stores,
     )
+
+
+class HistoryPage(BaseModel):
+    """A page of the history feed."""
+
+    changes: list[HistoryChange]
+    next: int | None = Field(
+        description="The last seq on this page, to pass as after; null when the page is the last."
+    )
+
+
+#: Where the scoped feed is deferred to, named by every refusal of a scope.
+_HISTORY_SCOPE_REFUSAL = (
+    "The history feed serves the unscoped store only. A per-project history needs "
+    "each scope change to have a recorded time, which is deferred."
+)
+
+
+def _records_served_read(principal: Principal | None) -> bool:
+    """Whether a history read appends its served result.
+
+    Only a key that can write appends one. The row goes to the store under the
+    writer lock, a reader key writes nothing, and a keyless
+    engine serves reads only (RC6).
+    """
+    return (
+        principal is not None
+        and principal.can(Capability.AGENT_WRITE)
+        and get_config().served_results.enabled
+    )
+
+
+@app.get(
+    "/history",
+    dependencies=[AUTH_GATE],
+    response_model=HistoryPage,
+    responses={
+        400: {"model": ErrorResponse, "description": "An observer_project was named"},
+        403: {"model": ErrorResponse, "description": "A project-bound key"},
+        501: {"model": ErrorResponse, "description": "The store is not SQLite"},
+        503: {"model": ErrorResponse, "description": "The store is not migrated"},
+    },
+)
+async def history_endpoint(
+    store: StoreDep,
+    after: int = Query(0, ge=0),
+    limit: int | None = Query(None, ge=1),
+    observer_project: Annotated[str | None, Query()] = None,
+) -> HistoryPage:
+    """The store's changes in the order it recorded them, from a cursor.
+
+    Returns the history log's rows with ``seq`` greater than ``after``, oldest
+    first. ``seq`` is never reused or reordered, so a reader resumes from the
+    last ``seq`` it saw and misses nothing; ``next`` is that ``seq``, or null
+    when no row followed the page. ``limit`` defaults to 200, the most beliefs
+    one served result lists, and is clamped to ``storage.max_page_size``.
+    ``store`` selects the store (404 on an unknown handle); each store has its
+    own log.
+
+    The feed is unscoped: an ``observer_project`` (400) and a project-bound
+    key (403) are refused, since a per-project history is deferred.
+    Its operator events are the audit log ``GET /events`` serves, so it needs
+    a key of any role once any key exists; a keyless engine serves it to
+    loopback. A call with an agent or operator key records one served result
+    listing the beliefs it returned; a reader key writes nothing.
+    A store on another backend than SQLite answers 501, and one whose schema
+    predates the log answers 503.
+    """
+    from particles.operations.served_results import record_served
+
+    if observer_project is not None:
+        raise HTTPException(status_code=400, detail=_HISTORY_SCOPE_REFUSAL)
+    principal = current_principal()
+    if principal is not None and principal.project is not None:
+        raise HTTPException(
+            status_code=403,
+            detail=f"This key is bound to project {principal.project!r}. {_HISTORY_SCOPE_REFUSAL}",
+        )
+    # The default page fits its served row: a page of 200 rows names at most
+    # 200 beliefs.
+    bounded = _bounded_limit(limit, default=MAX_SERVED_BELIEFS)
+    async with session_scope(store) as session:
+        if session.get_bind().dialect.name != "sqlite":
+            raise HTTPException(
+                status_code=501,
+                detail="The history log is kept on SQLite stores only.",
+            )
+        migrated = (
+            await session.execute(
+                text("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'history_log'")
+            )
+        ).first()
+        if migrated is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"Store {store!r} predates the history log. Migrate it with "
+                    "`particles db init` (an engine migrates its store when it starts)."
+                ),
+            )
+        # One row past the page tells a last page from a full one.
+        changes = await read_history(session, after=after, limit=bounded + 1)
+    more = len(changes) > bounded
+    changes = changes[:bounded]
+    page = HistoryPage(changes=changes, next=changes[-1].seq if more else None)
+    if _records_served_read(principal):
+        returned = list(dict.fromkeys(c.particle_id for c in changes if c.particle_id))
+        served = ServedResult(
+            surface=HISTORY_SURFACE,
+            beliefs=[
+                ServedBelief(particle_id=pid, shown_as="listed")
+                for pid in returned[:MAX_SERVED_BELIEFS]
+            ],
+            retrieved=len(returned),
+            result_chars=len(page.model_dump_json()),
+        )
+        try:
+            async with session_scope(store, write=True) as session:
+                await record_served(
+                    session, served, recorded_by=principal.id if principal is not None else None
+                )
+                await session.commit()
+        except Exception:  # noqa: BLE001 - a failed record never fails the read
+            log.warning("history feed: recording the served result failed", exc_info=True)
+    return page
+
+
+@app.get(
+    "/history/records",
+    dependencies=[AUTH_GATE],
+    response_model=HistoryRecords,
+    responses={
+        400: {"model": ErrorResponse, "description": "An observer_project was named"},
+        403: {"model": ErrorResponse, "description": "A project-bound key"},
+    },
+)
+async def history_records_endpoint(
+    store: StoreDep,
+    after: int = Query(0, ge=0),
+    through: int | None = Query(None, ge=0),
+    limit: int | None = Query(None, ge=1),
+    observer_project: Annotated[str | None, Query()] = None,
+) -> HistoryRecords:
+    """The records a reader of the history feed needs beside it (§6).
+
+    For one page of the history-log rows with ``after < seq <= through``
+    (every row after ``after`` when ``through`` is absent): the claim text of each belief they
+    assert (its first wording, never edited), the URI of each source they
+    name, and each operator event's type, time and the payload keys a
+    successor lookup reads (ids only). No event's free-text reason is served,
+    to any caller. A record the store
+    no longer holds, after a hard delete, is left out. Unscoped like
+    ``GET /history``: an ``observer_project`` (400) and a project-bound key
+    (403) are refused. It needs a key once any key exists, as
+    ``GET /history`` does; a keyless engine serves it to loopback.
+
+    A page covers at most ``limit`` of the rows that name a record
+    (assertions and operator events). ``limit`` defaults to 200, the most
+    beliefs one served result lists, and is clamped to
+    ``storage.max_page_size``. ``next`` is the ``after`` for the following
+    page of the same range, or null at its end. Each page read with an agent
+    or operator key records one served result listing the beliefs
+    whose text it returned.
+    """
+    from particles.operations.served_results import record_served
+
+    if observer_project is not None:
+        raise HTTPException(status_code=400, detail=_HISTORY_SCOPE_REFUSAL)
+    principal = current_principal()
+    if principal is not None and principal.project is not None:
+        raise HTTPException(
+            status_code=403,
+            detail=f"This key is bound to project {principal.project!r}. {_HISTORY_SCOPE_REFUSAL}",
+        )
+    async with session_scope(store) as session:
+        records = await read_history_records(
+            session,
+            after=after,
+            through=through,
+            limit=_bounded_limit(limit, default=MAX_SERVED_BELIEFS),
+        )
+    if records.particles and _records_served_read(principal):
+        returned = list(records.particles)
+        served = ServedResult(
+            surface=HISTORY_RECORDS_SURFACE,
+            beliefs=[
+                ServedBelief(particle_id=pid, shown_as="listed")
+                for pid in returned[:MAX_SERVED_BELIEFS]
+            ],
+            retrieved=len(returned),
+            result_chars=sum(len(text) for text in records.particles.values()),
+        )
+        try:
+            async with session_scope(store, write=True) as session:
+                await record_served(
+                    session, served, recorded_by=principal.id if principal is not None else None
+                )
+                await session.commit()
+        except Exception:  # noqa: BLE001 - a failed record never fails the read
+            log.warning("history records: recording the served result failed", exc_info=True)
+    return records
 
 
 @app.get("/events", dependencies=[AUTH_GATE], response_model=list[OperatorEvent])
@@ -3788,6 +4442,37 @@ async def get_retirement_notice_endpoint(
     return RetirementNoticeResponse(markdown=markdown)
 
 
+class LoadedStatusRequest(BaseModel):
+    """The trailer ids of a loaded ``MEMORY.md`` region; POST because the list can be long."""
+
+    particle_ids: list[str] = Field(default_factory=list)
+
+
+@app.post(
+    "/digest/{store}/loaded-status",
+    dependencies=[AUTH_GATE],
+    response_model=list[LoadedStatus],
+    responses=_ERR404,
+)
+async def post_loaded_status_endpoint(store: str, body: LoadedStatusRequest) -> list[LoadedStatus]:
+    """Read the status of each loaded trailer id that is not ACTIVE.
+
+    The SessionStart hook names the lines of the loaded memory region whose
+    belief the store no longer holds as current. A read by id, so no observer
+    filter applies, and gated as the digest is, since it carries claim text.
+    Sparse: an ACTIVE id is left out, and an id the store no longer holds is
+    returned with no status. 400 above ``storage.max_page_size`` ids."""
+    from particles.operations.loaded_status import build_loaded_statuses
+
+    cap = _bounded_limit(None)
+    if len(body.particle_ids) > cap:
+        raise HTTPException(status_code=400, detail=f"At most {cap} particle_ids per request.")
+    try:
+        return await build_loaded_statuses(store, body.particle_ids)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=f"Unknown store {store!r}") from exc
+
+
 class MemoryProjectionRequest(BaseModel):
     """The client's projection policy for one ``MEMORY.md`` render."""
 
@@ -3891,6 +4576,23 @@ async def memory_projection_endpoint(
 # ---------------------------------------------------------------------------
 
 
+def _exposure_project(named: str) -> str:
+    """The project key an exposure row records for the request's caller.
+
+    A project-bound key records its own project (403 on a body naming
+    another). The key is the one every other agent route applies: refused when
+    it reads as another project's, stored in NFC (security review 2026-10-28-2,
+    AA47, AA61). A body that names no project records none.
+    """
+    project = _bound_project(named) or named
+    if not names_a_project(project):
+        return ""
+    reason = lookalike_reason(project)
+    if reason is not None:
+        raise HTTPException(status_code=422, detail=f"project_key {reason}")
+    return canonical_project_key(project)
+
+
 class SessionExposureResponse(BaseModel):
     """The id of the appended session-start row."""
 
@@ -3941,24 +4643,125 @@ async def record_session_exposure_endpoint(
             ),
         )
     principal = current_principal()
-    project = _bound_project(req.project_key) or req.project_key
-    if names_a_project(project):
-        # The project key every other agent route applies: refused when it
-        # reads as another project's, stored in NFC (security review
-        # 2026-10-28-2, AA47, AA61).
-        reason = lookalike_reason(project)
-        if reason is not None:
-            raise HTTPException(status_code=422, detail=f"project_key {reason}")
-        project = canonical_project_key(project)
-    else:
-        project = ""
-    exposure = req.model_copy(update={"project_key": project, "recorded_at": datetime.now(UTC)})
+    exposure = req.model_copy(
+        update={
+            "project_key": _exposure_project(req.project_key),
+            "recorded_at": datetime.now(UTC),
+        }
+    )
     async with session_scope(store, write=True) as session:
         row_id = await record_session_exposure(
             session, exposure, recorded_by=principal.id if principal is not None else None
         )
         await session.commit()
     return SessionExposureResponse(id=row_id)
+
+
+class ContextManifestResponse(BaseModel):
+    """The id of the appended context-manifest row."""
+
+    id: int
+
+
+@app.post(
+    "/session-context-manifests",
+    dependencies=[AGENT_GATE],
+    response_model=ContextManifestResponse,
+    responses={
+        403: {"model": ErrorResponse, "description": "Writes disabled on the store"},
+    },
+)
+async def record_context_manifest_endpoint(
+    req: ContextManifest, _wrl: WriteRateLimitDep, store: StoreDep
+) -> ContextManifestResponse:
+    """Append what one session was told by the files it loaded.
+
+    The SessionEnd harvest calls this beside the transcript deposit: each
+    document by path and SHA-256, never its text, and the session's
+    environment paths. The engine matches the session's claims against the
+    snapshots those hashes name. Rows are only appended, and no route reads
+    them back. ``store`` selects the store the transcript was deposited to
+    (404 on an unknown handle).
+
+    The row records the key's principal and the engine's own receipt time. The
+    store must be in ``mcp.write.enabled_stores`` (403), a manifest holds at
+    most 500 items (422), and the route is rate-limited per principal on the
+    bucket of the agent writes that make no model call.
+    """
+    from particles.store.told_store import record_context_manifest
+
+    _require_belief_writes_enabled(store)
+    principal = current_principal()
+    manifest = req.model_copy(update={"recorded_at": datetime.now(UTC)})
+    async with session_scope(store, write=True) as session:
+        row_id = await record_context_manifest(
+            session, manifest, recorded_by=principal.id if principal is not None else None
+        )
+        await session.commit()
+    return ContextManifestResponse(id=row_id)
+
+
+class ServedResultResponse(BaseModel):
+    """The id of the appended served-result row, or none when the engine keeps none."""
+
+    id: int | None
+
+
+@app.post(
+    "/served-results",
+    dependencies=[AGENT_GATE],
+    response_model=ServedResultResponse,
+    responses={
+        403: {
+            "model": ErrorResponse,
+            "description": "Another project than the key's, or writes disabled on the store",
+        },
+        422: {"model": ErrorResponse, "description": "More beliefs than one result may name"},
+    },
+)
+async def record_served_result_endpoint(
+    req: ServedResult, _wrl: WriteRateLimitDep, store: StoreDep
+) -> ServedResultResponse:
+    """Append what one read handed to its reader.
+
+    The surface that served a query result or an opened belief calls this after
+    its own cut, with the beliefs it listed. Rows are only appended, and no
+    route reads them back. ``store`` selects the store the read was made from
+    (404 on an unknown handle).
+
+    The row records the key's principal and the engine's own receipt time. A
+    project-bound key records its own project, and a body naming another is
+    refused (403). The store must be in ``mcp.write.enabled_stores`` (403), a
+    request names at most 200 beliefs (422), and the route is rate-limited per
+    principal on the bucket of the agent writes that make no model call
+    (``api.write_rate_limit_per_minute``), so recording never spends a query's
+    allowance. The question is kept only under
+    ``served_results.questions: text``. With ``served_results.enabled`` off
+    nothing is written and ``id`` is null.
+    """
+    from particles.operations.served_results import record_served
+    from particles.store.session_exposure_store import MAX_SERVED_BELIEFS
+
+    # Every refusal comes before the writer lock, as on /session-exposures.
+    _require_belief_writes_enabled(store)
+    if len(req.beliefs) > MAX_SERVED_BELIEFS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"A served result names at most {MAX_SERVED_BELIEFS} beliefs; "
+                f"this one names {len(req.beliefs)}."
+            ),
+        )
+    if not get_config().served_results.enabled:
+        return ServedResultResponse(id=None)
+    principal = current_principal()
+    served = req.model_copy(update={"project_key": _exposure_project(req.project_key)})
+    async with session_scope(store, write=True) as session:
+        row_id = await record_served(
+            session, served, recorded_by=principal.id if principal is not None else None
+        )
+        await session.commit()
+    return ServedResultResponse(id=row_id)
 
 
 # ---------------------------------------------------------------------------
@@ -3976,9 +4779,14 @@ async def record_session_exposure_endpoint(
     "/particles/{particle_id}", dependencies=[READ_GATE], response_model=Particle, responses=_ERR404
 )
 async def get_particle_endpoint(particle_id: str, session: SessionDep) -> Particle:
-    """Fetch a single particle by ID (HTTP mirror of `particle show`). 404 if absent."""
-    from particles.store.particle_store import get_particle
+    """Fetch a single particle by ID or unambiguous prefix (HTTP mirror of `particle show`).
 
+    Accepts the display form `p-XXXXXXXX` too, which the digest and MEMORY.md
+    print. 404 if absent or ambiguous.
+    """
+    from particles.store.particle_store import get_particle, resolve_particle_id
+
+    particle_id = await resolve_particle_id(session, particle_id)
     p = await get_particle(session, particle_id)
     if p is None:
         raise HTTPException(status_code=404, detail="Particle not found")
@@ -4120,7 +4928,7 @@ async def create_link_endpoint(req: LinkRequest) -> ParticleRelation:
 
     _require_belief_writes_enabled()
     try:
-        rtype = RelationType(req.relation_type)
+        rtype = decode_known(RelationType, req.relation_type)
     except ValueError as exc:
         raise HTTPException(
             status_code=400, detail=f"Unknown relation_type {req.relation_type!r}"
@@ -4155,7 +4963,7 @@ async def delete_link_endpoint(req: LinkRequest) -> LinkDeleteResponse:
 
     _require_belief_writes_enabled()
     try:
-        rtype = RelationType(req.relation_type)
+        rtype = decode_known(RelationType, req.relation_type)
     except ValueError as exc:
         raise HTTPException(
             status_code=400, detail=f"Unknown relation_type {req.relation_type!r}"
@@ -4593,7 +5401,10 @@ async def particle_assert_endpoint(
     A confirmed contradiction returns ``verdict=INCONSISTENCY_RAISED`` (consensus
     mode), a first-class result, not an error; so does re-asserting a claim an
     operator or reviewer retired (it is held for review), and
-    ``HELD_FOR_REVIEW`` when the claim is already on an open hold. 400 on a
+    ``HELD_FOR_REVIEW`` when the claim is already on an open hold.
+    ``RETRACTION_CARRIED`` when the claim restates word for word one an
+    operator retracted, in a scope the retraction covers: no belief is minted
+    and the retracted claim records the source. 400 on a
     granularity / provenance violation; 403 when belief writes are disabled for
     the store; 404 on an unknown ``store``. Rate-limited like
     ``/query``: the reconciliation ladder's contradiction and update probes call
@@ -5050,6 +5861,75 @@ async def operator_retract_endpoint(
     return ParticleRetractEndpointResponse(particle_id=particle_id, verdict="RETRACTED")
 
 
+class RetirementRestoreRequest(BaseModel):
+    """Restore a claim an automatic rung retired as replaced.
+
+    ``replacement`` is the operator's ruling on the replacing claim and has no
+    default: ``wrong`` retracts it, ``holds`` keeps both claims active."""
+
+    replacement: Literal["wrong", "holds"]
+
+
+class RetirementRestoreResponse(BaseModel):
+    """What one restore did."""
+
+    retired_id: str
+    #: The new ACTIVE belief that carries the retired claim.
+    successor_id: str
+    replacement_id: str | None = None
+    ruling: str
+    #: True when the replacement was retracted (``wrong`` on an ACTIVE replacement).
+    retracted: bool = False
+    #: Restated claims that relied on the retired state; a restore leaves them as they are.
+    reanchored: list[str] = []
+    #: Set when the ruling could not be kept as a labelled benchmark pair.
+    benchmark_fixture: str | None = None
+
+
+@app.post(
+    "/particles/{particle_id}/restore",
+    dependencies=[OPERATOR_GATE],
+    response_model=RetirementRestoreResponse,
+    responses=_ERR400,
+)
+async def operator_restore_endpoint(
+    particle_id: str, req: RetirementRestoreRequest
+) -> RetirementRestoreResponse:
+    """Restore a claim an automatic rung retired as replaced.
+
+    The HTTP mirror of ``particles particle restore``, for the curation card
+    that asks about the retirement. The claim returns as a new ACTIVE belief
+    and the retirement stays on record. ``replacement`` says what the replacing
+    claim was: ``wrong`` retracts it, ``holds`` keeps both claims active and
+    exempts the restored claim from retirement by replacement. 400 when the
+    claim is not such a retirement or was restored already; 403 when curation
+    writes are disabled.
+    Refused (503) under the dev-key skip, even from loopback: it needs a real bearer."""
+    # The write-enable 403 comes before the writer lock, as for a retract.
+    store = _require_belief_writes_enabled()
+    async with session_scope(store, write=True) as session:
+        try:
+            outcome = await restore_retirement(
+                session,
+                particle_id,
+                req.replacement,
+                actor="http:/particles/{id}/restore",
+                store=store,
+            )
+        except (RestoreRefused, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await session.commit()
+    return RetirementRestoreResponse(
+        retired_id=outcome.retired.id,
+        successor_id=outcome.successor.id,
+        replacement_id=outcome.replacement.id if outcome.replacement is not None else None,
+        ruling=outcome.ruling,
+        retracted=outcome.retracted,
+        reanchored=outcome.reanchored,
+        benchmark_fixture=outcome.fixture_note,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Per-particle subject assignment — attach a subject to a NO_SUBJECT
 # orphan via a provenance-preserving operator-supersede. The successor copies the
@@ -5107,6 +5987,172 @@ async def assign_subject_endpoint(
     return result
 
 
+class SubjectChangeRequest(BaseModel):
+    """Swap or remove one subject link of a belief, in place.
+
+    ``from_subject_id`` names a link the belief has. Provide exactly one of
+    ``to_subject_id`` (a Subject the operator picked), ``to_subject_name`` (a
+    name run through the standard resolver) or ``remove: true``."""
+
+    from_subject_id: str
+    to_subject_id: str | None = None
+    to_subject_name: str | None = None
+    remove: bool = False
+
+
+class SubjectUndoRequest(BaseModel):
+    """Undo one recorded subject write on this belief."""
+
+    event_id: str
+
+
+def _subject_change_error(exc: ValueError) -> HTTPException:
+    """A refused change is 400; links another writer moved since are 409."""
+    status = 409 if isinstance(exc, SubjectChangeConflict | SubjectLinksChanged) else 400
+    return HTTPException(status_code=status, detail=str(exc))
+
+
+@app.post(
+    "/particles/{particle_id}/subjects/change",
+    dependencies=[OPERATOR_GATE],
+    response_model=SubjectChangeResult,
+    responses=_ERR400_409,
+)
+async def change_subject_endpoint(
+    particle_id: str, req: SubjectChangeRequest
+) -> SubjectChangeResult:
+    """Swap or remove one subject link of a belief, in place.
+
+    The belief keeps its id, confidence, provenance and utility evidence. A
+    Subject the removal leaves with no beliefs is kept, and removing the last
+    link returns the belief to the subjectless queue. The response gives the
+    links before and after and the recorded event, which ``/subjects/undo``
+    takes. 400 on a bad request or a guard, 409 when the belief's subjects
+    changed since they were read, 403 when writes are disabled. Refused (503)
+    under the dev-key skip, even from loopback."""
+    store = _require_belief_writes_enabled()
+    async with session_scope(store) as session:
+        try:
+            return await change_subject(
+                session,
+                store=store,
+                particle_id=particle_id,
+                from_subject_id=req.from_subject_id,
+                to_subject_id=req.to_subject_id,
+                to_subject_name=req.to_subject_name,
+                remove=req.remove,
+                actor="http:/particles/{id}/subjects/change",
+                commit_under_lock=True,
+            )
+        except ValueError as exc:
+            raise _subject_change_error(exc) from exc
+
+
+@app.post(
+    "/particles/{particle_id}/subjects/undo",
+    dependencies=[OPERATOR_GATE],
+    response_model=SubjectChangeResult,
+    responses=_ERR400_409,
+)
+async def undo_subject_change_endpoint(
+    particle_id: str, req: SubjectUndoRequest
+) -> SubjectChangeResult:
+    """Undo one recorded subject write on a belief.
+
+    The event is a change-subject write or an assign-subject on this belief.
+    The inverse applies only when the belief's subjects are still what that
+    write left, and only once; it is recorded as a new event. 400 on a bad
+    event, 409 when the subjects changed since, 403 when writes are disabled.
+    Refused (503) under the dev-key skip, even from loopback."""
+    store = _require_belief_writes_enabled()
+    async with session_scope(store) as session:
+        try:
+            return await undo_subject_change(
+                session,
+                store=store,
+                particle_id=particle_id,
+                event_id=req.event_id,
+                actor="http:/particles/{id}/subjects/undo",
+                commit_under_lock=True,
+            )
+        except ValueError as exc:
+            raise _subject_change_error(exc) from exc
+
+
+class ShownSuggestion(BaseModel):
+    """One suggestion as a card showed it.
+
+    ``namespace_key`` is the suggestion's own (``SuggestedSubject.namespace_key``):
+    the project is compared by its key, never by its display form."""
+
+    name: str
+    token_class: str
+    namespace_key: str
+
+
+class SubjectAcceptRequest(BaseModel):
+    """Accept the subjects a card suggested for one subjectless belief.
+
+    ``shown`` is every suggestion the belief's brief carried
+    (``ParticleBrief.suggested_subjects``), so the engine links what the
+    curator saw or refuses."""
+
+    shown: list[ShownSuggestion] = Field(min_length=1, max_length=64)
+
+
+class SubjectAcceptConflict(BaseModel):
+    """Why an accept wrote nothing, and what the store would link now.
+
+    ``suggested_subjects`` is empty when the belief has no suggestion any
+    more: no tier recovers a name, or it has a subject, or it is not ACTIVE."""
+
+    detail: str
+    suggested_subjects: list[SuggestedSubject] = Field(default_factory=list)
+
+
+@app.post(
+    "/particles/{particle_id}/subjects/accept",
+    dependencies=[OPERATOR_GATE],
+    response_model=SubjectAcceptResult,
+    responses={
+        400: {"model": ErrorResponse, "description": "Invalid input"},
+        409: {
+            "model": SubjectAcceptConflict,
+            "description": "The suggestion changed since the card showed it",
+        },
+    },
+)
+async def accept_suggested_subject_endpoint(
+    particle_id: str, req: SubjectAcceptRequest
+) -> SubjectAcceptResult | JSONResponse:
+    """Link a subjectless belief to the subjects its card suggested.
+
+    The suggestion is the link the store's own relink would make: the file,
+    record, identifier or command the belief itself names, scoped by project.
+    The engine plans that one belief again and compares the result with
+    ``shown``. When they match it attaches the subjects in place, as
+    assign-subject does, and the response gives the recorded event, which
+    ``/subjects/undo`` takes. When they differ it writes nothing and answers
+    409 with the current suggestion. 400 on a guard, 403 when writes are
+    disabled. Refused (503) under the dev-key skip, even from loopback."""
+    store = _require_belief_writes_enabled()
+    async with session_scope(store) as session:
+        try:
+            return await accept_suggested_subject(
+                session,
+                store=store,
+                particle_id=particle_id,
+                shown=[(s.name, s.token_class, s.namespace_key) for s in req.shown],
+                actor="http:/particles/{id}/subjects/accept",
+                commit_under_lock=True,
+            )
+        except SuggestionMoved as exc:
+            conflict = SubjectAcceptConflict(detail=str(exc), suggested_subjects=exc.current)
+            return JSONResponse(status_code=409, content=conflict.model_dump(mode="json"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 class RelinkGatedRequest(BaseModel):
     """Relink the subjectless beliefs whose gated names a relink recovers.
 
@@ -5131,8 +6177,9 @@ async def relink_gated_endpoint(req: RelinkGatedRequest, session: SessionDep) ->
 
     Recovers each belief's names from its own gated-subjects record, its
     structured claim's subject term, or its backtick spans, and links them in
-    place, one event per run. The `relink` gesture of the `gated_subjects`
-    curation card. 403 when writes are disabled and `dry_run` is false. A
+    place, one event per run. The curation queue offers the same links one
+    belief at a time (`/particles/{id}/subjects/accept`). 403 when writes are
+    disabled and `dry_run` is false. A
     real relink is refused (503) under the dev-key skip, even from loopback;
     a `dry_run` plan is served as before."""
     if not req.dry_run:

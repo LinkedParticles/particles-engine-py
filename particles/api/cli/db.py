@@ -16,15 +16,27 @@ from particles.corpus.origin import StampPlan
 from particles.db import create_tables, session_scope
 from particles.ingest.importers.registry import ensure_extractor_records
 from particles.store.codex_capture_store import PRESERVED_TABLES as CODEX_CAPTURE_TABLES
+from particles.store.history_log import PRESERVED_TABLES as HISTORY_TABLES
 from particles.store.session_exposure_store import PRESERVED_TABLES
+from particles.store.subject_graph_store import PRESERVED_TABLES as PLACEMENT_TABLES
+from particles.store.told_store import PRESERVED_TABLES as MANIFEST_TABLES
 
 # Tables the SCHEMA_VERSION 0.3.x → 1.0.0 scrap-and-re-extract upgrade
 # must NOT touch. The blob store on disk is preserved likewise —
 # it's content-addressed by SHA-256 so re-extraction picks it up by hash.
 _CORPUS_TABLES: frozenset[str] = frozenset({"corpus_entries", "snapshots"})
 # Primary records that cannot be re-derived from the corpus survive the rebuild
-# too: what each session was shown at session start.
-_KEPT_TABLES: frozenset[str] = _CORPUS_TABLES | PRESERVED_TABLES | CODEX_CAPTURE_TABLES
+# too: what each session was shown at session start, and the
+# history log, whose triggers record the wipe itself as deletions,
+# and each subject's first placement in the subject graph.
+_KEPT_TABLES: frozenset[str] = (
+    _CORPUS_TABLES
+    | PRESERVED_TABLES
+    | CODEX_CAPTURE_TABLES
+    | HISTORY_TABLES
+    | PLACEMENT_TABLES
+    | MANIFEST_TABLES
+)
 
 
 @app.command("db")
@@ -42,7 +54,8 @@ def db_cmd(
         "--force",
         help=(
             "init: drop every particle-store table (preserving the corpus, the blob "
-            "store and the session-exposure record) and rebuild from scratch. "
+            "store, the session-exposure record, the history log and each subject's "
+            "first placement) and rebuild from scratch. "
             " this is the upgrade path across a SCHEMA_VERSION major "
             "bump. Confirms before dropping."
         ),
@@ -237,8 +250,8 @@ def _stamp_line(plan: StampPlan, *, done: bool) -> str:
 async def _db_init_force() -> None:
     """Scrap-and-re-extract reset.
 
-    Clears every table but the corpus and the session-exposure record,
-    and resets ``snapshots.extraction_status``
+    Clears every table but the corpus, the session-exposure record
+    and the history log, and resets ``snapshots.extraction_status``
     to PENDING so the operator's next ``particles extract --all-pending`` run
     rebuilds the particle store from the preserved corpus. The corpus rows
     themselves (and the content-addressed blob files on disk) are untouched.

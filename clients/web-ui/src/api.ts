@@ -77,6 +77,16 @@ export type QueryRequest = Schemas["QueryRequest"];
 export type QueryResponse = Schemas["QueryResponse"];
 /** the scoped epistemic subgraph contract. */
 export type GraphData = Schemas["GraphData"];
+export type GraphNotice = Schemas["GraphNotice"];
+/** One part of a neighbourhood overview. */
+export type GraphGroup = Schemas["GraphGroup"];
+export type Particle = Schemas["Particle"];
+/** The passage behind a particle, with how it was found (`GET /particles/{id}/source`). */
+export type SourcePassage = Schemas["SourcePassage"];
+/** The composed contested badge of one claim. */
+export type ContestedBadge = Schemas["ContestedBadge"];
+/** One operator event (`GET /events`). */
+export type OperatorEvent = Schemas["OperatorEvent"];
 export type GraphNode = Schemas["GraphNode"];
 export type GraphEdge = Schemas["GraphEdge"];
 export type GraphParticleInfo = Schemas["GraphParticleInfo"];
@@ -143,6 +153,26 @@ export interface GraphParams {
   /** ISO-8601 past instant (as-of lens). */
   as_of?: string;
   max_nodes?: number;
+  /**
+   * Which shape a one-hop subject scope returns: its subjects, the
+   * overview of counted parts, or the overview only when the node cap would
+   * bind. Unset, the Browse route asks for `auto`.
+   */
+  view?: "subjects" | "groups" | "auto";
+  /** Open one part of an overview: a subject that part holds. */
+  part?: string;
+  /** The kind of part being opened, so the engine can say when it has changed. */
+  part_kind?: "group" | "smaller_groups" | "ungrouped";
+  /**
+   * How many members an opened part lists: the first few, or
+   * every member. The Browse route asks for `all` when it opens a part.
+   */
+  members?: "listed" | "all";
+  /**
+   * How far down the part is: 2 names a part of a part, the
+   * group that holds `part` inside the first-level part that holds it.
+   */
+  depth?: 1 | 2;
 }
 
 /** Minimal injectable fetch so the client is testable without the global. */
@@ -344,7 +374,56 @@ export class ParticlesApiClient {
     if (params.history) sp.set("history", "true");
     if (params.as_of) sp.set("as_of", params.as_of);
     if (params.max_nodes !== undefined) sp.set("max_nodes", String(params.max_nodes));
+    if (params.view) sp.set("view", params.view);
+    if (params.part) sp.set("part", params.part);
+    if (params.part_kind) sp.set("part_kind", params.part_kind);
+    if (params.members && params.members !== "listed") sp.set("members", params.members);
+    if (params.depth === 2) sp.set("depth", "2");
     return this.request<GraphData>("GET", `/graph?${sp.toString()}`);
+  }
+
+  /**
+   * GET /particles/{id}: one particle. The overview panel uses it to list the
+   * claims a group's written title was composed from, which the
+   * overview payload names by id only.
+   */
+  async particle(id: string): Promise<Particle> {
+    return this.request<Particle>("GET", `/particles/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * GET /particles/{id}/source: the source passage behind a particle and how
+   * it was found. The particle page shows it; it is display only.
+   */
+  async particleSource(id: string): Promise<SourcePassage> {
+    return this.request<SourcePassage>("GET", `/particles/${encodeURIComponent(id)}/source`);
+  }
+
+  /**
+   * GET /events?particle={id}: the operator events that touched a particle,
+   * newest first. The particle page lists them, so a retirement names the
+   * event that made it and the claim that replaced it.
+   */
+  async particleEvents(id: string, limit = 20): Promise<OperatorEvent[]> {
+    const sp = new URLSearchParams({ particle: id, limit: String(limit) });
+    return this.request<OperatorEvent[]>("GET", `/events?${sp.toString()}`);
+  }
+
+  /**
+   * POST /particles/contested-badges: the engine's composed contested badge
+   * for each id (a read with a body). The answer is sparse: a claim no basis
+   * fired on is absent. `GET /particles/{id}` leaves `contested` unset, so
+   * the particle page asks here.
+   */
+  async contestedBadges(ids: string[]): Promise<Record<string, ContestedBadge>> {
+    return this.request<Record<string, ContestedBadge>>("POST", "/particles/contested-badges", {
+      particle_ids: ids,
+    });
+  }
+
+  /** GET /subjects/{id}: one subject, for the name a particle page links by. */
+  async subject(id: string): Promise<Subject> {
+    return this.request<Subject>("GET", `/subjects/${encodeURIComponent(id)}`);
   }
 
   /**

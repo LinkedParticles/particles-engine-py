@@ -266,6 +266,12 @@ async def materialise_lens(session: AsyncSession, lens: TrustLensDefinition) -> 
     Returns a human-readable rejection reason for a lower-or-equal version
     (the extractor surfaces it as a quality note), or ``None`` on success.
     The corpus entry remains the immutable record of every version deposited.
+
+    **An adopted lens is updated only from the entry it was adopted from.** The
+    file declares its own type and name, so a deposit from anywhere else that
+    claims the name would otherwise change the policy in force without an
+    adoption (security review 2026-12-24-1, RE6). It is rejected here, and the
+    operator takes it by unadopting, extracting it again and adopting it.
     """
     existing = (
         await session.execute(select(TrustLensRow).where(TrustLensRow.name == lens.name))
@@ -275,6 +281,18 @@ async def materialise_lens(session: AsyncSession, lens: TrustLensDefinition) -> 
             return (
                 f"TrustLensDefinition {lens.name!r} v{lens.version} not materialised: "
                 f"v{existing.version} is already current (versions are monotonic)."
+            )
+        if (
+            lens.corpus_entry_id != existing.corpus_entry_id
+            and await session.get(LensAdoptionRow, lens.name) is not None
+        ):
+            return (
+                f"TrustLensDefinition {lens.name!r} v{lens.version} (publisher: "
+                f"{lens.publisher or 'none'}) not materialised: this store adopts "
+                f"v{existing.version} (publisher: {existing.publisher or 'none'}) from corpus "
+                f"entry {existing.corpus_entry_id}, and this one is from another source. To take "
+                f"it, run `particles trust lens unadopt`, `particles reindex --entry-ids "
+                f"{lens.corpus_entry_id}`, then review and adopt it."
             )
         await session.execute(
             delete(TrustLensEntryRow).where(TrustLensEntryRow.lens_id == existing.lens_id)
@@ -307,6 +325,8 @@ async def materialise_lens(session: AsyncSession, lens: TrustLensDefinition) -> 
             "name": lens.name,
             "version": lens.version,
             "replaced_version": existing.version if existing is not None else None,
+            "publisher": lens.publisher,
+            "corpus_entry_id": lens.corpus_entry_id,
         },
     )
     return None
@@ -340,8 +360,13 @@ async def get_lens(session: AsyncSession, name: str) -> TrustLensDefinition | No
     return _to_definition(row, list(entries))
 
 
-async def adopt_lens(session: AsyncSession, name: str, actor: str = "operator") -> None:
-    """Adopt a materialised lens by name. Raises ValueError if unknown / already adopted."""
+async def adopt_lens(
+    session: AsyncSession, name: str, actor: str = "operator"
+) -> TrustLensDefinition:
+    """Adopt a materialised lens by name and return what was adopted.
+
+    Raises ValueError if unknown / already adopted.
+    """
     lens = (
         await session.execute(select(TrustLensRow).where(TrustLensRow.name == name))
     ).scalar_one_or_none()
@@ -357,8 +382,17 @@ async def adopt_lens(session: AsyncSession, name: str, actor: str = "operator") 
         actor=actor,
         event_type=OperatorEventType.TRUST_CHANGED,
         reason=None,
-        payload={"kind": "lens_adopt", "name": name, "version": lens.version},
+        payload={
+            "kind": "lens_adopt",
+            "name": name,
+            "version": lens.version,
+            "publisher": lens.publisher,
+            "corpus_entry_id": lens.corpus_entry_id,
+        },
     )
+    adopted = await get_lens(session, name)
+    assert adopted is not None  # the row read above
+    return adopted
 
 
 async def unadopt_lens(session: AsyncSession, name: str, actor: str = "operator") -> None:

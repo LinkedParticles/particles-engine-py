@@ -16,7 +16,6 @@ stamps: this SDK is at ``1.0.0``, so no other minor exists outside a test.
 from __future__ import annotations
 
 import re
-import tomllib
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -286,8 +285,13 @@ class TestLint:
 
 
 def _project_version() -> str:
-    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
-    return str(data["project"]["version"])
+    # The version is read from the release tag (D1); a checkout past a
+    # tag reports a development version, whose release part is the next one.
+    from packaging.version import Version
+
+    import particles
+
+    return ".".join(str(n) for n in Version(particles.__version__).release)
 
 
 def _release_tuple(version: str) -> tuple[int, ...]:
@@ -304,18 +308,13 @@ class TestReleaseOrdering:
 
     @upstream_only
     def test_the_constant_names_the_release_that_ships_the_guard(self) -> None:
-        # The version is minted before merge and may be re-bumped then, so the
-        # constant is tied to the changelog section that announces the guard.
-        changelog = Path(REPO_ROOT / "CHANGELOG.md").read_text()
+        # The constant is tied to the changelog section that announces the
+        # guard. That release predates the built changelog, so its section is
+        # in the retired, committed one.
+        changelog = Path(REPO_ROOT / "CHANGELOG.history.md").read_text()
         sections = re.split(r"^## \[", changelog, flags=re.MULTILINE)
         heads = {s.split("]", 1)[0]: s for s in sections[1:]}
-        if TOLERANT_GUARD_SINCE in heads:
-            body = heads[TOLERANT_GUARD_SINCE]
-        else:
-            # Before the cut-changelog hook runs, the line is still Unreleased.
-            assert _project_version() == TOLERANT_GUARD_SINCE
-            body = heads["Unreleased"]
-        assert "same-major `schema_version` compatibility" in body.lower()
+        assert "same-major `schema_version` compatibility" in heads[TOLERANT_GUARD_SINCE].lower()
 
 
 def test_stamps_sort_by_value_with_malformed_ones_last_by_text() -> None:

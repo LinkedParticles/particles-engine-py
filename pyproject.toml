@@ -21,7 +21,7 @@
 # compatibility question.
 [project]
 name = "linkedparticles"
-version = "1.263.7"
+version = "1.303.36"
 description = "Auditable, provenance-tracked memory for AI agents — the Particles engine and its API, CLI, and MCP surfaces"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -77,7 +77,7 @@ classifiers = [
 dependencies = [
     # The store-free Client layer. Pinned exactly, and rewritten to the release
     # version at export time — never relax this to a compatible-release range.
-    "linkedparticles-core==1.263.7",
+    "linkedparticles-core==1.303.36",
     # `[asyncio]` because 2.1 stopped installing greenlet by default and every
     # `sqlalchemy.ext.asyncio` import needs it. Bounded below the next minor:
     # 2.1 changed ORM and typing behaviour this code depends on, so it is the
@@ -87,7 +87,7 @@ dependencies = [
     "alembic>=1.13",
     "aiosqlite>=0.20",
     "greenlet>=3.5.0",
-    "fastapi>=0.111",
+    "fastapi>=0.165.2",
     # Parses multipart uploads from the HTTP API, so it is attacker-facing:
     # GHSA-v9pg-7xvm-68hf, the latest of several, was fixed in 0.0.31.
     "python-multipart>=0.0.31",
@@ -111,8 +111,9 @@ dependencies = [
     "apscheduler>=3.10",
     # Cross-process advisory write lock: a small, cross-platform file-lock
     # library used to serialize SQLite writers across processes (the always-on
-    # engine vs. a direct-I/O CLI verb on the host).
-    "filelock>=4.2.1",
+    # engine vs. a direct-I/O CLI verb on the host). Floored at 4.3.0 for the
+    # advisories against every earlier 4.x release.
+    "filelock>=4.3.0",
     # Observability API only (no-op unless the `otel` extra is installed). Also
     # a dependency of the core distribution, since Client modules emit spans
     # through it unconditionally.
@@ -126,13 +127,17 @@ dependencies = [
 # lazily and degrades to a no-op with a warning when the extra is missing.
 # The floors match the root pyproject's: an exporter before 1.45.1 follows a
 # collector's redirect with the header secret (security review 2026-10-25-2, R8).
+# They now sit at 1.46.0 to go with the 0.67b0 instrumentation set below,
+# which also moved the logs signal to `opentelemetry.logs`.
 otel = [
-    "opentelemetry-sdk>=1.45.0",
-    "opentelemetry-exporter-otlp-proto-http>=1.45.1",
-    "opentelemetry-instrumentation-fastapi>=0.66b0",
-    "opentelemetry-instrumentation-httpx>=0.66b0",
-    "opentelemetry-instrumentation-sqlalchemy>=0.66b0",
-    "opentelemetry-instrumentation-logging>=0.66b0",
+    "opentelemetry-sdk>=1.46.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.0",
+    "opentelemetry-instrumentation-fastapi>=0.67b0",
+    "opentelemetry-instrumentation-httpx>=0.67b0",
+    # 0.67b0 is the first release whose instrumented range admits SQLAlchemy
+    # 2.1; older ones log an error at startup and record no database spans.
+    "opentelemetry-instrumentation-sqlalchemy>=0.67b0",
+    "opentelemetry-instrumentation-logging>=0.67b0",
 ]
 # Opt-in LangChain adapter. Installs the small, stable, framework-agnostic
 # `langchain-core` base only (not the churning umbrella meta-package) —
@@ -143,6 +148,11 @@ langchain = [
     # GHSA-pjwx-r37v-7724 (unsafe deserialization through `load()`, fixed in
     # 1.3.3), which also puts the floor on the 1.x line the adapter is tested on.
     "langchain-core>=1.3.3",
+    # Not imported here: `langchain-core` pulls it in, and before 0.16.11 it pulled
+    # in `orjson`, whose CVE-2026-120506, CVE-2026-111182, CVE-2026-111186 and
+    # CVE-2026-111189 have no fixed release. From 0.16.11 it uses `meteorjson`,
+    # a fork that fixes them, maintained until 2027-05-31.
+    "langsmith>=0.16.11",
 ]
 
 [project.scripts]

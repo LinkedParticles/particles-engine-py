@@ -10,7 +10,9 @@ re-extracting or re-asserting a claim an operator had retracted minted a fresh
 ACTIVE particle with no trace that the value had been judged wrong. The Atlas
 calls the sequence "memory laundering"; its test list is the spec here:
 
-* **re-extraction proof** — retract, re-extract, the value stays off ACTIVE;
+* **re-extraction proof** — retract, re-extract, the value stays off ACTIVE
+  (an explicit retraction now carries to the copy instead of holding it;
+  the hold is shown on a supersession);
 * **the laundering sequence** — assert X, supersede with Y, restate X;
 * **scope of the judgment** — only retirements that encode a verdict on the
   value fire; a retracted *source*, a reindex, an auto-merge do not;
@@ -21,7 +23,7 @@ calls the sequence "memory laundering"; its test list is the spec here:
 * **the lift is a review** — PREFER_B mints the ACTIVE particle, PREFER_A
   keeps the retirement, and neither writes a trust statement or cascades;
 * **a DISCARD does not arm it** — a restated discarded value re-enters ACTIVE,
-  where the same restatement after an explicit retraction is held;
+  where the same restatement after an explicit retraction is carried;
 * **the flag is a true off-switch**.
 """
 
@@ -175,12 +177,12 @@ async def test_index_holds_judgment_retirements_and_open_holds_only(
 
 
 @pytest.mark.asyncio
-async def test_reasserting_a_retracted_claim_is_held_not_reminted(db_session: Any) -> None:
+async def test_reasserting_a_superseded_claim_is_held_not_reminted(db_session: Any) -> None:
     claim = "There are four commits on branch X."
     twin = _particle(claim)
     await insert_particle(db_session, twin, EMB)
     await update_particle_status(
-        db_session, twin.id, Status.RETRACTED, StatusReason.EXPLICIT_RETRACTION
+        db_session, twin.id, Status.SUPERSEDED, StatusReason.EXPLICIT_SUPERSESSION
     )
     await db_session.commit()
 
@@ -189,7 +191,7 @@ async def test_reasserting_a_retracted_claim_is_held_not_reminted(db_session: An
     await db_session.commit()
 
     assert returned is not None and returned.status is Status.INCONSISTENCY
-    assert returned.properties == {RETIRED_VALUE_KEY: "EXPLICIT_RETRACTION"}
+    assert returned.properties == {RETIRED_VALUE_KEY: "EXPLICIT_SUPERSESSION"}
     refs = [r.corpus_entry_id for r in returned.provenance if r.type is ProvenanceRefType.PARTICLE]
     assert refs == [twin.id, candidate.id]
     assert "retired by judgment" in returned.content
@@ -202,7 +204,7 @@ async def test_reasserting_a_retracted_claim_is_held_not_reminted(db_session: An
     assert await _active_with(db_session, claim) == []
     # The twin is untouched: its retirement, and its stamp, stand.
     reloaded = await get_particle(db_session, twin.id)
-    assert reloaded is not None and reloaded.status is Status.RETRACTED
+    assert reloaded is not None and reloaded.status is Status.SUPERSEDED
 
 
 @pytest.mark.asyncio
@@ -271,7 +273,7 @@ async def test_second_reassertion_lands_on_the_open_hold(db_session: Any) -> Non
     twin = _particle(claim)
     await insert_particle(db_session, twin, EMB)
     await update_particle_status(
-        db_session, twin.id, Status.RETRACTED, StatusReason.EXPLICIT_RETRACTION
+        db_session, twin.id, Status.SUPERSEDED, StatusReason.EXPLICIT_SUPERSESSION
     )
     await db_session.commit()
 
@@ -294,7 +296,7 @@ async def test_normalization_variants_are_the_same_value(db_session: Any) -> Non
     twin = _particle("The  OTLP  port is 4318.")
     await insert_particle(db_session, twin, EMB)
     await update_particle_status(
-        db_session, twin.id, Status.RETRACTED, StatusReason.EXPLICIT_RETRACTION
+        db_session, twin.id, Status.SUPERSEDED, StatusReason.EXPLICIT_SUPERSESSION
     )
     await db_session.commit()
 
@@ -325,11 +327,11 @@ async def test_disabled_flag_restores_reminting(db_session: Any) -> None:
 
 
 async def _held_pair(session: Any, claim: str) -> tuple[Particle, Particle, Particle]:
-    """Insert a retracted twin, re-assert the claim, return (twin, held, wrapper)."""
+    """Insert an explicitly superseded twin, re-assert the claim, return (twin, held, wrapper)."""
     twin = _particle(claim)
     await insert_particle(session, twin, EMB)
     await update_particle_status(
-        session, twin.id, Status.RETRACTED, StatusReason.EXPLICIT_RETRACTION
+        session, twin.id, Status.SUPERSEDED, StatusReason.EXPLICIT_SUPERSESSION
     )
     await session.commit()
     candidate = _particle(claim, entry_id="entry-2", snapshot_id="snap-2")
@@ -356,7 +358,7 @@ async def test_prefer_b_lifts_the_hold_and_writes_no_trust_statement(db_session:
     lifted = await _active_with(db_session, claim)
     assert len(lifted) == 1 and lifted[0].supersedes == held.id
     reloaded_twin = await get_particle(db_session, twin.id)
-    assert reloaded_twin is not None and reloaded_twin.status is Status.RETRACTED
+    assert reloaded_twin is not None and reloaded_twin.status is Status.SUPERSEDED
     closed = await get_particle(db_session, wrapper.id)
     assert closed is not None and closed.status is Status.RETRACTED
 
@@ -379,7 +381,7 @@ async def test_prefer_a_keeps_the_retirement(db_session: Any) -> None:
     assert resolved.status is Status.PROVENANCE_STALE
     assert resolved.status_reason is StatusReason.CONFLICT_RESOLVED
     reloaded_twin = await get_particle(db_session, twin.id)
-    assert reloaded_twin is not None and reloaded_twin.status is Status.RETRACTED
+    assert reloaded_twin is not None and reloaded_twin.status is Status.SUPERSEDED
 
 
 @pytest.mark.asyncio
@@ -487,9 +489,12 @@ async def test_a_discarded_value_is_reminted_on_restatement(db_session: Any, sid
 
 
 @pytest.mark.asyncio
-async def test_the_same_restatement_after_an_explicit_retraction_is_held(db_session: Any) -> None:
+async def test_the_same_restatement_after_an_explicit_retraction_is_carried(
+    db_session: Any,
+) -> None:
     """The contrast to the DISCARD case above: retracting side A outright is a
-    verdict on its value, so the identical restatement is held for review."""
+    verdict on its value. On a store never rescoped the retraction covers the
+    restatement, which is recorded on the retracted claim and minted nowhere."""
     a, _b, _wrapper = await _conflict(db_session, "The daemon port is 7000.", "The port is 7001.")
     await update_particle_status(
         db_session, a.id, Status.RETRACTED, StatusReason.EXPLICIT_RETRACTION
@@ -500,10 +505,13 @@ async def test_the_same_restatement_after_an_explicit_retraction_is_held(db_sess
     returned = await _reconcile(db_session, _particle(a.content, entry_id="entry-3"))
     await db_session.commit()
 
-    assert returned is not None and returned.status is Status.INCONSISTENCY
-    assert returned.properties == {RETIRED_VALUE_KEY: "EXPLICIT_RETRACTION"}
+    assert returned is not None and returned.id == a.id
+    assert returned.status is Status.RETRACTED
     assert await _active_with(db_session, a.content) == []
-    assert len(await get_particles_by_status(db_session, Status.INCONSISTENCY)) == before + 1
+    assert len(await get_particles_by_status(db_session, Status.INCONSISTENCY)) == before
+    reloaded = await get_particle(db_session, a.id)
+    assert reloaded is not None
+    assert "entry-3" in {r.corpus_entry_id for r in reloaded.provenance}
 
 
 # ---------------------------------------------------------------------------
@@ -541,12 +549,12 @@ async def _deposit(session: Any, tmp_path: Path, name: str, text: str) -> tuple[
 
 
 @pytest.mark.asyncio
-async def test_reextraction_of_a_retracted_claim_is_held_and_disclosed(
+async def test_reextraction_of_a_retracted_claim_is_carried_and_disclosed(
     db_session: Any, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The Atlas's named scenario: a source that still asserts a value the
-    operator retracted is re-extracted. The value stays off ACTIVE, the
-    candidate is stored quarantined behind a review record, and the pass says so."""
+    operator retracted is re-extracted. The value stays off ACTIVE, the source
+    is recorded on the retracted claim, and the pass says so."""
     from particles import embeddings as ep
     from particles.ingest.pipeline import extract_snapshot
     from particles.llm import set_client
@@ -572,17 +580,13 @@ async def test_reextraction_of_a_retracted_claim_is_held_and_disclosed(
             second = await extract_snapshot(db_session, e2, s2)
         await db_session.commit()
 
-        assert len(second) == 1 and second[0].status is Status.INCONSISTENCY
-        assert second[0].properties == {RETIRED_VALUE_KEY: "EXPLICIT_RETRACTION"}
+        assert second == []
         assert await _active_with(db_session, claim) == []
-        held = [
-            p
-            for p in await get_particles_by_status(db_session, Status.PROVENANCE_STALE)
-            if p.content == claim
-        ]
-        assert len(held) == 1 and held[0].status_reason is StatusReason.CONFLICT_PENDING
-        assert held[0].provenance[0].corpus_entry_id == e2
-        assert "RETIRED_VALUE_QUARANTINED: 1 candidate(s)" in caplog.text
+        assert await get_particles_by_status(db_session, Status.INCONSISTENCY) == []
+        retracted = await get_particle(db_session, first[0].id)
+        assert retracted is not None and retracted.status is Status.RETRACTED
+        assert {r.corpus_entry_id for r in retracted.provenance} == {e1, e2}
+        assert "RETRACTION_CARRIED: 1 candidate(s)" in caplog.text
     finally:
         set_client(None)
         ep.set_embedding_model(original)

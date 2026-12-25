@@ -52,7 +52,8 @@ from particles.core.observer_scope import (
     meet,
     scope_of_entries,
 )
-from particles.core.schema import Particle, ProvenanceRefType, RelationType
+from particles.core.open_enum import known_values
+from particles.core.schema import Particle, ProvenanceRefType, RelationCreatedBy, RelationType
 from particles.corpus.store import EntryCurrency, get_entry_currency
 from particles.store.event_store import OperatorEventRow, OperatorEventType
 from particles.store.observer_scope_store import ScopeTarget, any_widening, widened_ids
@@ -367,6 +368,9 @@ async def _co_evidential_groups(
             rows = await session.execute(
                 select(ParticleRelationRow.particle_a, ParticleRelationRow.particle_b).where(
                     ParticleRelationRow.relation_type == RelationType.CO_EVIDENTIAL.value,
+                    # Scope never pools across an edge whose creator this SDK
+                    # does not know: not widening is the fail-closed side.
+                    ParticleRelationRow.created_by.in_(known_values(RelationCreatedBy)),
                     or_(
                         ParticleRelationRow.particle_a.in_(chunk),
                         ParticleRelationRow.particle_b.in_(chunk),

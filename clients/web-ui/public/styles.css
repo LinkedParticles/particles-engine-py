@@ -133,6 +133,7 @@ body {
 /* --- Header / session ---------------------------------------------------- */
 .header {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
@@ -146,6 +147,12 @@ body {
   color: var(--muted);
   font-size: 0.9rem;
   white-space: nowrap;
+}
+/* The dormant cards the reach rule holds back: its own row under the count. */
+.reach-line {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 0.85rem;
 }
 .controls {
   display: flex;
@@ -184,6 +191,13 @@ body {
   touch-action: pan-y;
   transition: transform 0.18s ease, opacity 0.18s ease;
   will-change: transform;
+}
+.card.busy {
+  opacity: 0.85;
+}
+.card .working {
+  margin: var(--pad) 0 0;
+  color: var(--muted);
 }
 .card .kind {
   display: inline-flex;
@@ -294,6 +308,118 @@ body {
 .card .gesture-help dd {
   margin: 2px 0 0;
 }
+/* A card's folded record (a demotion card's retirement trace): one line
+   until the operator opens it. */
+.card .refs .card-details {
+  margin-top: 10px;
+  font-size: 0.8rem;
+}
+.card .refs .card-details summary {
+  cursor: pointer;
+}
+.card .refs .card-details .detail-line {
+  margin-top: 6px;
+}
+
+/* --- One particle's own page (#/browse?particle_id=…) -------------------- */
+.particle-page a {
+  color: var(--accent);
+  text-decoration: none;
+}
+.particle-page .pv-id code {
+  color: var(--muted);
+  font-family: var(--p-font-mono);
+  font-size: 0.78rem;
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+.particle-page .pv-status {
+  margin: 12px 0 6px;
+}
+.particle-page .chip {
+  display: inline-block;
+  border-radius: 3px;
+  padding: 1px 6px;
+  font-size: 0.7rem;
+  margin-right: 8px;
+  color: var(--p-on-status);
+  background: var(--p-slate);
+  vertical-align: 1px;
+}
+.particle-page .chip.ACTIVE {
+  background: var(--p-status-active);
+  color: var(--p-on-accent);
+}
+.particle-page .chip.SUPERSEDED {
+  background: var(--p-status-superseded);
+}
+.particle-page .chip.RETRACTED {
+  background: var(--p-status-retracted);
+}
+.particle-page .chip.PROVENANCE_STALE {
+  background: var(--p-status-provenance-stale);
+  color: var(--p-on-accent);
+}
+.particle-page .pv-note {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.particle-page .pv-claim {
+  margin: 8px 0;
+  font-size: 1rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+}
+.particle-page .kv {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+.particle-page .kv.contested-kv {
+  color: var(--warn);
+}
+.particle-page .pv-section {
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.particle-page .pv-section h3 {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.particle-page .pv-row {
+  margin-top: 4px;
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+.particle-page .pv-event {
+  margin-top: 10px;
+}
+.particle-page .pv-passage {
+  margin-top: 8px;
+  font-size: 0.85rem;
+}
+.particle-page .pv-passage summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.particle-page .pv-passage pre {
+  margin: 8px 0 0;
+  padding: 10px;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: var(--p-font-mono);
+  font-size: 0.78rem;
+}
 .session-hint {
   color: var(--muted);
   font-size: 0.8rem;
@@ -330,6 +456,14 @@ body {
 .gesture.danger {
   border-color: var(--danger);
   color: var(--danger);
+}
+/* A destructive gesture that is also the card's suggested one is filled in
+   the danger colour. Danger text on the accent fill had almost no contrast
+   (dark theme: #ff7b72 on #6ea8fe), unreadable to a colour-blind reader. */
+.gesture.primary.danger {
+  background: var(--danger);
+  color: var(--p-on-accent);
+  border-color: transparent;
 }
 .gesture[disabled] {
   opacity: 0.45;
@@ -416,6 +550,9 @@ body {
   font-size: 0.78rem;
   color: var(--muted);
   margin-top: 6px;
+}
+.field .hint.field-error {
+  color: var(--danger);
 }
 .btn-row {
   display: flex;
@@ -779,7 +916,9 @@ body {
   color: var(--muted);
   font-size: 0.78rem;
   margin-bottom: 8px;
-  word-break: break-all;
+  /* Break a long id only where it would overflow: break-all also split
+     ordinary words ("anchor h / ere"). */
+  overflow-wrap: anywhere;
 }
 .gpanel code {
   font-size: 0.72rem;
@@ -865,14 +1004,19 @@ body {
   color: var(--muted);
   margin-top: 3px;
 }
+/* A wrapping row: the entries are appended with no whitespace between them,
+   so as inline boxes they gave the line no break point and pushed the page
+   wider than the viewport. */
 .graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
   margin-top: 8px;
   color: var(--muted);
   font-size: 0.72rem;
 }
 .graph-legend span {
-  margin-right: 12px;
-  white-space: nowrap;
+  min-width: 0;
 }
 .graph-legend b {
   color: var(--text);
@@ -919,4 +1063,350 @@ body {
   margin-top: 4px;
   font-size: 0.8rem;
   cursor: pointer;
+}
+
+/* --- The neighbourhood overview ------------------------------- */
+/* Where you are in a subject scope, and the way to its other view. */
+.view-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 2px 4px 6px;
+}
+.view-bar .crumb {
+  font-size: 0.85rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.view-bar .crumb a {
+  color: var(--accent);
+  cursor: pointer;
+}
+.view-bar .crumb-count {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+/* A written title names the part; the caption beside it names real members. */
+.view-bar .crumb-title {
+  font-weight: 600;
+}
+.view-bar .crumb-caption {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+/* The notices of a render: one muted line, never a banner. A limit on the
+   picture and a note sit side by side in their short forms; selecting the
+   line lists each in full. */
+.notice-line {
+  padding: 0 4px 6px;
+}
+.notice-toggle {
+  display: flex;
+  align-items: baseline;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font: inherit;
+  font-size: 0.78rem;
+  color: var(--muted);
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+}
+.notice-toggle:hover,
+.notice-toggle:focus-visible {
+  color: var(--text);
+}
+.notice-item {
+  margin-right: 14px;
+  flex: none;
+}
+.notice-item.notice-limit::before {
+  content: "limit: ";
+  opacity: 0.75;
+}
+.notice-more {
+  flex: none;
+  opacity: 0.75;
+}
+.notice-full {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+.notice-full li {
+  margin: 2px 0;
+}
+/* The subjects linked only to the anchor, as a list. */
+.graph-wrap .member-list {
+  overflow-y: auto;
+  padding: 4px 0;
+}
+.member-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 11rem) 11rem;
+  gap: 12px;
+  align-items: baseline;
+  width: 100%;
+  font: inherit;
+  font-size: 0.85rem;
+  color: var(--text);
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  padding: 6px 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.member-row:hover,
+.member-row:focus-visible,
+.member-row.on {
+  background: var(--surface-2);
+}
+.member-row.member-head {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.72rem;
+  cursor: default;
+}
+.member-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.member-kind {
+  color: var(--muted);
+  font-size: 0.76rem;
+  overflow-wrap: anywhere;
+}
+.member-count {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.seg {
+  display: inline-flex;
+  margin-left: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.seg-btn {
+  font: inherit;
+  font-size: 0.78rem;
+  padding: 3px 10px;
+  border: 0;
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+}
+.seg-btn + .seg-btn {
+  border-left: 1px solid var(--border);
+}
+.seg-btn.on {
+  background: var(--p-accent-soft);
+  color: var(--text);
+  cursor: default;
+}
+/* The kind filter: the classes present, as stored. */
+.kind-filter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 0 4px 8px;
+}
+.kind-label {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+.kind-chip {
+  font: inherit;
+  font-size: 0.74rem;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.kind-chip.on {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.kind-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  background: currentColor;
+}
+/* One colour per kind in the band, by the kind's place in the sorted list;
+   past the fourth they share one. A subject with no class is the hairline. */
+.ov-k0 {
+  color: var(--p-accent);
+  stroke: var(--p-accent);
+}
+.ov-k1 {
+  color: var(--p-green);
+  stroke: var(--p-green);
+}
+.ov-k2 {
+  color: var(--p-amber);
+  stroke: var(--p-amber);
+}
+.ov-k3 {
+  color: var(--p-red);
+  stroke: var(--p-red);
+}
+.ov-k4 {
+  color: var(--p-slate-deep);
+  stroke: var(--p-slate-deep);
+}
+.ov-knone {
+  color: var(--p-border-strong);
+  stroke: var(--p-border-strong);
+}
+.graph-wrap .cy.overview {
+  position: relative;
+}
+.ov-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.ov-ground,
+.ov-hit {
+  fill: transparent;
+}
+.ov-line {
+  stroke: var(--p-graph-edge);
+  stroke-linecap: round;
+  opacity: 0.38;
+}
+.ov-cross {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  opacity: 0.6;
+}
+/* The overview of one part draws every line between two of its groups:
+   quiet until the part at one end is under the pointer. */
+.ov-between {
+  stroke: var(--p-graph-edge);
+  opacity: 0.45;
+  fill: none;
+}
+.ov-between-on {
+  stroke: var(--accent);
+  opacity: 0.75;
+}
+.ov-cross-hit {
+  stroke: transparent;
+  fill: none;
+  cursor: pointer;
+}
+.ov-part,
+.ov-anchor {
+  cursor: pointer;
+  outline: none;
+}
+.ov-mark {
+  stroke: var(--p-graph-node-border);
+  stroke-width: 1.5;
+}
+.ov-anchor .ov-mark {
+  stroke-width: 3;
+}
+.ov-smaller_groups .ov-mark,
+.ov-ungrouped .ov-mark {
+  stroke-dasharray: 4 3;
+}
+.ov-band {
+  fill: none;
+  stroke-width: 3;
+}
+.ov-caption {
+  fill: var(--text);
+  font-family: inherit;
+  /* A halo in the canvas colour keeps a caption readable over a line. */
+  paint-order: stroke;
+  stroke: var(--surface);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+.ov-count {
+  fill: var(--muted);
+}
+/* A written title: text a model composed, set apart from every
+   label that names a subject. */
+.ov-title,
+.gpanel h2.ov-title-head {
+  font-style: italic;
+}
+.ov-caption-line {
+  margin: -0.2rem 0 0.4rem;
+}
+.ov-title-claims summary {
+  cursor: pointer;
+}
+.ov-anchor-name {
+  font-weight: 600;
+}
+.ov-part:hover .ov-mark,
+.ov-part:focus-visible .ov-mark,
+.ov-anchor:focus-visible .ov-mark,
+.ov-part.ov-picked .ov-mark {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+.ov-dim {
+  opacity: 0.22;
+}
+
+/* The store's nearest subjects for a subjectless belief, as buttons under its
+   claim: lighter than the belief's own gestures, and left-aligned
+   so a long subject name reads as a line. */
+.gestures.nearby-subjects {
+  margin-top: 8px;
+}
+.gesture.nearby-subject {
+  flex: 0 1 auto;
+  padding: 6px 10px;
+  font-size: 0.82rem;
+  font-weight: 500;
+  text-align: left;
+  background: transparent;
+}
+/* The line a source card folds its beliefs with no suggestion under. */
+.gesture.others-fold {
+  display: block;
+  width: 100%;
+  margin-top: 12px;
+  text-align: left;
+  font-weight: 500;
+  background: transparent;
+}
+.gesture.others-fold::before {
+  content: "▸ ";
+}
+.gesture.others-fold[aria-expanded="true"]::before {
+  content: "▾ ";
+}
+
+/* "Copy key" under the settings token field: a small control, not a full-width row button. */
+.btn.copy-key {
+  flex: none;
+  display: block;
+  margin-top: 8px;
+  padding: 8px 14px;
+  font-size: 0.9rem;
 }

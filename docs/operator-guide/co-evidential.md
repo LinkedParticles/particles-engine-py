@@ -33,9 +33,9 @@ The workflow has three gears:
 
 | Command | What it does | Cost |
 |---|---|---|
-| `links suggest --subject "<name>"` | List candidate pairs for one Subject. No LLM, no mutation. | Free |
-| `links suggest --all --llm-judge` | For every Subject, batch the candidate cluster to the LLM and label each pair `PARAPHRASE` / `DISTINCT` / `UNSURE`. No mutation. | ~cents per Subject |
-| `links suggest --all --llm-judge --apply --yes` | Same, then auto-link every `PARAPHRASE` pair. `DISTINCT` / `UNSURE` are reported but never linked. | ~cents per Subject |
+| `links suggest --subject "<name>"` | List candidate pairs with a claim linked to one Subject. No LLM, no mutation. | Free |
+| `links suggest --all --llm-judge` | Batch the candidate pairs to the LLM and label each pair `PARAPHRASE` / `DISTINCT` / `UNSURE`. No mutation. | ~cents per Subject |
+| `links suggest --all --llm-judge --apply --yes` | Same, then auto-link every `PARAPHRASE` pair whose claims share a Subject. `DISTINCT` / `UNSURE` are reported but never linked. | ~cents per Subject |
 
 ### Start narrow
 
@@ -77,6 +77,43 @@ The `--yes` is required because `--apply` refuses to link more than
 `links_suggest.apply_confirm_threshold` pairs (default 10) without
 explicit confirmation, a guard so a stray invocation can't link
 thousands at once.
+
+## Pairs across Subjects
+
+Extraction can file one claim under different Subjects. "The particles
+database is located at …/particles.db" was found eight times on one store,
+linked to `Jeff`, `particles.db`, `particles-engine-py` and the path itself. A scan
+that compares claims only within a Subject never puts two of those copies side
+by side.
+
+`links suggest` therefore compares every eligible claim with every other,
+whatever its Subjects.
+The rules that make a pair a candidate are unchanged: the similarity floor,
+not already linked, the same stance holder, and not a generic statement beside
+an instance. Each pair is reported once, under the first Subject its two
+claims share. A pair whose claims share no Subject is reported in a final
+group with no Subject and carries `cross_subject: true`; `--subject X` keeps
+the pairs with at least one claim linked to X.
+
+Two things treat these pairs differently:
+
+- **`--apply` does not link them.** A pair that shares no Subject reaches a
+  curator through a duplicate card only, so `--apply` does not send it to the
+  judge either. The report says how many such pairs it left. `--llm-judge`
+  alone judges them like any other pair. The same holds
+  for `links dedup --reread` and for the automatic links of restatements from
+  another source, whose admissions were measured on pairs that share a
+  Subject.
+- **The curation card names every Subject.** A duplicate card lists the
+  Subjects its pairs were found under first, then every other Subject a member
+  is linked to, and its line says when the claims were filed under different
+  subjects. `particles curate` prints how many groups join such claims.
+
+A curator's merge links the claims and changes no claim's Subjects. Whether two
+Subjects are one entity is decided on the Subject merge surface, not here.
+
+`links_suggest.cross_subject: false` restores the per-Subject scan. It is an
+off switch, not a tuning knob.
 
 ## Exact duplicates: `links dedup`
 
@@ -289,6 +326,41 @@ recorded-spend line in `particles quality` and the digest counts it.
 dropping only the merge's own `REREAD_DUPLICATE` links. Unlike an identical-text
 merge, a reverted re-read pair is never merged again by the next `--apply`.
 
+## Restatements from another source: automatic links
+
+When a new session, file or page states a fact the store already holds in
+other words, extraction writes a second belief. Where you have admitted the
+duplicate judge for a similarity band, the engine links such a pair on its
+own: right after each snapshot is extracted (for that snapshot's new claims),
+and in the nightly consolidation pass `restated_links` (for the pairs already
+stored). Both beliefs stay active, and an answer shows the pair once. A link
+the judge made adds no confidence to the pair's merged value, so two sources
+that may be copies of one another never read as two observations.
+
+A pair is put to the judge only when it is one the duplicate cards would
+carry, its two claims come from two different sources, its cosine is in an
+admitted band, and nothing stands between them: no open conflict, no recorded
+contradiction, no split or dismiss you made on a card, no link you removed,
+and (on a rescoped store) no difference in which projects can see each claim.
+A pair whose claims name different version numbers, paths or other
+identifiers is never asked. A claim makes at most one link a run, and a claim
+joining an existing group is also checked against the group's representative
+claim, so a chain of near matches cannot pull an unrelated claim in.
+
+**Admission.** Nothing is asked or linked until you set
+`links_suggest.cross_source.admitted`, and only after your labels of that
+band's `SAME` verdicts on pairs from two different sources clear the bar: at
+least 100 labels with a Wilson lower bound of 0.95.
+`scripts/measure_cross_source_duplicates.py` draws the sample from a copy of
+the store and asks the judge; `scripts/reread_label.py` walks the sheet it
+writes. The admission is tied to the judge's prompt
+(`links_suggest.cross_source.admitted_stamp`): after a prompt change nothing
+is linked until the band is labelled again.
+
+**Undo.** Each link is a `RELATION_ADDED` event with `created_by LLM_JUDGE`
+and a run id. `particles links remove <a> <b>` removes one, and a pair whose
+link you removed is never linked again automatically.
+
 ## Tuning
 
 All knobs live under `links_suggest` in `config.yaml`
@@ -297,13 +369,21 @@ All knobs live under `links_suggest` in `config.yaml`
 | Key | Default | Effect |
 |---|---|---|
 | `candidate_threshold` | `0.92` | Cosine-similarity floor for proposing a pair. Higher = fewer, more obvious candidates. |
-| `max_cluster_size` | `50` | Per-Subject candidate clusters larger than this fan out across multiple LLM calls; a transitive cluster is never split. Fan-out emits a `WARNING` in the report. |
+| `max_cluster_size` | `50` | Candidate clusters larger than this fan out across multiple LLM calls; a transitive cluster is never split. Fan-out emits a `WARNING` in the report. |
 | `apply_confirm_threshold` | `10` | `--apply` over this many pairs needs `--yes`. |
+| `cross_subject` | `true` | Compare claims whatever their Subjects. `false` restores the per-Subject scan. |
+| `min_threshold` | `0.5` | The lowest `threshold` a request may pass. A lower one is refused (HTTP 422), because the store-wide scan would return most pairs in the store. |
+| `max_pairs` | `250000` | The scan stops once it has found this many similar pairs, and the report says so. |
+| `max_judged_pairs` | `10000` | The most pairs one request sends to the LLM judge. Pairs that share a Subject go first; the rest keep no verdict, and the report says how many. |
 | `auto_merge.enabled` | `false` | Permits `links dedup --apply` to write. Off by default, permanently; a stock install never auto-mutates a store. |
 | `auto_merge.max_per_run` | `500` | Cap on **groups** merged per `links dedup --apply` run. A capped run discloses the remainder. |
 | `reread.admitted` | `none` | Similarity strata on which `links dedup --reread --apply` may merge: `none`, `high` (0.97 and above) or `all`. Set it only after your labels clear the bar. |
 | `reread.max_judged` | `2000` | Questions one `--reread --judge` run may ask. A capped run says how many remain. |
-| `reread.judge_batch` | `25` | Pairs per duplicate-judge call. |
+| `reread.judge_batch` | `25` | Pairs per duplicate-judge call (also used by the automatic links). |
+| `cross_source.admitted` | `none` | Similarity bands in which restatements from another source are linked automatically: `none`, `high` (0.97 and above) or `all`. Set it only after your labels clear the bar. |
+| `cross_source.admitted_stamp` | the measured judge | The judge prompt the admission was measured on; a different prompt links nothing. |
+| `cross_source.max_per_snapshot` | `25` | Judge questions one snapshot's extraction may ask; the rest wait for the nightly pass. |
+| `cross_source.max_per_run` | `500` | Judge questions one nightly pass may ask. A capped pass says how many remain. |
 
 !!! note "Renamed config key"
 
@@ -328,17 +408,18 @@ All knobs live under `links_suggest` in `config.yaml`
 
 ## What's deferred
 
-- **Cross-Subject candidates.** Today's similarity scan is per-Subject;
-  a property of one Subject that paraphrases a property of another is not
-  surfaced. That needs its own ADR.
+- **Linking pairs across Subjects automatically.** A pair whose claims share
+  no Subject reaches a curation card only. A band of them is linked
+  automatically once owner labels of that population clear the admission bar.
 - **AUTO_CLUSTER_V1.** Full transitive-closure clustering with persisted
   cluster IDs (§ Deferred)
   layers on top of this verb; `--apply` today is pair-wise, not
   cluster-wise.
 - **Auto-merging *near* duplicates in general.** `links dedup` handles exact
-  identity, and `--reread` handles one population: two readings of one
-  append-only passage. Anything wider needs the LLM judge's own precision
-  measured against a hand-labelled sample of that population
+  identity, `--reread` handles two readings of one append-only passage, and
+  the automatic links handle restatements from another source in the bands
+  you admit. Anything wider needs the LLM judge's own precision measured
+  against a hand-labelled sample of that population
   (§ Deferred).
 - **Ambiguous-home orphans.** When an identical-content group offers subject-less
   copies more than one candidate Subject, `links dedup` declines to guess and

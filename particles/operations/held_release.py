@@ -99,11 +99,11 @@ from particles.ingest.subject_resolver import load_speaker_key
 from particles.ingest.update_supersession import SpeakerKey, SubjectIndex, particle_subject_ids
 from particles.llm.breaker import llm_circuit_open
 from particles.operations._quarantine import restore_held_claim
+from particles.operations.lineage import successor_of
 from particles.operations.lint.open_inconsistency import latest_held_examinations
 from particles.store.event_store import (
     EventRefKind,
     OperatorEventType,
-    list_events,
     record_event,
 )
 from particles.store.particle_store import (
@@ -111,7 +111,6 @@ from particles.store.particle_store import (
     get_particle,
     get_particles_by_ids,
     get_retired_at,
-    get_superseding_particle,
     update_particle_status,
 )
 
@@ -296,24 +295,12 @@ async def _due(session: AsyncSession, queue: Sequence[_Held]) -> tuple[list[_Hel
 async def retired_by(session: AsyncSession, partner: Particle) -> str | None:
     """The claim that retired ``partner``, when one is on record.
 
-    The ``UPDATE_SUPERSESSION`` event first, since a winner's ``supersedes``
-    holds one id and a second claim it retired is named only there; else the
-    claim whose ``supersedes`` names the partner. A document-sweep retirement
-    names none.
+    The one lineage lookup: the claim whose ``supersedes`` names the
+    partner, else the event that retired it (an update's winner, a document
+    sweep's winner, a merge's survivor).
     """
-    for event in await list_events(
-        session,
-        ref_kind=EventRefKind.PARTICLE,
-        ref_id=partner.id,
-        event_type=OperatorEventType.UPDATE_SUPERSESSION,
-        limit=20,
-    ):
-        payload = event.payload or {}
-        winner = payload.get("winner_id")
-        if payload.get("retired_id") == partner.id and isinstance(winner, str) and winner:
-            return winner
-    successor = await get_superseding_particle(session, partner.id)
-    return successor.id if successor is not None else None
+    lineage = await successor_of(session, partner.id)
+    return lineage.first if lineage is not None else None
 
 
 # ---------------------------------------------------------------------------

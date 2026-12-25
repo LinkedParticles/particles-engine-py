@@ -27,18 +27,19 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable
-from datetime import UTC, datetime
+from collections.abc import Callable, Collection, Mapping
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.config import CurationConfig, get_config, resolve_config_relative_path
 from particles.core.schema import JudgeVerdictKind
+from particles.operations.utility_exposure import exposure_recorders
 from particles.store.particle_store import (
     count_active_dependents,
-    get_active_particles,
-    get_particles_by_ids,
+    get_asserted_at,
 )
+from particles.store.session_exposure_store import exposure_counts_since
 from particles.store.utility_store import get_reinforcement_scores
 
 from .cards import CardKind, CurationCard
@@ -78,26 +79,44 @@ def stakes_of(
     reinforcement: dict[str, float],
     dependents: dict[str, int],
     cfg: CurationConfig,
+    exposure: Mapping[str, int] | None = None,
 ) -> float:
     """How much a card's beliefs are relied on, in ``[floor, 1]``.
 
-    The max over the card's beliefs of the larger of normalized use and
-    normalized dependents, lifted by ``floor``. A card naming no belief takes
-    ``floor``: nothing is relied on through it, and it keeps its last place.
+    The max over the card's beliefs of the largest of normalized use,
+    normalized dependents and normalized exposure, lifted by
+    ``floor``. ``exposure`` maps a belief to the distinct sessions shown or
+    served it inside the window; absent, or with exposure switched off, the
+    score is unchanged. A card naming no belief takes ``floor``:
+    nothing is relied on through it, and it keeps its last place.
     """
     stakes = cfg.stakes
     use_cap = math.log1p(stakes.use_norm_cap)
+    seen = exposure or {}
     reliance = max(
         (
             max(
                 min(1.0, math.log1p(reinforcement.get(pid, 0.0)) / use_cap),
                 _dep_norm(dependents.get(pid, 0), cfg),
+                exposure_norm(seen.get(pid, 0), cfg),
             )
             for pid in particle_ids
         ),
         default=0.0,
     )
     return stakes.floor + (1.0 - stakes.floor) * reliance
+
+
+def exposure_norm(sessions: int, cfg: CurationConfig) -> float:
+    """Exposure as reliance, in ``[0, 1]``.
+
+    0 below ``min_exposures``; above it ``ln(1+n) / ln(1+exposure_norm_cap)``,
+    capped at 1, the curve use takes.
+    """
+    exp = cfg.stakes.exposure
+    if not exp.enabled or sessions < exp.min_exposures:
+        return 0.0
+    return min(1.0, math.log1p(sessions) / math.log1p(exp.exposure_norm_cap))
 
 
 def _dep_norm(count: int, cfg: CurationConfig) -> float:
@@ -157,12 +176,12 @@ async def score_cards(
     # exactly the regression the move fixes.
     await register_projection_manifests(session, cfg)
 
-    all_ids = {pid for c in cards for pid in c.particle_ids}
+    all_ids = {pid for c in cards for pid in _scored_ids(c)}
     dependents = await count_active_dependents(session, all_ids)
     contested = contested_ids_from(cards) if contested_ids is None else contested_ids
-    asserted_at = {
-        p.id: p.asserted_at for p in await get_active_particles(session) if p.id in all_ids
-    }
+    # Two columns for the scored ids, never every ACTIVE claim as a model:
+    # that load held 1.5 GB on a 113,000-claim store, twice a census night.
+    asserted_at = await get_asserted_at(session, all_ids, active_only=True)
     # A conflict card's members may be demoted; its signals take
     # the max over every member, so their ages are read too. Their use and
     # dependents need no extra read: ``all_ids`` already covers them.
@@ -175,8 +194,7 @@ async def score_cards(
     }
     retired = sorted(conflict_ids - asserted_at.keys())
     if retired:
-        for pid, p in (await get_particles_by_ids(session, retired)).items():
-            asserted_at[pid] = p.asserted_at
+        asserted_at.update(await get_asserted_at(session, retired))
     # use is read under the local store's base utility rule. The
     # queue is the store owner's own work list, so no adopted lens overlays it.
     reinforcement = (
@@ -186,17 +204,25 @@ async def score_cards(
         if cfg.stakes.enabled
         else {}
     )
+    # exposure is read once for the card set, beside use, from the
+    # trusted session-start rows and the served-belief index.
+    exposure = (
+        await exposure_sessions(session, all_ids, cfg)
+        if cfg.stakes.enabled and cfg.stakes.exposure.enabled
+        else {}
+    )
 
     now = datetime.now(UTC)
     for card in cards:
-        dep = max((dependents.get(pid, 0) for pid in card.particle_ids), default=0)
+        ids = _scored_ids(card)
+        dep = max((dependents.get(pid, 0) for pid in ids), default=0)
         dep_norm = _dep_norm(dep, cfg)
 
-        is_contested = 1.0 if any(pid in contested for pid in card.particle_ids) else 0.0
+        is_contested = 1.0 if any(pid in contested for pid in ids) else 0.0
 
         ages = [
             (now - _as_utc(asserted_at[pid])).total_seconds() / 86400.0
-            for pid in card.particle_ids
+            for pid in ids
             if pid in asserted_at
         ]
         age_days = max(ages) if ages else 0.0
@@ -208,14 +234,19 @@ async def score_cards(
             + w.staleness_age * age_norm
             + w.projection_blocking * _projection_blocking(card)
         )
+        base = cfg.stakes.base
+        if card.kind is CardKind.STRANDED_REGION and card.region is not None:
+            # a stitch card's base reads its region's size, a
+            # fact about its own beliefs, normalised as dependents are.
+            base += _dep_norm(card.region.beliefs, cfg)
         # the sum above is the card's urgency; scale it, plus a base,
         # by how much the card's beliefs are relied on.
         # A conflict card whose members are all demoted is no exception: their
         # utility events and dependents stay readable, so it takes the
         # reliance they recorded.
         if cfg.stakes.enabled:
-            stakes = stakes_of(card.particle_ids, reinforcement, dependents, cfg)
-            score = stakes * (cfg.stakes.base + score)
+            stakes = stakes_of(ids, reinforcement, dependents, cfg, exposure)
+            score = stakes * (base + score)
 
         # demote a DUPLICATE_PAIR card the LLM judge cleared as DISTINCT
         # (not the same claim) so it sinks toward the bottom — informed by the
@@ -231,6 +262,31 @@ async def score_cards(
             score *= cfg.duplicate_distinct_demotion
 
         card.leverage = round(score, 6)
+        # the reach rule reads this beside the two live reads.
+        card.built_on = dep > 0
+
+
+async def exposure_sessions(
+    session: AsyncSession, particle_ids: Collection[str], cfg: CurationConfig
+) -> dict[str, int]:
+    """Distinct exposing sessions per belief inside the reach window."""
+    cutoff = datetime.now(UTC) - timedelta(days=cfg.reach.window_days)
+    found = await exposure_counts_since(
+        session, cutoff, recorders=exposure_recorders(), particle_ids=particle_ids
+    )
+    return {pid: e.sessions for pid, e in found.items()}
+
+
+def _scored_ids(card: CurationCard) -> list[str]:
+    """The beliefs a card's leverage reads.
+
+    A ``retracted_restatement`` card is ranked as a single-belief card, by
+    its ACTIVE copy: the retracted claim it restates is the
+    evidence, not the belief at stake.
+    """
+    if card.kind is CardKind.RETRACTED_RESTATEMENT:
+        return card.particle_ids[:1]
+    return card.particle_ids
 
 
 async def register_projection_manifests(session: AsyncSession, cfg: CurationConfig) -> None:
@@ -258,7 +314,7 @@ async def register_projection_manifests(session: AsyncSession, cfg: CurationConf
             log.warning("curation: projection manifest %s not found; skipping", path)
             continue
         try:
-            manifest = load_manifest(path)
+            manifest = load_manifest(path, max_bytes=get_config().graph.manifest_max_bytes)
             required |= await required_particle_ids(session, manifest)
         except Exception as exc:  # noqa: BLE001 — a bad manifest must not break curation
             log.warning("curation: could not load projection manifest %s: %s", path, exc)

@@ -37,6 +37,18 @@ def _short_id(particle_id: str) -> str:
 # 2026-10-27-1, G31).
 _CITATION_RE = re.compile(r"\[\^p-([0-9a-fA-F]{8})\]", re.I)
 
+_CITABLE_ID_RE = re.compile(r"[0-9a-f]{8}", re.IGNORECASE)
+
+
+def is_citable_id(short_id: str) -> bool:
+    """Whether a ``[^p-…]`` citation can name ``short_id``: eight hex characters.
+
+    Every id this SDK mints is. A restored bundle chooses its own ids, and one
+    that is free text must reach no prompt as an instruction.
+    """
+    return _CITABLE_ID_RE.fullmatch(short_id) is not None
+
+
 # Inline footnote *definition* pattern — the lines the LLM keeps emitting
 # despite the prompt forbidding it. Pandoc footnote definitions are a
 # line starting with ``[^id]:`` plus optional indented continuation

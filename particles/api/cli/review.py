@@ -257,7 +257,7 @@ async def _author_for_particle(
     if particle is None:
         return (None, None)
     from particles.core.schema import ProvenanceRefType
-    from particles.corpus.store import get_snapshot
+    from particles.corpus.store import get_ref_snapshot
 
     src = next(
         (r for r in particle.provenance if r.type == ProvenanceRefType.SOURCE),
@@ -265,7 +265,7 @@ async def _author_for_particle(
     )
     if src is None or src.snapshot_id is None:
         return (None, None)
-    snap = await get_snapshot(session, src.snapshot_id)
+    snap = await get_ref_snapshot(session, src)
     if snap is None:
         return (None, None)
     return (snap.author_id, snap.author_role)

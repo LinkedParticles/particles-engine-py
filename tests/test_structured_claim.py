@@ -34,6 +34,7 @@ from particles.core.schema import (
     TermKind,
     UncertaintyNature,
 )
+from particles.extraction.components import assemble_prompt
 from particles.extraction.structure import (
     STRUCTURIZER_ID,
     STRUCTURIZER_VERSION,
@@ -464,13 +465,17 @@ class TestPromptGating:
     def test_disabled_prompt_is_byte_identical(self) -> None:
         """Disabling the feature is fully inert, as for every other gated field."""
         from particles.extraction.general import (
-            _build_extract_prompt,
             _extraction_response_schema,
+            extract_prompt_components,
         )
 
-        off = _build_extract_prompt(scope_enabled=False, modality_enabled=False)
-        on = _build_extract_prompt(
-            scope_enabled=False, modality_enabled=False, structure_enabled=True
+        off = assemble_prompt(
+            extract_prompt_components(scope_enabled=False, modality_enabled=False)
+        )
+        on = assemble_prompt(
+            extract_prompt_components(
+                scope_enabled=False, modality_enabled=False, structure_enabled=True
+            )
         )
         assert on != off
         assert "structured_claim" in on

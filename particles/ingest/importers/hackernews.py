@@ -21,12 +21,14 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.config import get_config
+from particles.corpus.fetch import FetchedSource
 from particles.extraction.hackernews import (
     SOURCE_TYPE,
     _fetch_thread,
     _get_story,
     _parse_item_id,
 )
+from particles.ingest.importers._author import author_id_for
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +68,7 @@ class HackerNewsImporter:
             return None
         return url
 
-    async def refetch(self, uri_r: str) -> bytes:
+    async def refetch(self, uri_r: str) -> FetchedSource:
         """Fetch the thread again for ``particles corpus refresh``.
 
         The URI-R is the HN item page, while the stored blob is the story and
@@ -75,7 +77,7 @@ class HackerNewsImporter:
         item_id = _parse_item_id(uri_r)
         if item_id is None:
             raise ValueError(f"Not a recognised Hacker News URL: {uri_r}")
-        return _serialise(await _fetch_payload(item_id))
+        return _read_payload(await _fetch_payload(item_id))
 
     async def deposit(
         self,
@@ -95,26 +97,17 @@ class HackerNewsImporter:
         # the corpus by URL paste from their browser, not from the API.
         canonical = f"https://news.ycombinator.com/item?id={item_id}"
         payload = await _fetch_payload(item_id)
-        content = _serialise(payload)
+        fetched = _read_payload(payload)
+        content = fetched.content
         content_hash = sha256(content)
         archive_path = save_blob(content, content_hash)
-
-        # Extract author + published timestamp from the story object for
-        # Snapshot stamping.
-        story = payload["story"]
-        raw_author = story.get("by") or ""
-        author_id: str | None = f"hn:{raw_author}" if raw_author else None
-        published: datetime | None = None
-        ts = story.get("time")
-        if isinstance(ts, (int, float)):
-            published = datetime.fromtimestamp(float(ts), tz=UTC)
 
         log.info(
             "Deposited Hacker News thread %s (%d bytes, author=%s, published=%s, comments=%d)",
             canonical,
             len(content),
-            author_id,
-            published,
+            fetched.author_id,
+            fetched.content_published_at,
             len(payload["comments"]),
         )
         return await write_entry_and_snapshot(
@@ -129,8 +122,8 @@ class HackerNewsImporter:
             deposited_by=deposited_by,
             tags=tags,
             warc_record_type=WarcRecordType.RESPONSE,
-            author_id=author_id,
-            content_published_at=published,
+            author_id=fetched.author_id,
+            content_published_at=fetched.content_published_at,
         )
 
 
@@ -140,6 +133,17 @@ async def _fetch_payload(item_id: int) -> dict[str, Any]:
 
     async with particles_client() as client:
         return await _fetch_thread(client, item_id, get_config().hackernews.max_comments)
+
+
+def _read_payload(payload: dict[str, Any]) -> FetchedSource:
+    """The stored bytes, with the story's author and time."""
+    story = payload["story"]
+    author_id = author_id_for("hn", story.get("by"))
+    published: datetime | None = None
+    ts = story.get("time")
+    if isinstance(ts, (int, float)):
+        published = datetime.fromtimestamp(float(ts), tz=UTC)
+    return FetchedSource(_serialise(payload), author_id, published)
 
 
 def _serialise(payload: dict[str, Any]) -> bytes:

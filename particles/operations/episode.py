@@ -4,35 +4,46 @@
 
 """The episode reading, in shadow: gather, count, regenerate, sample (stage 1).
 
-Four Engine halves around the pure :mod:`particles.core.episode`:
+Five Engine halves around the pure :mod:`particles.core.episode`:
 
 * :func:`asked_claims` gathers what the episode ladder reads about each claim
   every source of which is a session type (``curation.session_source_types``)
   and settles the ladder, reporting each run to the open rung tally so a
   ``CONSOLIDATION_RUN`` counts verdicts per rung.
-* :func:`shadow_for_cards` counts what the fold would withhold on a card list.
-  A curation build records it beside its cards; nothing is withheld.
+* :func:`shadow_for_cards` counts what the fold would withhold on a card list,
+  and what each rung reads ``SESSION_BOUND`` among the members of its
+  subjectless cards (stage 1). A curation build records it beside
+  its cards; no pair card is withheld.
+* :func:`subject_cards_left_out` is the one use the reading has: the
+  subjectless claims an admitted stamp reads ``SESSION_BOUND``, which the
+  build leaves out of the cards that ask for a subject.
 * :func:`regenerate_episode` is ``particles episode``: it reads stored claims,
   several of one source per call, each beside its source passage, and writes
   the reading through :func:`~particles.store.episode_store.set_episode_reading`.
 * :func:`write_sheet` writes the owner's labelling sheet: a seeded
   random sample of the cards each entry would withhold, both claims with their
   passages, plus a sample of ``STANDING`` readings for recall.
+* :func:`write_subjectless_sheet` writes the sheet for the subjectless claims:
+  per rung stamp, a seeded random sample of the claims it reads
+  ``SESSION_BOUND``, one claim per row, in the CSV form ``particles labels
+  record --question episode`` reads.
 
 No reading feeds a write, a rank or a confidence: the ``episode`` verdict is a
-premise of no other question.
+premise of no other question. Leaving a claim out of a card
+withholds a curation question and changes nothing stored.
 """
 
 from __future__ import annotations
 
 import asyncio
+import csv
 import dataclasses
 import json
 import logging
 import random
 import time
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -41,6 +52,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from particles.config import get_config
 from particles.core.episode import (
     OPERATOR_RULE,
+    SUBJECTLESS_KINDS,
     WITHHELD_KINDS,
     CardSides,
     EpisodeClaim,
@@ -48,12 +60,16 @@ from particles.core.episode import (
     EpisodeShadow,
     episode_shadow,
     fold_entry,
+    left_out_of_subject_cards,
+    session_bound_stamps,
     stamp_for,
+    subjectless_shadow,
 )
 from particles.core.ladders import episode_ladder
 from particles.core.rung_ladder import EpisodeVerdict, QuestionKind, settle
 from particles.corpus.deposit import load_blob
-from particles.corpus.store import get_snapshot
+from particles.corpus.store import get_entry_snapshot
+from particles.extraction.convert import off_loop
 from particles.extraction.episode import (
     EpisodeItem,
     EpisodeReply,
@@ -65,6 +81,7 @@ from particles.extraction.general import episode_extractor_stamp
 from particles.ingest.ladder_shell import report_settled
 from particles.ingest.source_passage import extractor_view_text, locate_passage
 from particles.llm import fenced_prompt
+from particles.render.escape import csv_row
 from particles.store.curation_snapshot_store import latest_snapshot
 from particles.store.episode_store import (
     EpisodeRow,
@@ -79,12 +96,18 @@ __all__ = [
     "EpisodeRegenSummary",
     "Reader",
     "SheetSummary",
+    "SubjectlessSheetSummary",
     "asked_claims",
     "latest_cards",
     "regenerate_episode",
     "shadow_for_cards",
+    "subject_cards_left_out",
     "write_sheet",
+    "write_subjectless_sheet",
 ]
+
+#: The scopes ``particles episode`` reads.
+SCOPES: tuple[str, ...] = ("cards", "subjectless", "all")
 
 #: The reader seam: several claims of one source in, one reply out.
 Reader = Callable[[Sequence[EpisodeItem]], Awaitable[EpisodeReply | None]]
@@ -117,8 +140,18 @@ async def asked_claims(
 
 
 async def _asked(
-    session: AsyncSession, particle_ids: Iterable[str] | None
+    session: AsyncSession,
+    particle_ids: Iterable[str] | None,
+    *,
+    tallied: Collection[str] | None = None,
 ) -> tuple[dict[str, EpisodeClaim], dict[str, EpisodeRow]]:
+    """Settle the ladder of every asked claim; ``tallied`` limits the rung tally.
+
+    ``None`` reports every run to the open rung tally. A collection reports
+    only the claims in it, so a count that reads more claims than a run
+    record has counted before leaves that record's per-rung figures as they
+    were.
+    """
     rows, credited = await _asked_rows(session, particle_ids)
     out: dict[str, EpisodeClaim] = {}
     for row in rows:
@@ -130,19 +163,80 @@ async def _asked(
             reading=row.reading,
         )
         settled = settle(episode_ladder(row.reading), item)
-        report_settled(QuestionKind.EPISODE, settled)
+        if tallied is None or row.particle_id in tallied:
+            report_settled(QuestionKind.EPISODE, settled)
         out[row.particle_id] = EpisodeClaim(row.particle_id, row.entries, settled)
     return out, {r.particle_id: r for r in rows}
 
 
+async def subject_cards_left_out(
+    session: AsyncSession, particle_ids: Collection[str], *, suggested: Iterable[str] = ()
+) -> list[str]:
+    """The claims among ``particle_ids`` no subject card asks about, sorted.
+
+    A claim is left out when a stamp listed in
+    ``curation.episode.subject_admitted`` reads it ``SESSION_BOUND`` and it
+    carries no suggested subject (``suggested``). The ladder runs here, over
+    the store as it is: a claim credited or asserted since its reading was
+    written settles ``STANDING`` first, and a claim with any source outside
+    ``curation.session_source_types`` is never asked. With the setting empty
+    nothing is read and nothing is left out. Nothing is written, and no run
+    is reported to the rung tally: the shadow count reports the cards.
+    """
+    admitted = get_config().curation.episode.subject_admitted
+    if not admitted or not particle_ids:
+        return []
+    claims, _ = await _asked(session, particle_ids, tallied=())
+    return sorted(left_out_of_subject_cards(particle_ids, suggested, claims, admitted))
+
+
 async def shadow_for_cards(
-    session: AsyncSession, cards: Iterable[tuple[str, Sequence[str]]]
+    session: AsyncSession,
+    cards: Iterable[tuple[str, Sequence[str]]],
+    *,
+    suggested: Iterable[str] = (),
+    left_out: int = 0,
 ) -> EpisodeShadow:
-    """What the fold would withhold among ``cards`` (``(kind, particle_ids)``), in shadow."""
-    sides = [CardSides(kind, tuple(ids)) for kind, ids in cards if kind in WITHHELD_KINDS and ids]
-    ids = {pid for card in sides for pid in card.particle_ids}
-    claims = await asked_claims(session, ids) if ids else {}
-    return episode_shadow(sides, claims, get_config().curation.episode.admitted)
+    """What the fold would withhold among ``cards`` (``(kind, particle_ids)``), in shadow.
+
+    When ``cards`` holds subjectless cards, the result also counts, per rung
+    stamp, the members each rung reads ``SESSION_BOUND`` (stage 1);
+    ``suggested`` names the members that carry a suggested subject, and
+    ``left_out`` is how many claims the build left out of those cards under an
+    admitted stamp, recorded beside the count. The
+    ladder runs once per claim, over the store as it is: the use ledger and
+    the claim's assertion first, the stored reading last. Only the pair
+    cards' sides are reported to the open rung tally.
+    """
+    card_list = [(kind, tuple(ids)) for kind, ids in cards if ids]
+    sides = [CardSides(kind, ids) for kind, ids in card_list if kind in WITHHELD_KINDS]
+    pair_ids = {pid for card in sides for pid in card.particle_ids}
+    members = {pid for kind, ids in card_list if kind in SUBJECTLESS_KINDS for pid in ids}
+    wanted = pair_ids | members
+    # The run record's per-rung tally stays the pair cards' sides, as before
+    # the subjectless count: that count is carried in its own block.
+    claims, rows = await _asked(session, wanted, tallied=pair_ids) if wanted else ({}, {})
+    shadow = episode_shadow(
+        sides,
+        {pid: claim for pid, claim in claims.items() if pid in pair_ids},
+        get_config().curation.episode.admitted,
+    )
+    if not members and not left_out:
+        return shadow
+    unread = {pid for pid, row in rows.items() if row.reading is None}
+    block = subjectless_shadow(members, suggested, claims, unread)
+    return dataclasses.replace(shadow, subjectless=dataclasses.replace(block, left_out=left_out))
+
+
+async def _subjectless_ids(session: AsyncSession) -> list[str]:
+    """The ACTIVE claims that owe a subject and have none: lint's ``NO_SUBJECT`` population."""
+    # Deferred import, a cycle break (AGENTS.md § Deferred imports case 1):
+    # the lint package imports the curation package, whose snapshot module
+    # imports this one.
+    from particles.operations.lint.coverage import _check_no_subject_claims
+
+    findings = await _check_no_subject_claims(session)
+    return [f.particle_id for f in findings if f.particle_id is not None]
 
 
 async def latest_cards(session: AsyncSession) -> list[tuple[str, list[str]]]:
@@ -192,10 +286,12 @@ class _PassageCache:
             return None
         if snapshot_id not in self._texts:
             text: str | None = None
-            snapshot = await get_snapshot(self._session, snapshot_id)
+            snapshot = await get_entry_snapshot(self._session, entry_id, snapshot_id)
             if snapshot is not None:
                 try:
-                    text = extractor_view_text(load_blob(snapshot.content_hash), source_type)
+                    text = await off_loop(
+                        extractor_view_text, load_blob(snapshot.content_hash), source_type
+                    )
                 except (OSError, ValueError) as exc:
                     # A passage is a reading aid: a claim whose source cannot
                     # be read is read without one, never the run's end.
@@ -356,7 +452,13 @@ async def regenerate_episode(
 
     ``scope`` is ``cards`` (the sides of the newest collection's pair cards,
     the population the fold acts on; the cheapest run that answers the
-    admission question) or ``all`` (every asked ACTIVE claim). A reading is
+    admission question), ``subjectless`` (the claims that owe a subject and
+    have none, including a claim a source dismissal has taken off its card,
+    which a curation build's count of card members leaves out) or ``all``
+    (every asked ACTIVE claim). Under ``subjectless``
+    only a claim with no stored reading is read, so a reading the owner has
+    labelled under its stamp is never replaced by one under another;
+    ``restamp`` still rewrites. Otherwise a reading is
     stale when its stamp is neither the current extractor's, the current
     regeneration's, nor an admitted one, so a prompt edit never resets what is
     admitted; ``restamp`` rewrites every reading but an
@@ -364,7 +466,7 @@ async def regenerate_episode(
     no verdict for keeps what it had. Commits as it goes.
 
     Args:
-        scope: ``cards`` or ``all``.
+        scope: ``cards``, ``subjectless`` or ``all``.
         limit: cap on claims read this run; defaults to
             ``curation.episode.batch_limit``, and 0 means the whole backlog.
         rate_limit_per_minute: max reader calls per minute; defaults to
@@ -374,8 +476,8 @@ async def regenerate_episode(
         progress: optional callback for human-readable progress lines.
         read: the reader seam, for tests; defaults to the LLM call.
     """
-    if scope not in {"cards", "all"}:
-        raise ValueError(f"unknown scope {scope!r}; use 'cards' or 'all'")
+    if scope not in SCOPES:
+        raise ValueError(f"unknown scope {scope!r}; use one of {', '.join(SCOPES)}")
     cfg = get_config().curation.episode
     effective_limit = cfg.batch_limit if limit is None else limit
     rate = cfg.rate_limit_per_minute if rate_limit_per_minute is None else rate_limit_per_minute
@@ -385,13 +487,23 @@ async def regenerate_episode(
     ids: set[str] | None = None
     if scope == "cards":
         ids = {pid for _, pids in await latest_cards(session) for pid in pids}
+    elif scope == "subjectless":
+        ids = set(await _subjectless_ids(session))
     rows, _ = await _asked_rows(session, ids)
     extracted = str(stamp_for(episode_extractor_stamp(), model))
     current = frozenset({stamp, extracted}) | _admitted_stamps()
     # Grouped by entry before any cap, so a capped run fills its calls with
     # claims of one session instead of scattering a few across many.
     backlog = sorted(
-        (r for r in rows if _needs_reading(r, current, stamp, restamp)),
+        (
+            r
+            for r in rows
+            if (
+                r.reading is None
+                if scope == "subjectless" and not restamp
+                else _needs_reading(r, current, stamp, restamp)
+            )
+        ),
         key=lambda r: (min(r.entries) if r.entries else "", r.particle_id),
     )
     summary = EpisodeRegenSummary(
@@ -558,3 +670,142 @@ async def write_sheet(
         summary.standing_sampled += 1
     path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
     return summary
+
+
+# ---------------------------------------------------------------------------
+# The subjectless sheet
+# ---------------------------------------------------------------------------
+
+#: The sheet's columns. ``text`` and ``label`` are what ``particles labels
+#: record --question episode`` reads, and ``stratum`` what its ``--stratum``
+#: selects on; the rest are the owner's reading aids.
+SUBJECTLESS_SHEET_COLUMNS: tuple[str, ...] = (
+    "n",
+    "id",
+    "stratum",
+    "suggested",
+    "text",
+    "passage",
+    "label",
+)
+
+
+@dataclass
+class SubjectlessSheetSummary:
+    """What a subjectless sheet holds, and the population it was drawn from."""
+
+    path: str
+    seed: int
+    subjectless: int = 0
+    """Claims that owe a subject and have none."""
+    asked: int = 0
+    """…of those, claims the question is asked of (every source a session type)."""
+    no_reading: int = 0
+    """…of the asked, claims with no stored reading."""
+    suggested: int = 0
+    """Subjectless claims that carry a suggested subject."""
+    stamps: dict[str, dict[str, int]] = field(default_factory=dict)
+    """Per rung stamp on the sheet: the claims it reads ``SESSION_BOUND``, the
+    rows sampled, and the rows a passage was found for."""
+
+    def as_dict(self) -> dict[str, object]:
+        """A JSON-ready form for the verb's report."""
+        return dataclasses.asdict(self)
+
+
+async def write_subjectless_sheet(
+    session: AsyncSession,
+    path: Path,
+    *,
+    size: int | None = None,
+    seed: int = 20261108,
+    stamp: str | None = None,
+) -> SubjectlessSheetSummary:
+    """Write the labelling sheet of the subjectless claims a stamp reads ``SESSION_BOUND``.
+
+    A CSV with one claim per row: for each rung stamp (or ``stamp`` alone), a
+    seeded random sample of ``size`` (default ``curation.episode.sheet_size``)
+    of the claims it reads ``SESSION_BOUND``, in the drawn order, each with
+    its passage and an empty ``label``. The owner answers "is this claim about
+    nothing but its session's moment?" from the top without skipping,
+    and ``particles labels record --question episode --stratum
+    <stamp>`` reads the answers. Each stamp is its own stratum, drawn with its
+    own generator from ``seed``, so a stamp's rows are the same whether the
+    sheet holds one stamp or all of them. Calls no model and writes nothing to
+    the store.
+
+    Raises:
+        ValueError: If ``stamp`` reads no subjectless claim ``SESSION_BOUND``.
+    """
+    # Deferred import, a cycle break (AGENTS.md § Deferred imports case 1):
+    # the curation package's snapshot module imports this one.
+    from particles.operations.curation.suggested import suggested_among
+
+    n = get_config().curation.episode.sheet_size if size is None else size
+    ids = await _subjectless_ids(session)
+    claims, rows = await _asked(session, ids) if ids else ({}, {})
+    with_suggestion = await suggested_among(session, ids)
+    pools: dict[str, list[str]] = defaultdict(list)
+    for pid in sorted(claims):
+        for read_by in session_bound_stamps(claims[pid].settled):
+            pools[str(read_by)].append(pid)
+    if stamp is not None:
+        if stamp not in pools:
+            raise ValueError(
+                f"no subjectless claim is read session_bound by {stamp!r}; "
+                f"stamps that read some: {', '.join(sorted(pools)) or 'none'}"
+            )
+        pools = {stamp: pools[stamp]}
+    samples = {
+        key: random.Random(seed).sample(pool, min(n, len(pool)))
+        for key, pool in sorted(pools.items())
+    }
+    # The passage cache holds one entry's snapshots at a time, so the passages
+    # are read grouped by entry and the rows written in the drawn order.
+    cache = _PassageCache(session)
+    passages: dict[str, str] = {}
+    for pid in sorted(
+        {pid for sample in samples.values() for pid in sample}, key=_entry_order(rows)
+    ):
+        passages[pid] = await cache.passage(rows[pid])
+
+    summary = SubjectlessSheetSummary(
+        path=str(path),
+        seed=seed,
+        subjectless=len(ids),
+        asked=len(claims),
+        no_reading=sum(1 for row in rows.values() if row.reading is None),
+        suggested=len(with_suggestion),
+    )
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(csv_row(SUBJECTLESS_SHEET_COLUMNS))
+        for key, sample in samples.items():
+            summary.stamps[key] = {
+                "session_bound": len(pools[key]),
+                "sampled": len(sample),
+                "with_passage": sum(1 for pid in sample if passages[pid]),
+            }
+            for number, pid in enumerate(sample, start=1):
+                writer.writerow(
+                    csv_row(
+                        [
+                            number,
+                            pid,
+                            key,
+                            "yes" if pid in with_suggestion else "no",
+                            rows[pid].content,
+                            passages[pid],
+                            "",
+                        ]
+                    )
+                )
+    return summary
+
+
+def _entry_order(rows: dict[str, EpisodeRow]) -> Callable[[str], tuple[str, str]]:
+    def key(pid: str) -> tuple[str, str]:
+        entries = rows[pid].entries
+        return (min(entries) if entries else "", pid)
+
+    return key

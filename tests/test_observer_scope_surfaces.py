@@ -571,6 +571,81 @@ class TestGraphView:
         assert particle_ids(scoped) == {mine.id}
         assert particle_ids(whole) == {mine.id, theirs.id}
 
+    async def test_a_link_between_neighbours_is_read_through_the_observer(
+        self, db_session: Any
+    ) -> None:
+        """The link gather selects beliefs by subject, not by id.
+
+        So it passes the observer predicate like the scope's own particles: a
+        belief another project states neither renders on a link nor counts
+        toward the link's particle count.
+        """
+        from particles.core.schema import Subject
+        from particles.operations.graph_view import build_graph_data
+        from particles.store.subject_store import insert_subject
+
+        anchor, left, right = (
+            Subject(canonical_name=name, asserted_by="t") for name in ("hub", "left", "right")
+        )
+        for s in (anchor, left, right):
+            await insert_subject(db_session, s)
+        in_a = await source(db_session, "a", project_source_tags(A))
+        in_b = await source(db_session, "b", project_source_tags(B))
+        await belief(db_session, "The hub uses left.", in_a, subject_ids=[anchor.id, left.id])
+        await belief(db_session, "The hub uses right.", in_a, subject_ids=[anchor.id, right.id])
+        mine = await belief(db_session, "Left feeds right.", in_a, subject_ids=[left.id, right.id])
+        theirs = await belief(
+            db_session, "Left blocks right.", in_b, subject_ids=[left.id, right.id]
+        )
+        await rescoped(db_session)
+        await db_session.commit()
+
+        def link_count(graph: Any) -> int:
+            pair = tuple(sorted((left.id, right.id)))
+            return next(x.particle_count for x in graph.links if (x.source, x.target) == pair)
+
+        scoped = await build_graph_data(db_session, subject_id=anchor.id, observer_project=A)
+        whole = await build_graph_data(db_session, subject_id=anchor.id)
+
+        assert mine.id in scoped.particles and theirs.id not in scoped.particles
+        assert link_count(scoped) == 1
+        assert {mine.id, theirs.id} <= set(whole.particles)
+        assert link_count(whole) == 2
+
+    async def test_the_overview_groups_through_the_observer(self, db_session: Any) -> None:
+        """The overview reads the whole neighbourhood's links, and
+        each passes the observer predicate: a belief another project states
+        joins no group and counts on no part."""
+        from particles.core.schema import Subject
+        from particles.operations.graph_view import build_graph_data
+        from particles.store.subject_store import insert_subject
+
+        anchor, left, right = (
+            Subject(canonical_name=name, asserted_by="t") for name in ("hub", "left", "right")
+        )
+        for s in (anchor, left, right):
+            await insert_subject(db_session, s)
+        in_a = await source(db_session, "a", project_source_tags(A))
+        in_b = await source(db_session, "b", project_source_tags(B))
+        await belief(db_session, "The hub uses left.", in_a, subject_ids=[anchor.id, left.id])
+        await belief(db_session, "The hub uses right.", in_a, subject_ids=[anchor.id, right.id])
+        await belief(db_session, "The hub ships right.", in_b, subject_ids=[anchor.id, right.id])
+        await belief(db_session, "Left blocks right.", in_b, subject_ids=[left.id, right.id])
+        await rescoped(db_session)
+        await db_session.commit()
+
+        scoped = await build_graph_data(
+            db_session, subject_id=anchor.id, view="groups", observer_project=A
+        )
+        whole = await build_graph_data(db_session, subject_id=anchor.id, view="groups")
+
+        assert [(g.kind, g.member_count, g.particle_count) for g in scoped.groups] == [
+            ("ungrouped", 2, 2)
+        ]
+        assert [(g.kind, g.member_count, g.particle_count) for g in whole.groups] == [
+            ("group", 2, 3)
+        ]
+
 
 class TestWidenedMcpReads:
     """Every filtered MCP read, unwidened and widened, on a project-bound server.

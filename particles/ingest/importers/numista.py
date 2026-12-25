@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from particles.corpus.fetch import FetchedSource
 from particles.extraction.numista._shared import (
     NUMISTA_API_BASE,
     NUMISTA_COIN_RE,
@@ -36,7 +37,7 @@ class NumistaImporter:
     def accepts_url(self, url: str) -> bool:
         return bool(NUMISTA_COIN_RE.search(url) or NUMISTA_ISSUER_RE.search(url))
 
-    async def refetch(self, uri_r: str) -> bytes:
+    async def refetch(self, uri_r: str) -> FetchedSource:
         """Fetch the entry again for ``particles corpus refresh``.
 
         A coin URI-R is the Numista web page while the stored blob is the API's
@@ -45,8 +46,8 @@ class NumistaImporter:
         """
         m = NUMISTA_COIN_RE.search(uri_r)
         if m:
-            return await _fetch_coin(m.group(1) or m.group(2))
-        return await _fetch_listing_html(uri_r)
+            return FetchedSource(await _fetch_coin(m.group(1) or m.group(2)), None, None)
+        return FetchedSource(await _fetch_listing_html(uri_r), None, None)
 
     async def deposit(
         self,

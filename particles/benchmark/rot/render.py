@@ -12,6 +12,7 @@ denominator, and an empty denominator prints ``n/a``, never a number.
 from __future__ import annotations
 
 from particles.benchmark.rot.schema import Rate, RotBenchmarkReport, RotMetrics
+from particles.llm.usage import render_usage_line
 
 _FIRST_HIT_ORDER = (
     "current",
@@ -126,6 +127,8 @@ def render_report(report: RotBenchmarkReport) -> str:
         )
     if report.real_pairs is not None:
         lines += ["", *_real_pairs(report)]
+    if report.llm_usage is not None:
+        lines += ["", render_usage_line(report.llm_usage)]
     if report.quality_notes:
         lines += ["", "Notes:"]
         lines += [f"  - {n}" for n in report.quality_notes]

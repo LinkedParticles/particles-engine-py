@@ -602,3 +602,49 @@ def test_a_manifest_validation_refusal_renders_no_input_value() -> None:
     text = manifest_error_text(refused.value)
     assert text
     assert "secret-value-xyz" not in text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "token: sentinel-xyz\n",
+        "name: m\nsections: sentinel-xyz\n",
+        "name: m\nsections:\n  - title: t\n    top_k: sentinel-xyz\n",
+        "sentinel-xyz\n",
+        "name: [sentinel-xyz\n",
+        "name: 'sentinel-xyz\n",
+        "a: &a sentinel-xyz\nb: *missing\n",
+        "- sentinel-xyz\n",
+    ],
+)
+def test_no_way_to_print_a_load_failure_shows_the_files_values(tmp_path: Path, body: str) -> None:
+    """RC23: the error is safe as raised, so no caller has to remember to clean it."""
+    import traceback
+
+    from particles.operations.projection.manifest import ManifestInvalid, load_manifest
+
+    path = tmp_path / "m.yaml"
+    path.write_text(body)
+    with pytest.raises(ManifestInvalid) as refused:
+        load_manifest(path)
+    exc = refused.value
+    assert exc.problems
+    assert exc.__cause__ is None and exc.__context__ is None
+    shown = f"{exc} {exc!r} {''.join(traceback.format_exception(exc, chain=True))}"
+    assert "sentinel-xyz" not in shown.replace(body, "")
+
+
+async def test_curation_names_a_bad_manifest_without_its_values(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from particles.config import CurationConfig
+    from particles.operations.curation.leverage import register_projection_manifests
+
+    path = tmp_path / "m.yaml"
+    path.write_text("token: sentinel-xyz\n")
+    await register_projection_manifests(
+        None,  # type: ignore[arg-type]  # never reached: the manifest does not load
+        CurationConfig(projection_manifests=[str(path)]),
+    )
+    assert "could not load projection manifest" in caplog.text
+    assert "sentinel-xyz" not in caplog.text

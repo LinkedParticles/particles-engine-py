@@ -343,17 +343,37 @@ def test_merge_keys_cost_time_linear_in_their_count(monkeypatch: pytest.MonkeyPa
     assert large / small < 6.0, (small, large)
 
 
+def _flatten_in_place(self: Any, node: yaml.MappingNode) -> None:
+    """The merge PyYAML used through 6.0.3, for the mapping values ``_merge_doc`` holds.
+
+    Kept here because later releases merge in linear time, which leaves the
+    installed library no quadratic merge to measure.
+    """
+    merge: list[tuple[yaml.Node, yaml.Node]] = []
+    index = 0
+    while index < len(node.value):
+        key_node, value_node = node.value[index]
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            node.value.pop(index)
+            assert isinstance(value_node, yaml.MappingNode)
+            self.flatten_mapping(value_node)
+            merge.extend(value_node.value)
+        else:
+            index += 1
+    if merge:
+        node.value = merge + node.value
+
+
 def test_the_merge_meter_sees_an_in_place_merge_go_quadratic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Control: PyYAML's own merge, which deletes each key in place, reads quadratic.
+    """Control: a merge that removes each key in place reads quadratic.
 
     If this fails, the meter has gone blind to the cost the linearity test
-    above guards against, or PyYAML has made its own merge linear.
+    above guards against.
     """
-    flatten = yaml.SafeLoader.flatten_mapping
-    small = _merge_work(1_000, monkeypatch, flatten=flatten)
-    large = _merge_work(4_000, monkeypatch, flatten=flatten)
+    small = _merge_work(1_000, monkeypatch, flatten=_flatten_in_place)
+    large = _merge_work(4_000, monkeypatch, flatten=_flatten_in_place)
     assert large / small > 12.0, (small, large)
 
 

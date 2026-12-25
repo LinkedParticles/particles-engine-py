@@ -23,9 +23,12 @@ the first-five view, so which names reach the judge and how a name resolves
 without it do not change with the depth.
 
 ``WikidataAuthority.resolve`` performs the live lookup and the QID-dedup
-*read* (preserving the alias-fetch-skip optimization), but never writes:
+*read* (preserving the alias-fetch-skip optimization). It writes no subject:
 inserts / alias-merges / cache stay in ``subject_resolver`` via the neutral
-:class:`AuthorityResolution`.
+:class:`AuthorityResolution`. Its one write is to its own class cache: an
+adopted item with no row has its instance-of fetched in the alias call and
+stored. :func:`fetch_item_classes` and
+:func:`fetch_item_labels` are the batched reads the class fill uses.
 """
 
 from __future__ import annotations
@@ -34,11 +37,19 @@ import logging
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from particles import egress
 from particles.config import get_config
 from particles.core.schema import ApplicabilityClause, ExternalRef
+from particles.core.subject_class import (
+    WBGETENTITIES_BATCH,
+    CacheState,
+    ClassCacheEntry,
+    normalise_qid,
+    truthy_p31,
+)
 from particles.embeddings import cosine_similarity, get_embedding_model
 from particles.http import get_capped, particles_client
 from particles.ingest.authorities._shared import _RateLimiter, get_limiter
@@ -51,6 +62,7 @@ from particles.ingest.authorities.wikidata_judge import (
 )
 from particles.store.subject_store import find_by_external_ref
 from particles.store.wikidata_cache import get_label
+from particles.store.wikidata_class_cache import get_class_entries, put_class_entry
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -331,8 +343,40 @@ async def _wikidata_candidates(name: str, *, limit: int = GATE_LIMIT) -> list[di
     return usable
 
 
-async def _wikidata_aliases(qid: str) -> list[str]:
-    """Fetch English labels and aliases for a Wikidata QID."""
+async def _wikidata_aliases(
+    qid: str,
+    *,
+    unlabelled_name: str | None = None,
+    classes_out: dict[str, ClassCacheEntry] | None = None,
+) -> list[str]:
+    """Fetch a Wikidata QID's label and aliases, the label first.
+
+    The label is the English one, else the language-neutral ``mul`` one,
+    which Wikidata now holds for many items in place of an English label.
+    An item with neither has no label to put first: ``unlabelled_name``,
+    when given, stands in its place, so the caller never adopts an alias
+    as the item's name. Without it the list holds the aliases only.
+
+    With ``classes_out`` the same call also asks for the item's statements and
+    revision, and the item's instance-of reading is put in it under ``qid``:
+    one call at resolution, the same limiter and egress check.
+    A failed call puts nothing there.
+    """
+    label, aliases = await _wikidata_names(qid, classes_out)
+    head = label or unlabelled_name
+    if not head:
+        return aliases
+    return [head, *(a for a in aliases if a != head)]
+
+
+async def _wikidata_names(
+    qid: str, classes_out: dict[str, ClassCacheEntry] | None = None
+) -> tuple[str | None, list[str]]:
+    """Fetch a QID's label (English, else ``mul``) and its English then ``mul`` aliases.
+
+    Returns ``(None, [])`` on any failure. With ``classes_out`` the item's
+    class-cache row is read from the same reply.
+    """
     await _wikidata_limiter().acquire()
     try:
         async with particles_client(timeout=10.0) as client:
@@ -342,28 +386,165 @@ async def _wikidata_aliases(qid: str) -> list[str]:
                 params={
                     "action": "wbgetentities",
                     "ids": qid,
-                    "props": "labels|aliases",
-                    "languages": "en",
+                    "props": "labels|aliases"
+                    if classes_out is None
+                    else "labels|aliases|claims|info",
+                    "languages": "|".join(_ALIAS_LANGUAGES),
                     "format": "json",
                 },
             )
             resp.raise_for_status()
             data = resp.json()
             entity = data.get("entities", {}).get(qid, {})
-            aliases: list[str] = []
-            # English label
-            label = entity.get("labels", {}).get("en", {}).get("value")
-            if label:
-                aliases.append(label)
-            # English aliases
-            for a in entity.get("aliases", {}).get("en", []):
-                v = a.get("value")
-                if v and v not in aliases:
-                    aliases.append(v)
-            return aliases
+            labels = entity.get("labels", {})
+            found = [
+                str(value)
+                for language in _ALIAS_LANGUAGES
+                if (value := labels.get(language, {}).get("value"))
+            ]
+            label = found[0] if found else None
+            # The other language's label, when it differs, is an alias.
+            aliases: list[str] = [v for v in found[1:] if v != label]
+            by_language = entity.get("aliases", {})
+            for language in _ALIAS_LANGUAGES:
+                for a in by_language.get(language, []):
+                    v = a.get("value")
+                    if v and v != label and v not in aliases:
+                        aliases.append(str(v))
+            if classes_out is not None:
+                read = _class_entries(data.get("entities", {}), [qid], datetime.now(UTC))
+                classes_out.update(read)
+            return label, aliases
     except Exception as exc:
         log.warning("Wikidata alias fetch failed for %s: %s", qid, exc)
-        return []
+        return None, []
+
+
+def _class_entries(
+    entities: Mapping[str, object], requested: Sequence[str], fetched_at: datetime
+) -> dict[str, ClassCacheEntry]:
+    """Read a ``wbgetentities`` reply (``claims|info``) into class-cache rows.
+
+    A requested id the reply marks ``missing``, or one Wikidata redirected to
+    another item, is ``gone``. A requested id the reply does not
+    mention gets no row, so it is tried again.
+    """
+    found: dict[str, ClassCacheEntry] = {}
+    wanted = set(requested)
+    for key, raw in entities.items():
+        if not isinstance(raw, Mapping):
+            continue
+        qid = str(raw.get("id") or key)
+        redirect = raw.get("redirects")
+        sources = {key} if key != qid else set()
+        if isinstance(redirect, Mapping) and redirect.get("from"):
+            sources.add(str(redirect["from"]))
+        for source in sources & wanted:
+            found[source] = ClassCacheEntry(
+                qid=source, state=CacheState.GONE, fetched_at=fetched_at
+            )
+        if qid not in wanted:
+            continue
+        if "missing" in raw:
+            found[qid] = ClassCacheEntry(qid=qid, state=CacheState.GONE, fetched_at=fetched_at)
+            continue
+        revision = raw.get("lastrevid")
+        found[qid] = ClassCacheEntry(
+            qid=qid,
+            classes=truthy_p31(raw),
+            revision_id=int(revision) if isinstance(revision, int) else None,
+            state=CacheState.OK,
+            fetched_at=fetched_at,
+        )
+    return found
+
+
+async def fetch_item_classes(qids: Sequence[str]) -> dict[str, ClassCacheEntry]:
+    """Fetch the instance-of reading of each item, 50 ids per call.
+
+    Raises :class:`~particles.egress.EgressRefused` when the no-egress setting
+    refuses Wikidata, before any call. A failed batch is left out of the
+    result, so its items count as failed and keep their old rows; it never
+    raises.
+    """
+    egress.check(*egress.WIKIDATA_HOST, "wikidata classes")
+    found: dict[str, ClassCacheEntry] = {}
+    ordered = list(dict.fromkeys(qids))
+    for start in range(0, len(ordered), WBGETENTITIES_BATCH):
+        batch = ordered[start : start + WBGETENTITIES_BATCH]
+        await _wikidata_limiter().acquire()
+        try:
+            async with particles_client(timeout=30.0) as client:
+                resp = await get_capped(
+                    client,
+                    "https://www.wikidata.org/w/api.php",
+                    params={
+                        "action": "wbgetentities",
+                        "ids": "|".join(batch),
+                        "props": "claims|info",
+                        "format": "json",
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            log.warning("Wikidata class fetch failed for %d item(s): %s", len(batch), exc)
+            continue
+        entities = data.get("entities", {}) if isinstance(data, Mapping) else {}
+        if isinstance(entities, Mapping):
+            found.update(_class_entries(entities, batch, datetime.now(UTC)))
+    return found
+
+
+async def fetch_item_labels(qids: Sequence[str]) -> dict[str, str]:
+    """Fetch the English label of each item, 50 ids per call.
+
+    An item with no English label is left out, so its cached label, if any,
+    stays. Raises :class:`~particles.egress.EgressRefused` under
+    the no-egress setting; a failed batch is left out and never raises.
+    """
+    egress.check(*egress.WIKIDATA_HOST, "wikidata class labels")
+    labels: dict[str, str] = {}
+    ordered = list(dict.fromkeys(qids))
+    for start in range(0, len(ordered), WBGETENTITIES_BATCH):
+        batch = ordered[start : start + WBGETENTITIES_BATCH]
+        await _wikidata_limiter().acquire()
+        try:
+            async with particles_client(timeout=30.0) as client:
+                resp = await get_capped(
+                    client,
+                    "https://www.wikidata.org/w/api.php",
+                    params={
+                        "action": "wbgetentities",
+                        "ids": "|".join(batch),
+                        "props": "labels",
+                        "languages": "en",
+                        "format": "json",
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            log.warning("Wikidata label fetch failed for %d item(s): %s", len(batch), exc)
+            continue
+        entities = data.get("entities", {}) if isinstance(data, Mapping) else {}
+        if not isinstance(entities, Mapping):
+            continue
+        for key, raw in entities.items():
+            if not isinstance(raw, Mapping):
+                continue
+            # A redirected item comes back under its target; its label is
+            # stored under the id that was asked for.
+            redirect = raw.get("redirects")
+            asked = {key}
+            if isinstance(redirect, Mapping) and redirect.get("from"):
+                asked.add(str(redirect["from"]))
+            value = raw.get("labels", {}).get("en", {}).get("value")
+            if not (isinstance(value, str) and value.strip()):
+                continue
+            for qid in asked & set(batch):
+                labels[qid] = value.strip()
+    return labels
 
 
 # ---------------------------------------------------------------------------
@@ -588,7 +769,21 @@ class WikidataAuthority:
             # entity's label and aliases replacing the name.
             return AuthorityResolution(external_ref=ref)
 
-        aliases = await _wikidata_aliases(qid)
+        # The item's instance-of rides the alias call when it has no class-cache
+        # row yet; the authority writes its own cache, never a class on the
+        # subject. A label-less item keeps the extracted name as
+        # its canonical name, never one of its aliases.
+        cache_key = normalise_qid(qid)
+        classes: dict[str, ClassCacheEntry] | None = None
+        if cache_key is not None and not await get_class_entries(session, [cache_key]):
+            classes = {}
+        aliases = (
+            await _wikidata_aliases(qid, unlabelled_name=name)
+            if classes is None
+            else await _wikidata_aliases(qid, unlabelled_name=name, classes_out=classes)
+        )
+        if classes and cache_key is not None and cache_key in classes:
+            await put_class_entry(session, classes[cache_key])
         if name not in aliases:
             aliases.append(name)
         canonical = aliases[0] if aliases else name

@@ -149,19 +149,6 @@ async def get_snapshot(session: AsyncSession, snapshot_id: str) -> CurationSnaps
     return result.scalars().first()
 
 
-async def clear_snapshots(session: AsyncSession) -> int:
-    """Drop every collection. Returns the number removed.
-
-    The cache's escape hatch: a suspect snapshot is one call from gone, and
-    reads degrade to collecting live — slow, never wrong — until the next
-    build. Nothing else in the store depends on these rows.
-    """
-    rows = (await session.execute(select(CurationSnapshotRow.snapshot_id))).scalars().all()
-    if rows:
-        await session.execute(delete(CurationSnapshotRow))
-    return len(rows)
-
-
 async def _prune(session: AsyncSession, *, retain: int) -> None:
     """Keep the newest ``retain`` collections; delete the rest."""
     if retain < 1:

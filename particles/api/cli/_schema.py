@@ -21,6 +21,7 @@ from pathlib import Path
 
 from particles.config import get_config, validate_config
 from particles.db import DEFAULT_STORE, SchemaState, StoreHandle
+from particles.url_safety import shown_url
 
 
 def this_install_executable() -> str:
@@ -41,7 +42,9 @@ def migrate_command(store: StoreHandle) -> str:
     """
     storage = get_config().storage
     dsn = storage.database_url if store == DEFAULT_STORE else storage.stores[store]
-    parts = ["env", f"DATABASE_URL={dsn}"]
+    # A SQLite DSN is a file path, and the command must run as printed. Any
+    # other may hold a password, which is left for the operator to fill in.
+    parts = ["env", f"DATABASE_URL={dsn if dsn.startswith('sqlite') else shown_url(dsn)}"]
     config = os.environ.get("PARTICLES_CONFIG")
     if not config:
         found, _ = validate_config()

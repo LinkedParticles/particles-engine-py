@@ -55,6 +55,7 @@ from particles.store.subject_store import (
     merge_subjects_many,
     plan_subject_merge,
 )
+from particles.url_safety import GIT_LOCAL_ARGS
 
 NS = "proj"
 
@@ -291,8 +292,9 @@ class TestFoldArtifactsCLI:
 
         def fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
             # D22: the listing runs no fsmonitor the checkout's config names.
-            assert argv[:5] == ["git", "-c", "core.fsmonitor=false", "-C", str(repo)]
-            assert argv[5:] == ["ls-files", "-z"]
+            assert argv[: len(GIT_LOCAL_ARGS) + 3] == ["git", *GIT_LOCAL_ARGS, "-C", str(repo)]
+            assert "core.fsmonitor=false" in GIT_LOCAL_ARGS
+            assert argv[len(GIT_LOCAL_ARGS) + 3 :] == ["ls-files", "-z"]
             return subprocess.CompletedProcess(argv, 0, "\0".join(files).encode(), b"")
 
         monkeypatch.setattr(subprocess, "run", fake_run)

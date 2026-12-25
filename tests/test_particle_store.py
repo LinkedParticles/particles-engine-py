@@ -631,3 +631,70 @@ async def test_active_particles_by_ids_keep_the_status_listing_order(db_session:
     assert [p.id for p in scoped] == [p.id for p in listing if p.id in set(wanted)]
     assert [p.id for p in scoped] == ["p-5", "p-3", "p-0"]  # insertion (rowid) order
     assert await get_active_particles_by_ids(db_session, []) == []
+
+
+@pytest.mark.asyncio
+async def test_asserted_at_reads_the_named_claims_without_building_them(
+    db_session: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The date map covers the ids asked for, by status when asked, and builds no model."""
+    from sqlalchemy import update
+
+    from particles.store.particle_store import get_asserted_at, get_particles_by_ids
+
+    ids = [f"p-{i}" for i in range(4)]
+    for i, pid in enumerate(ids):
+        await insert_particle(
+            db_session, _particle().model_copy(update={"id": pid, "content": f"claim {i}"})
+        )
+    await db_session.execute(
+        update(ParticleRow).where(ParticleRow.id == "p-2").values(status=Status.RETRACTED.value)
+    )
+    await db_session.commit()
+    expected = {
+        pid: p.asserted_at for pid, p in (await get_particles_by_ids(db_session, ids)).items()
+    }
+
+    def refuse(self: ParticleRow) -> Particle:
+        raise AssertionError("a date read built a particle model")
+
+    monkeypatch.setattr(ParticleRow, "to_model", refuse)
+    wanted = ["p-0", "p-2", "p-3", "p-missing", "p-3"]
+    every = await get_asserted_at(db_session, wanted)
+    assert every.keys() == {"p-0", "p-2", "p-3"}
+    assert all(
+        at.replace(tzinfo=None) == expected[pid].replace(tzinfo=None) for pid, at in every.items()
+    )
+    active = await get_asserted_at(db_session, wanted, active_only=True)
+    assert active.keys() == {"p-0", "p-3"}
+    assert await get_asserted_at(db_session, []) == {}
+
+
+class TestResolveParticleId:
+    """``resolve_particle_id``: a full id, an unambiguous prefix, or the ``p-`` form."""
+
+    PID = "724db7b8-0000-4000-8000-000000000001"
+
+    async def _seed(self, db_session: Any, *ids: str) -> None:
+        for pid in ids:
+            await insert_particle(db_session, _particle().model_copy(update={"id": pid}))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("form", [PID, PID[:8], f"p-{PID[:8]}", f"p:{PID[:12]}", f"p-{PID}"])
+    async def test_resolves_to_the_full_id(self, db_session: Any, form: str) -> None:
+        from particles.store.particle_store import resolve_particle_id
+
+        await self._seed(db_session, self.PID)
+        assert await resolve_particle_id(db_session, form) == self.PID
+
+    @pytest.mark.asyncio
+    async def test_unresolved_forms_come_back_unchanged(self, db_session: Any) -> None:
+        from particles.store.particle_store import resolve_particle_id
+
+        other = "724db7b8-0000-4000-8000-000000000002"
+        await self._seed(db_session, self.PID, other)
+        assert await resolve_particle_id(db_session, "724db7b8") == "724db7b8"  # ambiguous
+        assert await resolve_particle_id(db_session, "ffffffff") == "ffffffff"  # no match
+        assert await resolve_particle_id(db_session, "724db7b") == "724db7b"  # too short
+        assert await resolve_particle_id(db_session, "724db7b_") == "724db7b_"  # literal _
+        assert await resolve_particle_id(db_session, other) == other

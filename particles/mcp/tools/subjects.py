@@ -83,8 +83,7 @@ async def subjects_show(
             name or alias, matched case-insensitively and exactly. A
             reference that matches more than one subject (a prefix shared
             by several IDs, a name two subjects share, or a string that is
-            both a prefix and a name) raises with the candidates named. A
-            remote engine resolves IDs and prefixes only.
+            both a prefix and a name) raises with the candidates named.
         particle_id_limit: Maximum particle IDs to include in
             ``particle_ids`` (default 100). For hot subjects the full
             list can blow the per-tool-result token cap; use

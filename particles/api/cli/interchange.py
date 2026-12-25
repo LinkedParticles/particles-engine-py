@@ -184,12 +184,13 @@ def export_cmd(
 
 async def _export(output: Path, store: str, container: str) -> None:
     from particles.interchange.store import export_store_bundle
+    from particles.render.markdown import atomic_write_text
 
     async with session_scope(store) as session:
         files = await export_store_bundle(session, container=container)
     output.mkdir(parents=True, exist_ok=True)
     for name, content in files.items():
-        (output / name).write_text(content, encoding="utf-8")
+        atomic_write_text(output / name, content)
     typer.echo(f"Wrote bundle to {output} ({len(files)} files).")
 
 
@@ -288,6 +289,11 @@ def _echo_neutralised(summary: ImportSummary | RestoreSummary, verb: str) -> Non
             f"{summary.recalibrated} particle(s) claimed an operator's or an agent's "
             f"calibration; {verb} as IMPORTED."
         )
+    if summary.retyped:
+        typer.echo(
+            f"{summary.retyped} particle(s) carried a type or status reason this SDK does "
+            f"not know; {verb} as CLAIM with the declared type kept, and with no reason."
+        )
 
 
 @interchange_app.command("restore")
@@ -348,6 +354,12 @@ async def _restore(bundle: Path, store: str, *, trust_bundle: bool = False) -> N
         "(origin ids preserved)."
     )
     _echo_neutralised(summary, "restored")
-    if summary.restamped or summary.retagged or summary.reanchored or summary.recalibrated:
+    if (
+        summary.restamped
+        or summary.retagged
+        or summary.reanchored
+        or summary.recalibrated
+        or summary.retyped
+    ):
         typer.echo("Pass --trust-bundle to restore them as written, for your own export only.")
     _echo_dropped_keys(summary.dropped_keys)

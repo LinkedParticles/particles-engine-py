@@ -48,7 +48,7 @@ project-bound surface the target must also be in view for that project.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -69,7 +69,9 @@ from particles.core.observer_scope import (
     same_scope,
     visible,
 )
+from particles.core.open_enum import decode_known, is_unrecognised
 from particles.core.provisional import ResolutionKind, resolution_args
+from particles.core.record_id import is_record_id_name
 from particles.core.schema import (
     Confidence,
     Particle,
@@ -126,10 +128,12 @@ def _agent_owns_calibration(source: CalibrationSource, asserted_by: str) -> bool
 class AgentWriteResult(BaseModel):
     """The §6.6 verdict of a belief write: a first-class result, not an error.
 
-    ``asserted_particle_id`` is always the *agent's* belief id (the constructed
-    candidate), never the INCONSISTENCY meta-particle's id; on a conflict that
-    belief is the quarantined ``CONFLICT_PENDING`` particle and
-    ``inconsistency_id`` names the separate INCONSISTENCY record. It is ``None``
+    ``asserted_particle_id`` is the id the belief is stored under: the
+    constructed candidate's, or the existing claim's when the write restated
+    one and stored no new belief. It is never the INCONSISTENCY
+    meta-particle's id; on a conflict that belief is the quarantined
+    ``CONFLICT_PENDING`` particle and ``inconsistency_id`` names the separate
+    INCONSISTENCY record. It is ``None``
     only on a lower-trust drop (unreachable on a consensus write store).
     """
 
@@ -145,6 +149,11 @@ class AgentWriteResult(BaseModel):
     # "unattributed", each possibly "widened to every project"); ``None`` on
     # every other write.
     successor_scope: str | None = None
+    # on an assign-subject, the operator event it recorded and the
+    # Subject it linked, so a client can offer Undo and Change subject on what it
+    # just assigned; ``None`` on every other write.
+    event_id: str | None = None
+    subject_id: str | None = None
 
 
 def _clamp_confidence(value: float) -> float:
@@ -506,6 +515,7 @@ async def _gather_belief(
         session,
         draft,
         exclude_ids=frozenset({supersedes}) if supersedes else frozenset(),
+        may_record_on=_may_record_on(session, identity, operator=operator, project_key=project_key),
     )
     return _BeliefGather(draft=draft, subjects=subjects, reconcile=reconcile)
 
@@ -524,6 +534,7 @@ async def _apply_belief(
     project_key: str | None = None,
     operator: bool = False,
     excerpt_tags: list[str] | None = None,
+    carry_retraction: bool = True,
 ) -> tuple[str, Particle | None]:
     """Server-side particle construction + §6.6 consensus/fail-closed insert (§4a/§6b).
 
@@ -532,11 +543,12 @@ async def _apply_belief(
     writer lock.
 
     Returns ``(candidate_id, reconcile_result)``. ``candidate_id`` is the
-    constructed particle's own id — the agent's belief — which is persisted under
-    that id whether it lands ACTIVE or is quarantined as the loser of a conflict.
-    The reconcile result is the same particle (ACTIVE), the INCONSISTENCY particle
-    (conflict — a *different* id), or ``None`` (dropped); callers must not confuse
-    the result id with the belief id (that was the M6 review finding).
+    constructed particle's own id, persisted when the claim is stored: ACTIVE,
+    or quarantined as the loser of a conflict. The reconcile result is the same
+    particle (ACTIVE), the INCONSISTENCY particle (conflict, a *different* id),
+    the existing claim a restatement landed on (the candidate was then never
+    stored), or ``None`` (dropped). A caller names the belief through
+    :func:`_stored_belief_id`, never by either id alone.
 
     Provenance carry-over: when ``carry_over`` is a predecessor
     particle, the successor copies its **full** ``confidence`` record (value +
@@ -599,9 +611,28 @@ async def _apply_belief(
         await _seed_author_trust(session, identity)
     single = get_config().reconciliation_mode_for(store) == "single"
     result = await apply_reconcile(
-        session, particle, gathered.reconcile, single_trust_order=single, fail_closed=True
+        session,
+        particle,
+        gathered.reconcile,
+        single_trust_order=single,
+        fail_closed=True,
+        carry_retraction=carry_retraction,
+        may_record_on=_may_record_on(session, identity, operator=operator, project_key=project_key),
     )
     return particle.id, result
+
+
+def _stored_belief_id(candidate_id: str, returned: Particle | None) -> str | None:
+    """The id the write's belief is stored under, or ``None`` when nothing was.
+
+    The candidate's own id when it was stored (ACTIVE, or held behind the
+    returned INCONSISTENCY record), else the id of the existing claim the
+    restatement landed on. Events and replies name this id, so neither names a
+    belief the store does not hold (security review 2026-12-23-1, RD1).
+    """
+    if returned is None:
+        return None
+    return candidate_id if returned.status is Status.INCONSISTENCY else returned.id
 
 
 def _map_result(
@@ -609,7 +640,7 @@ def _map_result(
 ) -> AgentWriteResult:
     """Map a reconcile result to the §6.6 verdict — a conflict is first-class.
 
-    ``asserted_particle_id`` is always the agent's belief id (``candidate_id``),
+    ``asserted_particle_id`` is the belief's stored id (:func:`_stored_belief_id`),
     never the INCONSISTENCY meta-particle's id; on a conflict that belief is the
     quarantined ``CONFLICT_PENDING`` particle and ``inconsistency_id`` names the
     separate INCONSISTENCY record.
@@ -635,15 +666,30 @@ def _map_result(
         returned.status is Status.PROVENANCE_STALE
         and returned.status_reason is StatusReason.CONFLICT_PENDING
     ):
-        # the assertion re-stated a claim already held for review;
-        # the observation was recorded on that open hold rather than minting a
-        # second one. The belief the agent now owns is the hold itself.
+        # the assertion re-stated a claim already held for review, so
+        # no second hold was minted. The observation is recorded on the open
+        # hold when the writer may change it (RD1).
         return AgentWriteResult(
             asserted_particle_id=returned.id,
             verdict="HELD_FOR_REVIEW",
             status=StatusReason.CONFLICT_PENDING.value,
         )
-    if report_supersession and returned.status is Status.ACTIVE and returned.supersedes:
+    if returned.status is Status.RETRACTED and returned.id != candidate_id:
+        # the assertion restated word for word a claim an operator
+        # retracted, in a scope the retraction covers. Nothing was minted, and
+        # the retracted claim's id is returned; it records the source when the
+        # writer may change it (RD1).
+        return AgentWriteResult(
+            asserted_particle_id=returned.id,
+            verdict="RETRACTION_CARRIED",
+            status=returned.status.value,
+        )
+    if (
+        report_supersession
+        and returned.id == candidate_id
+        and returned.status is Status.ACTIVE
+        and returned.supersedes
+    ):
         # the assertion revised this agent's own earlier belief.
         # A distinct verdict, because a silent overwrite of a belief the agent
         # itself asserted is exactly the kind of change §6 says must be visible.
@@ -654,10 +700,92 @@ def _map_result(
             superseded_particle_id=returned.supersedes,
         )
     return AgentWriteResult(
-        asserted_particle_id=candidate_id,  # == returned.id when it lands ACTIVE
+        # The candidate, or the writer's own ACTIVE belief it restated.
+        asserted_particle_id=returned.id,
         verdict="ASSERTED",
         status=returned.status.value,
     )
+
+
+def _ownership_refusal(target: Particle, identity: str, *, operator: bool) -> str | None:
+    """Why ``identity`` may not change ``target``, or ``None`` when it may."""
+    # A calibration this SDK does not know is protected like an operator's:
+    # only an operator may revise the claim.
+    if target.confidence.calibration_source == CalibrationSource.HUMAN_REVIEW or is_unrecognised(
+        target.confidence.calibration_source
+    ):
+        # an operator may revise an operator claim; agents may not,
+        # and a non-claim record (a REVIEW annotation) stays Review's.
+        if not operator:
+            return (
+                f"Particle {target.id!r} is operator-asserted (HUMAN_REVIEW) and is not "
+                "agent-mutable — revising it is Review's job."
+            )
+        if target.particle_type is not ParticleType.CLAIM:
+            return (
+                f"Particle {target.id!r} is a {target.particle_type.value} record "
+                "(HUMAN_REVIEW); only claims are operator-mutable — revising it is "
+                "Review's job "
+                "."
+            )
+    if not operator and not get_config().mcp.write.allow_cross_asserter:
+        if target.asserted_by != identity:
+            return (
+                f"Particle {target.id!r} was asserted by {target.asserted_by!r}, not "
+                f"{identity!r}; cross-asserter mutation requires "
+                "mcp.write.allow_cross_asserter=true."
+            )
+        if not _agent_owns_calibration(target.confidence.calibration_source, target.asserted_by):
+            # An agent's own beliefs are agent-asserted (or a façade's migrated
+            # records). A matching name alone never reaches a belief the
+            # extraction pipeline or a maintenance pass made, so an agent whose
+            # principal equals a writer's label owns nothing that writer made
+            # (security review 2026-10-26-1, W5).
+            return (
+                f"Particle {target.id!r} is "
+                f"{target.confidence.calibration_source.value}, not an agent's own "
+                "assertion; changing it is an operator's act."
+            )
+    return None
+
+
+async def _scope_refusal(
+    session: Any, target: Particle, *, operator: bool, project_key: str | None
+) -> str | None:
+    """Why a project-bound agent may not change ``target``, or ``None`` when it may."""
+    if operator or project_key is None or not await lens_may_engage(session):
+        return None
+    scope = (await load_scopes(session, [target]))[target.id]
+    if visible(scope, project_key):
+        return None
+    return (
+        f"Particle {target.id!r} ({describe_scope(scope)}) is not in view for "
+        f"project {project_key!r}, the project this server is bound to, and an "
+        "agent bound to a project changes only beliefs in view for it. A server "
+        "bound to the belief's project, or an operator from the CLI, can make the "
+        "change."
+    )
+
+
+def _may_record_on(
+    session: Any, identity: str, *, operator: bool, project_key: str | None
+) -> Callable[[Particle], Awaitable[bool]]:
+    """Whether a write that restates an existing claim may add its source to it.
+
+    A provenance ref changes the claim it lands on: its observer scope, and
+    whether its own source still attests it. The restatement therefore passes
+    the checks every other agent mutation passes (:func:`_load_mutable_target`),
+    less the ACTIVE one, since a restatement also lands on held and retracted
+    claims (security review 2026-12-23-1, RD1).
+    """
+
+    async def allowed(target: Particle) -> bool:
+        if _ownership_refusal(target, identity, operator=operator) is not None:
+            return False
+        refusal = await _scope_refusal(session, target, operator=operator, project_key=project_key)
+        return refusal is None
+
+    return allowed
 
 
 async def _load_mutable_target(
@@ -695,51 +823,14 @@ async def _load_mutable_target(
     target = await get_particle(session, particle_id)
     if target is None:
         raise ValueError(f"Particle {particle_id!r} not found.")
-    if target.confidence.calibration_source == CalibrationSource.HUMAN_REVIEW:
-        # an operator may revise an operator claim; agents may not,
-        # and a non-claim record (a REVIEW annotation) stays Review's.
-        if not operator:
-            raise ValueError(
-                f"Particle {particle_id!r} is operator-asserted (HUMAN_REVIEW) and is not "
-                "agent-mutable — revising it is Review's job."
-            )
-        if target.particle_type is not ParticleType.CLAIM:
-            raise ValueError(
-                f"Particle {particle_id!r} is a {target.particle_type.value} record "
-                "(HUMAN_REVIEW); only claims are operator-mutable — revising it is "
-                "Review's job "
-                "."
-            )
-    if not operator and not get_config().mcp.write.allow_cross_asserter:
-        if target.asserted_by != identity:
-            raise ValueError(
-                f"Particle {particle_id!r} was asserted by {target.asserted_by!r}, not "
-                f"{identity!r}; cross-asserter mutation requires "
-                "mcp.write.allow_cross_asserter=true."
-            )
-        if not _agent_owns_calibration(target.confidence.calibration_source, target.asserted_by):
-            # An agent's own beliefs are agent-asserted (or a façade's migrated
-            # records). A matching name alone never reaches a belief the
-            # extraction pipeline or a maintenance pass made, so an agent whose
-            # principal equals a writer's label owns nothing that writer made
-            # (security review 2026-10-26-1, W5).
-            raise ValueError(
-                f"Particle {particle_id!r} is "
-                f"{target.confidence.calibration_source.value}, not an agent's own "
-                "assertion; changing it is an operator's act."
-            )
+    refusal = _ownership_refusal(target, identity, operator=operator)
+    if refusal is not None:
+        raise ValueError(refusal)
     if target.status != Status.ACTIVE:
         raise ValueError(f"Particle {particle_id!r} is {target.status.value}, not ACTIVE.")
-    if not operator and project_key is not None and await lens_may_engage(session):
-        scope = (await load_scopes(session, [target]))[target.id]
-        if not visible(scope, project_key):
-            raise ValueError(
-                f"Particle {particle_id!r} ({describe_scope(scope)}) is not in view for "
-                f"project {project_key!r}, the project this server is bound to, and an "
-                "agent bound to a project changes only beliefs in view for it. A server "
-                "bound to the belief's project, or an operator from the CLI, can make the "
-                "change."
-            )
+    refusal = await _scope_refusal(session, target, operator=operator, project_key=project_key)
+    if refusal is not None:
+        raise ValueError(refusal)
     return target
 
 
@@ -823,12 +914,12 @@ async def assert_belief(
             corpus_entry_id=corpus_entry_id,
             project_key=project_key,
         )
+        stored_id = _stored_belief_id(candidate_id, result)
         await record_event(
             session,
             actor=identity,
             event_type=OperatorEventType.PARTICLE_ASSERTED,
-            # The belief is persisted (ACTIVE or quarantined) iff reconcile didn't drop it.
-            refs=[(EventRefKind.PARTICLE, candidate_id)] if result is not None else [],
+            refs=[(EventRefKind.PARTICLE, stored_id)] if stored_id is not None else [],
             payload={"store": store, "subjects": list(subject_names)},
         )
     return _map_result(candidate_id, result, report_supersession=True)
@@ -947,6 +1038,10 @@ async def supersede_belief(
             project_key=project_key,
             operator=operator,
             excerpt_tags=successor.tags if successor is not None else None,
+            # The predecessor is already retired: a successor that restates a
+            # retracted claim is held for review, not carried, so the
+            # revision leaves a belief behind.
+            carry_retraction=False,
         )
         # A widening carries over only to a successor whose excerpt took the
         # predecessor's attribution and that landed ACTIVE (decision 3).
@@ -965,6 +1060,7 @@ async def supersede_belief(
                 refs=[(EventRefKind.PARTICLE, candidate_id)],
                 payload={"carried_from": supersedes_id},
             )
+        stored_id = _stored_belief_id(candidate_id, result)
         await record_event(
             session,
             actor=event_actor,
@@ -972,7 +1068,7 @@ async def supersede_belief(
             reason=reason,
             refs=[
                 (EventRefKind.PARTICLE, supersedes_id),
-                *([(EventRefKind.PARTICLE, candidate_id)] if result is not None else []),
+                *([(EventRefKind.PARTICLE, stored_id)] if stored_id is not None else []),
             ],
             payload={
                 "store": store,
@@ -1075,8 +1171,8 @@ async def assign_subject_belief(
     a ``subject_name`` run through the standard resolver, so
     identity stays canonical (no ad-hoc duplicate Subjects). Operator-scoped:
     the orphan is extracted, so the own-beliefs-only agent path cannot touch it.
-    A belief that already has a subject is refused, since reassignment is a
-    separate decision.
+    A belief that already has a subject is refused: changing one is
+    :func:`particles.operations.subject_change.change_subject`.
 
     A name's live authority lookups run first, before any write; the resolver
     replays their answers. ``commit_under_lock`` is :func:`assert_belief`'s:
@@ -1084,7 +1180,11 @@ async def assign_subject_belief(
     hold, and the guards are read again under it (security review
     2026-10-31-1). Without it the caller owns the transaction.
     """
-    from particles.ingest.subject_resolver import prefetch_subjects, resolve_subject
+    from particles.ingest.subject_resolver import (
+        RecordIdSubjectError,
+        prefetch_subjects,
+        resolve_subject,
+    )
     from particles.operations.subject_relink import relink_subjects
 
     if (subject_id is None) == (subject_name is None):
@@ -1106,6 +1206,9 @@ async def assign_subject_belief(
         if not subject_name.strip():
             raise ValueError("subject_name must be non-empty.")
         name = subject_name.strip()
+        if is_record_id_name(name):
+            # Refused before the writer lock; ``resolve_subject`` refuses it too.
+            raise RecordIdSubjectError(name)
         answers = (
             await prefetch_subjects(
                 session, [name], particle_content=target.content, kind=ResolutionKind.OPERATOR
@@ -1132,9 +1235,15 @@ async def assign_subject_belief(
             )
             linked = subject.id
             names = [name]
-        await relink_subjects(session, particle_id, [linked], actor=event_actor, names=names)
+        relinked = await relink_subjects(
+            session, particle_id, [linked], actor=event_actor, names=names
+        )
     return AgentWriteResult(
-        asserted_particle_id=particle_id, verdict="SUBJECT_ASSIGNED", status=Status.ACTIVE.value
+        asserted_particle_id=particle_id,
+        verdict="SUBJECT_ASSIGNED",
+        status=Status.ACTIVE.value,
+        event_id=relinked.event_id,
+        subject_id=linked,
     )
 
 
@@ -1289,7 +1398,7 @@ async def link_particles(
     refused and left to ``particles links add``. Before the store is rescoped
     no lens engages and the link is written as before. Does not commit.
     """
-    rtype = RelationType(relation_type)
+    rtype = decode_known(RelationType, relation_type)
     if project_key is not None and rtype is RelationType.CO_EVIDENTIAL:
         a = await get_particle(session, particle_a)
         b = await get_particle(session, particle_b)
@@ -1319,7 +1428,7 @@ async def _refuse_scope_change(session: Any, a: Particle, b: Particle, project_k
 def _agent_relation_type(relation_type: str) -> RelationType:
     """Parse a relation kind an agent may write; only CO_EVIDENTIAL today."""
     try:
-        rtype = RelationType(relation_type)
+        rtype = decode_known(RelationType, relation_type)
     except ValueError as exc:
         raise ValueError(f"Unknown relation_type {relation_type!r}.") from exc
     if rtype is not RelationType.CO_EVIDENTIAL:

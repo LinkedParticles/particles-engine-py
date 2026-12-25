@@ -14,12 +14,24 @@ import {
   emptyText,
   failureOf,
   memberCard,
+  otherIds,
   queueHeader,
   readOnlyText,
   SEMANTIC_SKIPPED_TEXT,
   swipeGesture,
+  withoutOthers,
 } from "../src/index.ts";
-import { FIXTURES, engineFor, loadCards, recordingClient, run, type Respond, type Trace } from "./harness.mts";
+import {
+  FIXTURES,
+  engineFor,
+  fullCard,
+  loadCards,
+  nearbyFor,
+  recordingClient,
+  run,
+  type Respond,
+  type Trace,
+} from "./harness.mts";
 
 type Dump = string | [string, string, Record<string, unknown>, ...Dump[]];
 
@@ -60,17 +72,25 @@ function viewTexts(v: CardView): string[] {
     switch (r.type) {
       case "brief":
         out.push(r.brief.claim);
-        if (r.brief.meta) out.push(r.brief.meta);
+        if (r.brief.meta) out.push(r.brief.meta, " · ");
+        out.push(r.brief.linkLabel);
         if (r.brief.reason) out.push(r.brief.reason);
         if (r.brief.source) out.push("source: ", r.brief.source.text);
+        out.push(...(r.brief.suggested ?? []));
+        for (const n of r.subjects ?? []) out.push(n.label);
         for (const a of r.actions ?? []) out.push(a.label);
         break;
       case "side":
       case "show-all":
+      case "others":
         out.push(r.label);
         break;
       case "url":
         out.push(r.url.text);
+        break;
+      case "details":
+        out.push(r.summary);
+        for (const line of r.lines) out.push(...line.map((p) => p.text));
         break;
       case "break":
         break;
@@ -103,7 +123,7 @@ for (const card of cards) {
 
   test(`${card.fixture}: the view carries the drawn strings in order`, () => {
     const drawn = texts(find(g.view, "card") as Dump);
-    assert.deepEqual(viewTexts(cardView(card, { readOnly: false })), drawn);
+    assert.deepEqual(viewTexts(cardView(card, { readOnly: false, nearby: nearbyFor(card) })), drawn);
   });
 
   test(`${card.fixture}: each action asks, sends and ends as before`, async () => {
@@ -159,10 +179,65 @@ for (const card of cards) {
       }
     });
 
-    test(`${card.fixture}: show all fetches the whole card`, async () => {
+    if (g.showAll) {
+      test(`${card.fixture}: show all fetches the whole card`, async () => {
+        const trace: Trace = { forms: [], requests: [] };
+        await recordingClient(trace, engineFor(card)).curationCard(card.key);
+        assert.deepEqual(trace.requests, g.showAll.requests);
+      });
+    }
+  }
+
+  if (g.others) {
+    // The fold line opens the whole card, and only there is dismiss offered,
+    // naming the beliefs with no suggestion (§2).
+    test(`${card.fixture}: the others open under one line, and dismiss names only them`, async () => {
+      const folded = cardView(card, { readOnly: false });
+      const line = folded.refs.find((r) => r.type === "others");
+      assert.ok(line && line.type === "others");
+      assert.equal(line.label, g.others.label);
+      assert.ok(!folded.actions.some((a) => a.gesture === "dismiss"));
+
       const trace: Trace = { forms: [], requests: [] };
       await recordingClient(trace, engineFor(card)).curationCard(card.key);
-      assert.deepEqual(trace.requests, g.showAll.requests);
+      assert.deepEqual(trace.requests, g.others.requests);
+
+      const full = fullCard(card);
+      const opts = { readOnly: false, others: true, nearby: nearbyFor(full) };
+      const open = cardView(full, opts);
+      assert.deepEqual(viewTexts(open), texts(find(g.others.view, "card") as Dump));
+      assert.ok(open.actions.some((a) => a.gesture === "dismiss"));
+
+      const sent = await run("dismiss", full, engineFor(full));
+      assert.equal(sent.error, undefined);
+      assert.deepEqual(sent.requests, g.others.dismiss.requests);
+      assert.equal(sent.resolved, false);
+      assert.deepEqual(sent.dismissed, otherIds(full));
+      const after = withoutOthers(full, sent.dismissed ?? []);
+      assert.deepEqual(
+        viewTexts(cardView(after, { ...opts, nearby: nearbyFor(after) })),
+        texts(find(g.others.dismiss.view, "card") as Dump),
+      );
+    });
+  }
+
+  if (g.nearby) {
+    // a row's subject button assigns that subject id, no form.
+    test(`${card.fixture}: a row's subject button assigns that subject`, async () => {
+      const view = cardView(card, { readOnly: false, nearby: nearbyFor(card) });
+      const row = view.refs.find((r) => r.type === "brief" && (r.subjects ?? []).length > 0);
+      assert.ok(row && row.type === "brief" && row.subjects);
+      const pickOf = row.subjects.find((n) => n.label === g.nearby.label);
+      assert.ok(pickOf, `no subject button labelled ${g.nearby.label}`);
+      const lone = (card.particle_ids ?? []).length <= 1 && card.kind !== "subjectless_source";
+      const target = lone ? structuredClone(card) : memberCard(card, (card.particles ?? [])[0]);
+      const trace = await run("assign-subject", target, engineFor(card), "answer", undefined, {
+        subjectId: pickOf.subjectId,
+        name: pickOf.name,
+      });
+      assert.equal(trace.error, undefined);
+      assert.deepEqual(trace.forms, []);
+      assert.deepEqual(trace.requests, g.nearby.requests);
     });
   }
 }

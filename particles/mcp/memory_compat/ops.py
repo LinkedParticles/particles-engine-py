@@ -25,14 +25,16 @@ One behaviour has no reference counterpart, because the reference cannot hold a
 write back: **a write the store holds for review is not reported as written.**
 A delete here is a retraction, a judgment retirement, so a client that later
 re-adds the identical observation (or re-creates the identical relation) is
-re-asserting a claim the store has retired. The §6.6 retired-value rung holds
-that claim behind an INCONSISTENCY record instead of reviving it,
-and a claim that contradicts a held belief is held the same way. A held item
+re-asserting a claim the store has retired. The retraction carries to the
+identical claim, which records the write as a source and stays retracted;
+a claim the retraction does not cover is held behind an
+INCONSISTENCY record instead of reviving it, and a claim that
+contradicts a held belief is held the same way. A held item
 never appears in ``read_graph``, ``search_nodes`` or ``open_nodes``, so the
 three writing operations that return what they wrote (``create_entities``,
 ``create_relations``, ``add_observations``) list only what landed ACTIVE, and
-return a note per held item, naming the INCONSISTENCY record an operator
-settles with ``particles review``. The server appends each note as an extra
+return a note per item left out, naming the INCONSISTENCY record an operator
+settles with ``particles review`` or the retracted claim. The server appends each note as an extra
 text block after the reference JSON, exactly as it discloses a read cap, so
 the response shape a client parses is unchanged.
 
@@ -64,7 +66,6 @@ from particles.mcp.memory_compat.graph import (
     OBSERVATION_TAG,
     TOMBSTONE_TAG,
     caps,
-    entity_type_of,
     load_subgraph,
     relation_content,
     relation_tags,
@@ -207,26 +208,41 @@ def _landed(result: Any) -> bool:
 
 
 def held_note(tool: str, noun: str, held: list[tuple[str, Any]]) -> str:
-    """Disclose writes the store held for review rather than wrote.
+    """Disclose writes the store held for review, or kept retracted, rather than wrote.
 
     ``held`` pairs a client-facing label for each item with its
     ``AgentWriteResult``. The note names the INCONSISTENCY record where there
-    is one, so an operator can find it in ``particles review``.
+    is one, so an operator can find it in ``particles review``. An item that
+    restates word for word a claim retracted by an earlier delete stays
+    retracted, with nothing to review, and is named apart.
     """
-    items = []
+    reviewed: list[str] = []
+    retracted: list[str] = []
     for label, result in held:
-        if result.inconsistency_id:
-            items.append(f"{label} (INCONSISTENCY {result.inconsistency_id})")
+        if result.verdict == "RETRACTION_CARRIED":
+            retracted.append(f"{label} (retracted as {result.asserted_particle_id})")
+        elif result.inconsistency_id:
+            reviewed.append(f"{label} (INCONSISTENCY {result.inconsistency_id})")
         elif result.asserted_particle_id:
-            items.append(f"{label} (held as {result.asserted_particle_id})")
+            reviewed.append(f"{label} (held as {result.asserted_particle_id})")
         else:
-            items.append(f"{label} (not stored: {result.verdict})")
-    return (
-        f"{tool}: {len(held)} {noun}(s) held for review, not added, so they are left out "
-        "of the result above and will not appear in reads. The store already retired "
-        "an identical claim (an earlier delete) or holds one it conflicts with; an "
-        f"operator settles it with `particles review`. Held: {'; '.join(items)}."
-    )
+            reviewed.append(f"{label} (not stored: {result.verdict})")
+    parts = []
+    if reviewed:
+        parts.append(
+            f"{tool}: {len(reviewed)} {noun}(s) held for review, not added, so they are "
+            "left out of the result above and will not appear in reads. The store already "
+            "retired an identical claim (an earlier delete) or holds one it conflicts "
+            f"with; an operator settles it with `particles review`. Held: {'; '.join(reviewed)}."
+        )
+    if retracted:
+        parts.append(
+            f"{tool}: {len(retracted)} {noun}(s) not added, so they are left out of the "
+            "result above and will not appear in reads. Each restates a claim an earlier "
+            "delete retracted; the retraction stands. "
+            f"Retracted: {'; '.join(retracted)}."
+        )
+    return " ".join(parts)
 
 
 async def _retract(session: Any, *, store: str, particle_id: str) -> None:
@@ -700,8 +716,3 @@ async def open_nodes(
             f"{max_observations}-per-entity cap."
         )
     return graph, notes
-
-
-def entity_type_for(subject: Any) -> str:
-    """Re-exported for the server module's convenience."""
-    return entity_type_of(subject)

@@ -34,19 +34,21 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.config import get_config
+from particles.core.open_enum import is_unrecognised
 from particles.core.reanchor import REANCHOR_ACTOR
 from particles.core.schema import (
     AssertionModality,
     ContributorRef,
     ExternalRef,
     Particle,
+    ParticleType,
     ProvenanceRef,
     ProvenanceRefType,
     Subject,
@@ -55,7 +57,7 @@ from particles.core.scoring.confidence import CalibrationSource
 from particles.core.status import Status
 from particles.extraction.polarity import POLARITY_KEY
 from particles.extraction.scope import SCOPE_KEY
-from particles.ingest.routing import skips_conflict_resolution
+from particles.ingest.routing import ARBITRATION_PROPERTY_KEYS, skips_conflict_resolution
 from particles.ingest.update_supersession import MCP_ASSERTER_PREFIX
 from particles.interchange.codec import (
     FORMAT_VERSION,
@@ -120,6 +122,12 @@ class ImportSummary:
     dropped: int = 0
     subjects_created: int = 0
     dropped_keys: dict[str, int] = field(default_factory=dict)
+    #: Open-enum values this SDK does not know, per ``field=VALUE``, as the
+    #: units carried them.
+    unrecognised: dict[str, int] = field(default_factory=dict)
+    #: Particles whose unknown type was stored as ``CLAIM`` with the declared
+    #: one kept, or whose unknown reason was cleared.
+    retyped: int = 0
     restamped: int = 0
     retagged: int = 0
     reanchored: int = 0
@@ -235,6 +243,25 @@ _ROUTING_PROPERTY_KEYS = (SCOPE_KEY, POLARITY_KEY)
 #: ``FALSIFIABLE`` default it stores (G29).
 CLAIMED_MODALITY_KEY = f"{CLAIMED_TAG_PREFIX}assertion_modality"
 
+#: The property an import keeps a bundle's declared ``particle_type`` under when
+#: this SDK does not know it, beside the ``CLAIM`` it stores. An
+#: unknown type is never truth-apt, so a bundle that could choose one could
+#: exempt its claim from arbitration.
+CLAIMED_TYPE_KEY = f"{CLAIMED_TAG_PREFIX}particle_type"
+
+
+#: The properties only this engine's write path stamps. The told keys
+#: are the basis, the teller's source key, its class and the rung: the
+#: co-evidential merge keys a told claim by its teller and the duplicate index
+#: skips one (security review of PR 1776, S1). A stance holder pairs a claim only
+#: with the same holder's claims and splits its duplicate and retraction keys,
+#: and it means that only beside an ``ENDORSES`` / ``DISPUTES`` edge, which no
+#: bundle carries (RC10). An import keeps them only under the claimed
+#: prefix, so an imported stance is an ordinary claim about who holds what.
+_ENGINE_STAMPED_PROPERTY_KEYS = tuple(
+    k for k in ARBITRATION_PROPERTY_KEYS if k not in _ROUTING_PROPERTY_KEYS
+)
+
 
 def _claimed_routing(particle: Particle) -> dict[str, object] | None:
     """``particle``'s properties with its arbitration exemptions kept as claims, or None.
@@ -249,9 +276,12 @@ def _claimed_routing(particle: Particle) -> dict[str, object] | None:
     """
     exempt = skips_conflict_resolution(particle.properties)
     modal = particle.assertion_modality is not AssertionModality.FALSIFIABLE
-    if not exempt and not modal:
+    stamped = [k for k in _ENGINE_STAMPED_PROPERTY_KEYS if k in (particle.properties or {})]
+    if not exempt and not modal and not stamped:
         return None
     properties = dict(particle.properties or {})
+    for key in stamped:
+        properties[f"{CLAIMED_TAG_PREFIX}{key}"] = properties.pop(key)
     if exempt:
         for key in _ROUTING_PROPERTY_KEYS:
             if key in properties:
@@ -267,16 +297,29 @@ class _TargetRecords:
 
     entry_ids: frozenset[str]
     particle_ids: frozenset[str]
+    snapshot_ids: frozenset[str] = frozenset()
+
+
+#: Every field of a :class:`ProvenanceRef` that can name a record. A ref is
+#: checked on each, because a reader may follow either one alone (security
+#: review 2026-12-23-1, RD6).
+_REF_ID_FIELDS = ("corpus_entry_id", "snapshot_id")
+
+
+def _ref_ids(ref: ProvenanceRef) -> list[str]:
+    """The ids ``ref`` names that no earlier import has already prefixed."""
+    values = (getattr(ref, field) for field in _REF_ID_FIELDS)
+    return [v for v in values if v and not v.startswith(ORIGIN_REF_PREFIX)]
 
 
 async def _target_records(session: AsyncSession, particles: Iterable[Particle]) -> _TargetRecords:
     """Which ids these particles' provenance or ``supersedes`` name are this store's records."""
     from sqlalchemy import select
 
-    from particles.corpus.store import CorpusEntryRow
+    from particles.corpus.store import CorpusEntryRow, SnapshotRow
     from particles.store.particle_store import ParticleRow
 
-    entry_ids: set[str] = set()
+    source_ids: set[str] = set()
     particle_ids: set[str] = set()
     for particle in particles:
         if particle.supersedes is not None and not particle.supersedes.startswith(
@@ -284,10 +327,10 @@ async def _target_records(session: AsyncSession, particles: Iterable[Particle]) 
         ):
             particle_ids.add(particle.supersedes)
         for ref in particle.provenance:
-            if ref.corpus_entry_id.startswith(ORIGIN_REF_PREFIX):
-                continue
-            target = particle_ids if ref.type is ProvenanceRefType.PARTICLE else entry_ids
-            target.add(ref.corpus_entry_id)
+            ids = _ref_ids(ref)
+            source_ids.update(ids)
+            if ref.type is ProvenanceRefType.PARTICLE:
+                particle_ids.update(ids)
 
     async def _present(column: Any, ids: set[str]) -> frozenset[str]:
         found: set[str] = set()
@@ -300,9 +343,16 @@ async def _target_records(session: AsyncSession, particles: Iterable[Particle]) 
         return frozenset(found)
 
     return _TargetRecords(
-        entry_ids=await _present(CorpusEntryRow.entry_id, entry_ids),
+        entry_ids=await _present(CorpusEntryRow.entry_id, source_ids),
         particle_ids=await _present(ParticleRow.id, particle_ids),
+        snapshot_ids=await _present(SnapshotRow.snapshot_id, source_ids),
     )
+
+
+def _prefixed(value: str | None) -> str | None:
+    if not value or value.startswith(ORIGIN_REF_PREFIX):
+        return value
+    return f"{ORIGIN_REF_PREFIX}{value}"
 
 
 def _reanchor_refs(
@@ -312,27 +362,22 @@ def _reanchor_refs(
 
     Returns ``None`` when no ref names one, so the provenance is kept as
     written. A bundle's refs point at the store it was exported from. A ref that
-    names an entry or a particle of *this* store would let the bundle choose
+    names an entry, a snapshot or a particle of *this* store would let the bundle choose
     which of its sources attest the claim, and so which projects see it and
     which source trust it borrows (security review 2026-10-25-2, R23). The
     prefixed id keeps the origin visible and resolves to nothing here.
     """
 
     def _names_target(ref: ProvenanceRef) -> bool:
-        ids = targets.particle_ids if ref.type is ProvenanceRefType.PARTICLE else targets.entry_ids
-        return ref.corpus_entry_id in ids
+        named = targets.entry_ids | targets.snapshot_ids
+        if ref.type is ProvenanceRefType.PARTICLE:
+            named |= targets.particle_ids
+        return any(value in named for value in _ref_ids(ref))
 
     if not any(_names_target(ref) for ref in provenance):
         return None
     return [
-        ref.model_copy(
-            update={
-                "corpus_entry_id": f"{ORIGIN_REF_PREFIX}{ref.corpus_entry_id}",
-                "snapshot_id": (
-                    f"{ORIGIN_REF_PREFIX}{ref.snapshot_id}" if ref.snapshot_id else None
-                ),
-            }
-        )
+        ref.model_copy(update={field: _prefixed(getattr(ref, field)) for field in _REF_ID_FIELDS})
         if _names_target(ref)
         else ref
         for ref in provenance
@@ -364,6 +409,10 @@ class _Neutralised:
     retagged: bool = False
     reanchored: bool = False
     recalibrated: bool = False
+    #: An open-enum value this SDK does not know was neutralised: an unknown
+    #: type stored as ``CLAIM`` with the declared one kept, an unknown reason
+    #: cleared.
+    retyped: bool = False
 
 
 def _neutralise_particle(
@@ -415,7 +464,24 @@ def _neutralise_particle(
     if claimed is not None:
         update["properties"] = claimed
         update["assertion_modality"] = AssertionModality.FALSIFIABLE
-    if particle.confidence.calibration_source in _RESERVED_CALIBRATIONS:
+    if is_unrecognised(particle.particle_type):
+        # A type this SDK does not know exempts the claim from every
+        # type-keyed and truth-apt check, so a bundle may not choose one: the
+        # claim is stored as CLAIM and the declared type kept.
+        properties = dict(update.get("properties") or particle.properties or {})
+        properties[CLAIMED_TYPE_KEY] = particle.particle_type.value
+        update["properties"] = properties
+        update["particle_type"] = ParticleType.CLAIM
+        done.retyped = True
+    if is_unrecognised(particle.status_reason):
+        # A reason this SDK does not know reads as a judgment and holds the
+        # row out of housekeeping; a bundle may not plant one.
+        update["status_reason"] = None
+        done.retyped = True
+    # A calibration this SDK does not know may be one a later SDK credits, so
+    # it is restamped like a reserved one.
+    calibration = particle.confidence.calibration_source
+    if calibration in _RESERVED_CALIBRATIONS or is_unrecognised(calibration):
         update["confidence"] = particle.confidence.model_copy(
             update={"calibration_source": CalibrationSource.IMPORTED}
         )
@@ -428,6 +494,7 @@ def _count_neutralised(summary: ImportSummary | RestoreSummary, done: _Neutralis
     summary.retagged += done.retagged
     summary.reanchored += done.reanchored
     summary.recalibrated += done.recalibrated
+    summary.retyped += done.retyped
 
 
 def _count_dropped_keys(target: dict[str, int], keys: Iterable[str]) -> None:
@@ -533,6 +600,7 @@ async def import_units(
             unit_subjects.append(subject_ids)
     for parsed, subject_ids in zip(parsed_units, unit_subjects, strict=True):
         _count_dropped_keys(summary.dropped_keys, parsed.dropped_keys)
+        _count_dropped_keys(summary.unrecognised, parsed.unrecognised)
         particle, done = _neutralise_particle(parsed.particle, targets)
         _count_neutralised(summary, done)
         update: dict[str, Any] = {"subject_ids": subject_ids}
@@ -755,7 +823,7 @@ async def import_store_bundle(
 async def _import_subject_unit(session: AsyncSession, unit: dict[str, Any]) -> tuple[bool, bool]:
     """Insert a standalone subject unless it already exists (by external ref or
     canonical name). Returns whether a new subject was created, and whether its
-    reserved asserter was re-stamped (Q34; see :func:`_demote_reserved`).
+    asserter was a reserved one (Q34; see :func:`_is_reserved_asserter`).
     """
     from particles.store.subject_store import (
         find_by_external_ref,
@@ -778,15 +846,16 @@ async def _import_subject_unit(session: AsyncSession, unit: dict[str, Any]) -> t
         is not None
     ):
         return False, False
-    demoted = _demote_reserved(subject.asserted_by, subject.contributors, subject.created_at)
-    if demoted is not None:
-        asserted_by, contributors = demoted
-        subject = subject.model_copy(
-            update={"asserted_by": asserted_by, "contributors": contributors}
-        )
+    # The import made this Subject, whoever the bundle says did, as it asserts
+    # every particle: the named asserter stays as an author (2026-12-24-1).
+    reserved = _is_reserved_asserter(subject.asserted_by)
+    asserted_by, contributors = _restamp_asserter(
+        subject.asserted_by, subject.contributors, subject.created_at
+    )
+    subject = subject.model_copy(update={"asserted_by": asserted_by, "contributors": contributors})
     await insert_subject(session, subject)
     await _fold_provisional(session, subject)
-    return True, demoted is not None
+    return True, reserved
 
 
 async def _confirm_reached(session: AsyncSession, subject_id: str, ext: ExternalRef) -> None:
@@ -836,6 +905,10 @@ class RestoreSummary:
     subjects: int = 0
     #: Unit keys this SDK does not know, counted per key (D6).
     dropped_keys: dict[str, int] = field(default_factory=dict)
+    #: Open-enum values this SDK does not know, per ``field=VALUE``.
+    unrecognised: dict[str, int] = field(default_factory=dict)
+    #: As on :class:`ImportSummary`; zero under ``trust_bundle``.
+    retyped: int = 0
     #: Server-owned marks an untrusted restore turned into attribution, counted
     #: as on :class:`ImportSummary` (R26). All zero under ``trust_bundle``.
     restamped: int = 0
@@ -923,6 +996,7 @@ async def restore_store_bundle(
     parsed_particles = [from_unit(unit) for unit in particle_units]
     for parsed in parsed_particles:
         _count_dropped_keys(summary.dropped_keys, parsed.dropped_keys)
+        _count_dropped_keys(summary.unrecognised, parsed.unrecognised)
 
     # 1. Restore subjects first, origin ids preserved. Standalone subject units
     #    (full bundle) take precedence; inline subject refs (corpus JSONL) fill in
@@ -968,7 +1042,7 @@ async def restore_store_bundle(
     targets = _TargetRecords(entry_ids=frozenset(), particle_ids=frozenset())
     if not trust_bundle:
         found = await _target_records(session, (parsed.particle for parsed in parsed_particles))
-        targets = _TargetRecords(entry_ids=found.entry_ids, particle_ids=frozenset())
+        targets = replace(found, particle_ids=frozenset())
     for parsed in parsed_particles:
         pid = parsed.source_particle_id
         if pid is None:
